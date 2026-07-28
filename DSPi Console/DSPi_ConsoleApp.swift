@@ -10815,6 +10815,7 @@ struct DSPi_ConsoleApp: App {
     @StateObject private var graphWindowController = GraphWindowController()
     @StateObject private var interruptMonitorWindowController = InterruptMonitorWindowController()
     @StateObject private var testSignalsWindowController = TestSignalsWindowController()
+    @StateObject private var roomCorrectionWindowController = RoomCorrectionWindowController()
     @StateObject private var spectrumWindowController = SpectrumAnalyserWindowController()
     @StateObject private var firmwareUpdateWindowController = FirmwareUpdateWindowController()
     @StateObject private var whatsNewWindowController = WhatsNewWindowController()
@@ -11104,6 +11105,11 @@ struct DSPi_ConsoleApp: App {
                     levellerWindowController.show(vm: AppState.shared.viewModel)
                 }
                 .keyboardShortcut("V", modifiers: [.command, .shift])
+
+                Button("Room Correction...") {
+                    roomCorrectionWindowController.show(vm: AppState.shared.viewModel)
+                }
+                .keyboardShortcut("R", modifiers: [.command, .shift])
 
                 Button("Signal Generator...") {
                     testSignalsWindowController.show(vm: AppState.shared.viewModel)
