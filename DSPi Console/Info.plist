@@ -26,6 +26,8 @@
 	<string>DSPi Console shares your connected DSPi devices with apps and browsers on your local network, discovers devices shared by other machines, and controls DSPi devices over Wi-Fi.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>DSPi Console uses Bluetooth to control your DSPi when it is out of reach of USB and Wi-Fi.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>DSPi Console records a microphone to measure your room's response during room correction.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_dspi._tcp</string>
