@@ -45,6 +45,8 @@ struct PresetDocument: Codable {
     var subharm: SubharmBlock?
     /// Absent when the source device had no tube modeller (pre-V31).  Additive.
     var tube: TubeBlock?
+    /// Absent when the source device had no spatializer (pre-V36).  Additive.
+    var spatial: SpatialBlock?
     var channels: [ChannelBlock] = []
     var matrix: [CrosspointBlock] = []
     /// Physical wiring.  Applied only when the user opts in on import, since
@@ -65,6 +67,7 @@ struct PresetDocument: Codable {
         upmix = c.value(.upmix, nil)
         subharm = c.value(.subharm, nil)
         tube = c.value(.tube, nil)
+        spatial = c.value(.spatial, nil)
         channels = c.value(.channels, [])
         matrix = c.value(.matrix, [])
         io = c.value(.io, IoBlock())
@@ -308,6 +311,10 @@ struct PresetDocument: Codable {
         }
     }
 
+    /// The upmixer.  The top level is profile 0 and keeps the shared schema's
+    /// keys; the v2 fields (sources, counts, back offset, routes) and profile 1
+    /// are additive.  A document without `routes` comes from a v1 device and is
+    /// migrated from its matrix on apply, as the firmware migrates old slots.
     struct UpmixBlock: Codable {
         var enabled = false
         var centerMode: Int = UPMIX_CENTER_MODE_ADAPTIVE
@@ -323,6 +330,15 @@ struct PresetDocument: Codable {
         var surroundLpfHz: Float = 7000
         var decorrPct: Float = 90
         var presenceDb: Float = 0
+        /// Additive (v2).
+        var sourceA: Int?
+        var sourceB: Int?
+        var activeCounts: Int?
+        var backOffsetMs: Float?
+        var routes: [UpmixRouteBlock]?
+        /// Additive (v2): profiles after the first, each without its own
+        /// `additionalProfiles`.
+        var additionalProfiles: [UpmixBlock]?
 
         init() {}
 
@@ -342,6 +358,138 @@ struct PresetDocument: Codable {
             surroundLpfHz = c.value(.surroundLpfHz, 7000)
             decorrPct = c.value(.decorrPct, 90)
             presenceDb = c.value(.presenceDb, 0)
+            sourceA = c.value(.sourceA, nil)
+            sourceB = c.value(.sourceB, nil)
+            activeCounts = c.value(.activeCounts, nil)
+            backOffsetMs = c.value(.backOffsetMs, nil)
+            routes = c.value(.routes, nil)
+            additionalProfiles = c.value(.additionalProfiles, nil)
+        }
+
+        init(_ p: UpmixProfile) {
+            enabled = p.enabled
+            centerMode = p.centerMode
+            surroundMode = p.surroundMode
+            strengthPct = p.strengthPct
+            centerWidthPct = p.centerWidthPct
+            thresholdPct = p.thresholdPct
+            attackMs = p.attackMs
+            releaseMs = p.releaseMs
+            detectorHpfHz = p.detectorHpfHz
+            surroundDelayMs = p.surroundDelayMs
+            surroundHpfHz = p.surroundHpfHz
+            surroundLpfHz = p.surroundLpfHz
+            decorrPct = p.decorrPct
+            presenceDb = p.presenceDB
+            sourceA = p.srcA
+            sourceB = p.srcB
+            activeCounts = Int(p.activeCounts)
+            backOffsetMs = p.backOffsetMs
+            routes = p.routes.map(UpmixRouteBlock.init)
+        }
+
+        /// The profile this block describes.  v1 fields left out keep their
+        /// defaults; routes left out come back empty (see `isV1`).
+        var profile: UpmixProfile {
+            var p = UpmixProfile()
+            p.enabled = enabled
+            p.centerMode = centerMode
+            p.surroundMode = surroundMode
+            p.strengthPct = strengthPct
+            p.centerWidthPct = centerWidthPct
+            p.thresholdPct = thresholdPct
+            p.attackMs = attackMs
+            p.releaseMs = releaseMs
+            p.detectorHpfHz = detectorHpfHz
+            p.surroundDelayMs = surroundDelayMs
+            p.surroundHpfHz = surroundHpfHz
+            p.surroundLpfHz = surroundLpfHz
+            p.decorrPct = decorrPct
+            p.presenceDB = presenceDb
+            if let a = sourceA { p.srcA = min(max(a, 0), MAX_MATRIX_INPUTS - 1) }
+            if let b = sourceB { p.srcB = min(max(b, 0), MAX_MATRIX_INPUTS - 1) }
+            if let m = activeCounts { p.activeCounts = UInt8(truncatingIfNeeded: m) & UPMIX_COUNTS_MASK }
+            if let o = backOffsetMs { p.backOffsetMs = o }
+            for (g, r) in (routes ?? []).prefix(UPMIX_NUM_GEN).enumerated() { p.routes[g] = r.route }
+            return p
+        }
+
+        /// Written by a v1 device, which routed through the matrix.
+        var isV1: Bool { routes == nil }
+    }
+
+    struct UpmixRouteBlock: Codable {
+        var outputMask: Int = 0
+        var trimDb: Float = 0
+        var invert = false
+
+        init(_ r: UpmixRoute) {
+            outputMask = Int(r.outMask)
+            trimDb = r.trimDB
+            invert = r.invert
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            outputMask = c.value(.outputMask, 0)
+            trimDb = c.value(.trimDb, 0)
+            invert = c.value(.invert, false)
+        }
+
+        var route: UpmixRoute {
+            UpmixRoute(outMask: UInt16(truncatingIfNeeded: outputMask), trimQ1: UpmixRoute.q1(fromDB: trimDb), invert: invert)
+        }
+    }
+
+    /// The stereo spatializer.  Additive.
+    struct SpatialBlock: Codable {
+        var enabled = false
+        var mode: Int = SPATIAL_MODE_WIDTH
+        var pairMask: Int = Int(SPATIAL_DEFAULT_PAIRS)
+        var widthPct: Float = SPATIAL_DEFAULT_WIDTH
+        var bassWidthPct: Float = SPATIAL_DEFAULT_BASS_WIDTH
+        var shelfHz: Float = SPATIAL_DEFAULT_SHELF
+        var spanDeg: Float = SPATIAL_DEFAULT_SPAN
+        var attenDb: Float = SPATIAL_DEFAULT_ATTEN
+        var midPct: Float = SPATIAL_DEFAULT_MID
+        var trimDb: Float = SPATIAL_DEFAULT_TRIM
+
+        init(_ c: SpatialConfig) {
+            enabled = c.enabled; mode = c.mode; pairMask = Int(c.pairMask)
+            widthPct = c.widthPct; bassWidthPct = c.bassWidthPct; shelfHz = c.shelfHz
+            spanDeg = c.spanDeg; attenDb = c.attenDB; midPct = c.midPct; trimDb = c.trimDB
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = c.value(.enabled, false)
+            mode = c.value(.mode, SPATIAL_MODE_WIDTH)
+            pairMask = c.value(.pairMask, Int(SPATIAL_DEFAULT_PAIRS))
+            widthPct = c.value(.widthPct, SPATIAL_DEFAULT_WIDTH)
+            bassWidthPct = c.value(.bassWidthPct, SPATIAL_DEFAULT_BASS_WIDTH)
+            shelfHz = c.value(.shelfHz, SPATIAL_DEFAULT_SHELF)
+            spanDeg = c.value(.spanDeg, SPATIAL_DEFAULT_SPAN)
+            attenDb = c.value(.attenDb, SPATIAL_DEFAULT_ATTEN)
+            midPct = c.value(.midPct, SPATIAL_DEFAULT_MID)
+            trimDb = c.value(.trimDb, SPATIAL_DEFAULT_TRIM)
+        }
+
+        /// Values out of range are clamped as the firmware clamps them; an
+        /// unknown mode loads as width with the stage off.
+        var config: SpatialConfig {
+            var c = SpatialConfig()
+            let known = mode == SPATIAL_MODE_WIDTH || mode == SPATIAL_MODE_XTC
+            c.enabled = enabled && known
+            c.mode = known ? mode : SPATIAL_MODE_WIDTH
+            c.pairMask = UInt8(truncatingIfNeeded: pairMask)
+            c.widthPct = widthPct.clamped(to: SPATIAL_WIDTH_RANGE)
+            c.bassWidthPct = bassWidthPct.clamped(to: SPATIAL_WIDTH_RANGE)
+            c.shelfHz = shelfHz.clamped(to: SPATIAL_SHELF_RANGE)
+            c.spanDeg = spanDeg.clamped(to: SPATIAL_SPAN_RANGE)
+            c.attenDB = attenDb.clamped(to: SPATIAL_ATTEN_RANGE)
+            c.midPct = midPct.clamped(to: SPATIAL_MID_RANGE)
+            c.trimDB = trimDb.clamped(to: SPATIAL_TRIM_RANGE)
+            return c
         }
     }
 

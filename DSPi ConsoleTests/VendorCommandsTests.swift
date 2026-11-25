@@ -81,7 +81,7 @@ final class VendorCommandsTests: XCTestCase {
         XCTAssertFalse(probe.hasSet)
         let bulk = try XCTUnwrap(VendorCommandRegistry.info(for: VC.STORE.ALL_PARAMS))
         XCTAssertTrue(bulk.flags.contains(.bulk))
-        XCTAssertEqual(bulk.getLength, .fixed(6136))
+        XCTAssertEqual(bulk.getLength, .fixed(6284))
         XCTAssertEqual(VendorCommandRegistry.info(for: VC.FX.UPMIX_CONFIG)?.build, "PICO_RP2350")
     }
 }

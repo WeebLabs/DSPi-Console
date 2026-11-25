@@ -81,7 +81,7 @@ enum VC {
         static let OUTPUT_CONFIG_SAVE = VendorCommand(0x0221)
         /// Reset the live state to factory defaults; stored presets are kept and no flash is written. SET.
         static let FACTORY_RESET = VendorCommand(0x0230)
-        /// WireBulkParams V32; a SET must be the whole struct. GET and SET.
+        /// WireBulkParams V36; a SET must be the whole struct. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
         /// WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order. GET and SET.
         static let ALL_PARAMS_CHUNK = VendorCommand(0x0241)
@@ -252,7 +252,7 @@ enum VC {
         static let LOUDNESS_MASK = VendorCommand(0x0733)
     }
 
-    /// Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer.
+    /// Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer.
     enum FX {
         static let page: UInt8 = 0x08
         /// Crossfeed on or off (u8 bool). GET and SET.
@@ -337,10 +337,14 @@ enum VC {
         static let TUBE_MIX = VendorCommand(0x086C)
         /// Output trim in dB (f32, clamped). GET and SET.
         static let TUBE_TRIM = VendorCommand(0x086D)
-        /// Whole upmixer config (UpmixConfigPacket). GET and SET, PICO_RP2350 builds only.
+        /// Config of profile wValue, UpmixConfigPacket bytes 0 to 43. GET and SET, PICO_RP2350 builds only.
         static let UPMIX_CONFIG = VendorCommand(0x0880)
         /// Live upmixer telemetry (UpmixStatus). GET, PICO_RP2350 builds only.
         static let UPMIX_STATUS = VendorCommand(0x0881)
+        /// Routing of one generated channel, wValue = (profile << 8) | channel (UpmixRoute; trim clamped, reserved flag bits refused). GET and SET, PICO_RP2350 builds only.
+        static let UPMIX_ROUTE = VendorCommand(0x0882)
+        /// Sources, active counts, back offset and routes of profile wValue, UpmixConfigPacket bytes 44 to 79. GET and SET, PICO_RP2350 builds only.
+        static let UPMIX_CONFIG_EXT = VendorCommand(0x0883)
         /// Upmixer on or off (f32). GET and SET, PICO_RP2350 builds only.
         static let UPMIX_ENABLE = VendorCommand(0x0890)
         /// Centre mode (f32, rounded and clamped). GET and SET, PICO_RP2350 builds only.
@@ -369,6 +373,36 @@ enum VC {
         static let UPMIX_DECORR = VendorCommand(0x089C)
         /// Centre presence in dB (f32). GET and SET, PICO_RP2350 builds only.
         static let UPMIX_PRESENCE = VendorCommand(0x089D)
+        /// Source A input channel (f32, rounded; above 7 refused). GET and SET, PICO_RP2350 builds only.
+        static let UPMIX_SOURCE_A = VendorCommand(0x089E)
+        /// Source B input channel (f32, rounded; above 7 refused). GET and SET, PICO_RP2350 builds only.
+        static let UPMIX_SOURCE_B = VendorCommand(0x089F)
+        /// Input counts served, bit k = 2(k+1) channels (f32, rounded; bits above 3 refused). GET and SET, PICO_RP2350 builds only.
+        static let UPMIX_ACTIVE_COUNTS = VendorCommand(0x08A0)
+        /// Back pair arrival after the sides in ms (f32, stored as sent, used clamped to 0-10). GET and SET, PICO_RP2350 builds only.
+        static let UPMIX_BACK_OFFSET = VendorCommand(0x08A1)
+        /// Whole spatializer config (SpatialConfigPacket); floats clamped, a mode above 1 or a non-finite float refused. GET and SET.
+        static let SPATIAL_CONFIG = VendorCommand(0x08B0)
+        /// Spatializer on or off (u8 bool). GET and SET.
+        static let SPATIAL_ENABLE = VendorCommand(0x08B1)
+        /// Mode: 0 width, 1 crosstalk cancellation (u8; above 1 refused). GET and SET.
+        static let SPATIAL_MODE = VendorCommand(0x08B2)
+        /// Output pairs it runs on (u8 mask, masked to the pair count). GET and SET.
+        static let SPATIAL_PAIRS = VendorCommand(0x08B3)
+        /// Side width above the shelf corner in percent (f32, clamped 0-200). GET and SET.
+        static let SPATIAL_WIDTH = VendorCommand(0x08B4)
+        /// Side width below the shelf corner in percent (f32, clamped 0-200). GET and SET.
+        static let SPATIAL_BASS_WIDTH = VendorCommand(0x08B5)
+        /// Width shelf corner in Hz (f32, clamped 100-1500). GET and SET.
+        static let SPATIAL_SHELF = VendorCommand(0x08B6)
+        /// Speaker half-angle for crosstalk cancellation in degrees (f32, clamped 5-30). GET and SET.
+        static let SPATIAL_SPAN = VendorCommand(0x08B7)
+        /// Crosstalk cancellation attenuation per pass in dB (f32, clamped 2.5-20). GET and SET.
+        static let SPATIAL_ATTEN = VendorCommand(0x08B8)
+        /// Crosstalk cancellation mid-path amount in percent (f32, clamped 0-100). GET and SET.
+        static let SPATIAL_MID = VendorCommand(0x08B9)
+        /// Spatializer output trim in dB (f32, clamped -12-0). GET and SET.
+        static let SPATIAL_TRIM = VendorCommand(0x08BA)
     }
 
     /// Level meters, clip flags, spectrum analyser, signal generator.
@@ -528,6 +562,22 @@ enum VC {
         static let LOOP_PROF_BG_PACE = VendorCommand(0xF033)
         /// Zero every section, job and command worst time. SET, DSPI_LOOP_PROF builds only.
         static let LOOP_PROF_RESET = VendorCommand(0xF034)
+        /// Per core: u64 cycles, u32 calls, u32 samples, u32 min call cycles, u32 its samples. GET, DSPI_EQ_PROF builds only.
+        static let EQ_PROF = VendorCommand(0xF040)
+        /// Restart the per-call minimum on both cores. SET, DSPI_EQ_PROF builds only.
+        static let EQ_PROF_RESET_MIN = VendorCommand(0xF041)
+        /// Start a one-shot pin capture: u8 base, u8 count, u16 div int, u8 div frac, u8 0, u32 bytes (0 aborts). SET, DSPI_WIRECAP builds only.
+        static let WIRECAP_ARM = VendorCommand(0xF050)
+        /// Capture state, RXSTALL flag, pins, clk_sys Hz, divider, PIO, bytes, buffer size, sequence. GET, DSPI_WIRECAP builds only.
+        static let WIRECAP_STATUS = VendorCommand(0xF051)
+        /// Captured bytes, 256-byte chunk wValue. GET, DSPI_WIRECAP builds only.
+        static let WIRECAP_READ = VendorCommand(0xF052)
+        /// I2S clock generator on GPIO 24/25: SET u8 enable, u32 rate; GET status. GET and SET, DSPI_WIRECAP builds only.
+        static let WIRECAP_CLKGEN = VendorCommand(0xF053)
+        /// Inject one clock glitch: u8 kind (1 runt, 2 missing BCK, 3 LRCLK early, 4 late), u8 cells. SET, DSPI_WIRECAP builds only.
+        static let WIRECAP_CLKGEN_GLITCH = VendorCommand(0xF054)
+        /// Request an output rate change through the host path, u32 Hz (USB input only). SET, DSPI_WIRECAP builds only.
+        static let WIRECAP_RATE = VendorCommand(0xF055)
     }
 }
 
@@ -540,7 +590,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x05, name: "ROUTE", revision: 1),
         VendorPageInfo(number: 0x06, name: "FILTER", revision: 1),
         VendorPageInfo(number: 0x07, name: "DYN", revision: 1),
-        VendorPageInfo(number: 0x08, name: "FX", revision: 1),
+        VendorPageInfo(number: 0x08, name: "FX", revision: 3),
         VendorPageInfo(number: 0x09, name: "MEAS", revision: 1),
         VendorPageInfo(number: 0x0A, name: "CS", revision: 1),
         VendorPageInfo(number: 0x0B, name: "XPORT", revision: 1),
@@ -672,7 +722,7 @@ extension VendorCommandRegistry {
                           flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS, pageName: "STORE", name: "ALL_PARAMS",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(6136), setMin: 0, setMax: 0,
+                          getLength: .fixed(6284), setMin: 0, setMax: 0,
                           flags: [.bulk, .deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS_CHUNK, pageName: "STORE", name: "ALL_PARAMS_CHUNK",
                           hasGet: true, hasSet: true, address: .offset,
@@ -1123,69 +1173,137 @@ extension VendorCommandRegistry {
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.FX.UPMIX_CONFIG, pageName: "FX", name: "UPMIX_CONFIG",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(44), setMin: 44, setMax: 44,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_STATUS, pageName: "FX", name: "UPMIX_STATUS",
                           hasGet: true, hasSet: false, address: .none,
-                          getLength: .fixed(16), setMin: 0, setMax: 0,
+                          getLength: .fixed(32), setMin: 0, setMax: 0,
                           flags: [], build: "PICO_RP2350"),
+        VendorCommandInfo(command: VC.FX.UPMIX_ROUTE, pageName: "FX", name: "UPMIX_ROUTE",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: "PICO_RP2350"),
+        VendorCommandInfo(command: VC.FX.UPMIX_CONFIG_EXT, pageName: "FX", name: "UPMIX_CONFIG_EXT",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(36), setMin: 36, setMax: 36,
+                          flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_ENABLE, pageName: "FX", name: "UPMIX_ENABLE",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_CENTER_MODE, pageName: "FX", name: "UPMIX_CENTER_MODE",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_SURROUND_MODE, pageName: "FX", name: "UPMIX_SURROUND_MODE",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_STRENGTH, pageName: "FX", name: "UPMIX_STRENGTH",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_CENTER_WIDTH, pageName: "FX", name: "UPMIX_CENTER_WIDTH",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_THRESHOLD, pageName: "FX", name: "UPMIX_THRESHOLD",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_ATTACK, pageName: "FX", name: "UPMIX_ATTACK",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_RELEASE, pageName: "FX", name: "UPMIX_RELEASE",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_DET_HPF, pageName: "FX", name: "UPMIX_DET_HPF",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_SUR_DELAY, pageName: "FX", name: "UPMIX_SUR_DELAY",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_SUR_HPF, pageName: "FX", name: "UPMIX_SUR_HPF",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_SUR_LPF, pageName: "FX", name: "UPMIX_SUR_LPF",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_DECORR, pageName: "FX", name: "UPMIX_DECORR",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.FX.UPMIX_PRESENCE, pageName: "FX", name: "UPMIX_PRESENCE",
-                          hasGet: true, hasSet: true, address: .none,
+                          hasGet: true, hasSet: true, address: .index,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: "PICO_RP2350"),
+        VendorCommandInfo(command: VC.FX.UPMIX_SOURCE_A, pageName: "FX", name: "UPMIX_SOURCE_A",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: "PICO_RP2350"),
+        VendorCommandInfo(command: VC.FX.UPMIX_SOURCE_B, pageName: "FX", name: "UPMIX_SOURCE_B",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: "PICO_RP2350"),
+        VendorCommandInfo(command: VC.FX.UPMIX_ACTIVE_COUNTS, pageName: "FX", name: "UPMIX_ACTIVE_COUNTS",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: "PICO_RP2350"),
+        VendorCommandInfo(command: VC.FX.UPMIX_BACK_OFFSET, pageName: "FX", name: "UPMIX_BACK_OFFSET",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: "PICO_RP2350"),
+        VendorCommandInfo(command: VC.FX.SPATIAL_CONFIG, pageName: "FX", name: "SPATIAL_CONFIG",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(32), setMin: 32, setMax: 32,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_ENABLE, pageName: "FX", name: "SPATIAL_ENABLE",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_MODE, pageName: "FX", name: "SPATIAL_MODE",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_PAIRS, pageName: "FX", name: "SPATIAL_PAIRS",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_WIDTH, pageName: "FX", name: "SPATIAL_WIDTH",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_BASS_WIDTH, pageName: "FX", name: "SPATIAL_BASS_WIDTH",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_SHELF, pageName: "FX", name: "SPATIAL_SHELF",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_SPAN, pageName: "FX", name: "SPATIAL_SPAN",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_ATTEN, pageName: "FX", name: "SPATIAL_ATTEN",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_MID, pageName: "FX", name: "SPATIAL_MID",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.FX.SPATIAL_TRIM, pageName: "FX", name: "SPATIAL_TRIM",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.MEAS.LEVELS, pageName: "MEAS", name: "LEVELS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .variable, setMin: 0, setMax: 0,
@@ -1454,5 +1572,37 @@ extension VendorCommandRegistry {
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
                           flags: [], build: "DSPI_LOOP_PROF"),
+        VendorCommandInfo(command: VC.DIAG.EQ_PROF, pageName: "DIAG", name: "EQ_PROF",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(48), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_EQ_PROF"),
+        VendorCommandInfo(command: VC.DIAG.EQ_PROF_RESET_MIN, pageName: "DIAG", name: "EQ_PROF_RESET_MIN",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_EQ_PROF"),
+        VendorCommandInfo(command: VC.DIAG.WIRECAP_ARM, pageName: "DIAG", name: "WIRECAP_ARM",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 10, setMax: 10,
+                          flags: [], build: "DSPI_WIRECAP"),
+        VendorCommandInfo(command: VC.DIAG.WIRECAP_STATUS, pageName: "DIAG", name: "WIRECAP_STATUS",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(32), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_WIRECAP"),
+        VendorCommandInfo(command: VC.DIAG.WIRECAP_READ, pageName: "DIAG", name: "WIRECAP_READ",
+                          hasGet: true, hasSet: false, address: .index,
+                          getLength: .variable, setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_WIRECAP"),
+        VendorCommandInfo(command: VC.DIAG.WIRECAP_CLKGEN, pageName: "DIAG", name: "WIRECAP_CLKGEN",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(24), setMin: 5, setMax: 5,
+                          flags: [], build: "DSPI_WIRECAP"),
+        VendorCommandInfo(command: VC.DIAG.WIRECAP_CLKGEN_GLITCH, pageName: "DIAG", name: "WIRECAP_CLKGEN_GLITCH",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 2, setMax: 2,
+                          flags: [], build: "DSPI_WIRECAP"),
+        VendorCommandInfo(command: VC.DIAG.WIRECAP_RATE, pageName: "DIAG", name: "WIRECAP_RATE",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 4, setMax: 4,
+                          flags: [], build: "DSPI_WIRECAP"),
     ]
 }

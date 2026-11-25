@@ -554,6 +554,47 @@ private enum ParamOffsetDecoder {
             }
         }
 
+        // Upmixer v2 (6136..6251) - profile 0's extension, then profile 1 whole.
+        if off >= BULK_UPMIX2_OFFSET && off < BULK_UPMIX2_OFFSET + WIRE_UPMIX2_PARAMS_SIZE {
+            var rel = off - BULK_UPMIX2_OFFSET
+            let profile: Int
+            var isExt = true
+            if rel < UPMIX_CONFIG_EXT_SIZE {
+                profile = 0
+            } else {
+                profile = 1
+                rel -= UPMIX_CONFIG_EXT_SIZE
+                if rel < UPMIX_CONFIG_PACKET_SIZE { isExt = false } else { rel -= UPMIX_CONFIG_PACKET_SIZE }
+            }
+            let pfx = "upmix.p\(profile)"
+            if !isExt { return ("\(pfx).base+\(rel)", fmtHex(payload)) }
+            switch rel {
+            case 0: return ("\(pfx).src_a", fmtHex(payload))
+            case 1: return ("\(pfx).src_b", fmtHex(payload))
+            case 2: return ("\(pfx).active_counts", fmtHex(payload))
+            case 4: return ("\(pfx).back_offset_ms", fmtFloat(payload, suffix: " ms"))
+            default:
+                if rel >= 8 { return ("\(pfx).route[\((rel - 8) / 4)]+\((rel - 8) % 4)", fmtHex(payload)) }
+            }
+        }
+
+        // Stereo spatializer (6252..6283) - WireSpatialParams.
+        if off >= BULK_SPATIAL_OFFSET && off < BULK_SPATIAL_OFFSET + SPATIAL_CONFIG_SIZE {
+            switch off - BULK_SPATIAL_OFFSET {
+            case 0:  return ("spatial.enabled", fmtBool(payload))
+            case 1:  return ("spatial.mode", (payload.first ?? 0) == 1 ? "XTC" : "width")
+            case 2:  return ("spatial.pair_mask", fmtHex(payload))
+            case 4:  return ("spatial.width_pct", fmtFloat(payload, suffix: "%"))
+            case 8:  return ("spatial.bass_width_pct", fmtFloat(payload, suffix: "%"))
+            case 12: return ("spatial.shelf_hz", fmtFloat(payload, suffix: " Hz"))
+            case 16: return ("spatial.span_deg", fmtFloat(payload, suffix: "°"))
+            case 20: return ("spatial.atten_db", fmtFloat(payload, suffix: " dB"))
+            case 24: return ("spatial.mid_pct", fmtFloat(payload, suffix: "%"))
+            case 28: return ("spatial.trim_db", fmtFloat(payload, suffix: " dB"))
+            default: break
+            }
+        }
+
         // Fallback — unknown offset
         return (String(format: "offset=0x%04X size=%d", off, sz), fmtHex(payload))
     }

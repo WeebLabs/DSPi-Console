@@ -79,22 +79,13 @@ extension PresetDocument {
         }
 
         if vm.firmwareSupportsUpmixer {
-            var block = UpmixBlock()
-            block.enabled = vm.upmixEnabled
-            block.centerMode = vm.upmix.centerMode
-            block.surroundMode = vm.upmix.surroundMode
-            block.strengthPct = vm.upmix.strengthPct
-            block.centerWidthPct = vm.upmix.centerWidthPct
-            block.thresholdPct = vm.upmix.thresholdPct
-            block.attackMs = vm.upmix.attackMs
-            block.releaseMs = vm.upmix.releaseMs
-            block.detectorHpfHz = vm.upmix.detectorHpfHz
-            block.surroundDelayMs = vm.upmix.surroundDelayMs
-            block.surroundHpfHz = vm.upmix.surroundHpfHz
-            block.surroundLpfHz = vm.upmix.surroundLpfHz
-            block.decorrPct = vm.upmix.decorrPct
-            block.presenceDb = vm.upmix.presenceDB
+            var block = UpmixBlock(vm.upmix.profiles[0])
+            block.additionalProfiles = vm.upmix.profiles.dropFirst().map(UpmixBlock.init)
             doc.upmix = block
+        }
+
+        if vm.firmwareSupportsSpatializer {
+            doc.spatial = SpatialBlock(vm.spatial.config(enabled: vm.spatialEnabled))
         }
 
         if vm.firmwareSupportsSubharm {
@@ -688,22 +679,29 @@ enum PresetDocumentApply {
 
         if let upmix = doc.upmix {
             if vm.firmwareSupportsUpmixer {
-                vm.setUpmixCenterMode(upmix.centerMode)
-                vm.setUpmixSurroundMode(upmix.surroundMode)
-                vm.setUpmixStrength(upmix.strengthPct)
-                vm.setUpmixCenterWidth(upmix.centerWidthPct)
-                vm.setUpmixThreshold(upmix.thresholdPct)
-                vm.setUpmixAttack(upmix.attackMs)
-                vm.setUpmixRelease(upmix.releaseMs)
-                vm.setUpmixDetectorHpf(upmix.detectorHpfHz)
-                vm.setUpmixSurroundDelay(upmix.surroundDelayMs)
-                vm.setUpmixSurroundHpf(upmix.surroundHpfHz)
-                vm.setUpmixSurroundLpf(upmix.surroundLpfHz)
-                vm.setUpmixDecorr(upmix.decorrPct)
-                vm.setUpmixPresence(upmix.presenceDb)
-                vm.setUpmixEnabled(upmix.enabled)
+                var p0 = upmix.profile
+                if upmix.isV1 {
+                    // A v1 device routed through matrix rows 0-4; derive the
+                    // routes from the document's matrix as the firmware does for
+                    // an old preset slot (v2 spec §8.1).
+                    p0.routes = UpmixProfile.migratedRoutes(from: doc.matrix.map {
+                        UpmixProfile.MigrationCrosspoint(input: $0.input, output: $0.output, enabled: $0.enabled,
+                                                         gainDB: $0.gainDb, invert: $0.invert)
+                    }, outputs: vm.numOutputChannels)
+                }
+                vm.applyUpmixProfile(p0, profile: 0)
+                let p1 = upmix.additionalProfiles?.first?.profile ?? UpmixProfile()
+                vm.applyUpmixProfile(p1, profile: 1)
             } else {
                 report.skip("Stereo upmixer (not supported by this device)")
+            }
+        }
+
+        if let spatial = doc.spatial {
+            if vm.firmwareSupportsSpatializer {
+                vm.applySpatialConfig(spatial.config)
+            } else {
+                report.skip("Stereo spatializer (not supported by this firmware)")
             }
         }
     }

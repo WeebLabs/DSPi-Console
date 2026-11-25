@@ -69,8 +69,8 @@ final class SpdifInputWireTests: XCTestCase {
     /// V34 reuses two WireInputConfig bytes: +11 becomes the S/PDIF block count
     /// and +14 the input block switch mask plus one.  The section stays 16 bytes.
     func testWireInputConfigLayout() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 34)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6136)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 36)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 6284)
         // +8/+9/+10 optional pins, +11 S/PDIF count, +12 I2S clock mode, +13 ADAT
         // pin, +14 block switches, +15 ADAT clock mode - filling the section.
         XCTAssertEqual(BULK_INPUT_SPDIF_RX_COUNT_OFFSET, BULK_INPUT_CONFIG_OFFSET + 11)

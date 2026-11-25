@@ -45,13 +45,13 @@ final class LimiterWireTests: XCTestCase {
     /// V32 appends WireLimiterParams (9 x 12 bytes) as the final section at
     /// 6028, taking the flat layout to 6136 bytes.
     func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 34)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6136)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 36)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 6284)
         XCTAssertEqual(BULK_LIMITER_OFFSET, 6028)
         XCTAssertEqual(WIRE_LIMITER_OUTPUT_SIZE, 12)
         XCTAssertEqual(WIRE_LIMITER_PARAMS_SIZE, 108)
         XCTAssertEqual(BULK_TUBE_OFFSET + WIRE_TUBE_PARAMS_SIZE, BULK_LIMITER_OFFSET)
-        XCTAssertEqual(BULK_LIMITER_OFFSET + WIRE_LIMITER_PARAMS_SIZE, Int(BULK_PARAMS_SIZE))
+        XCTAssertEqual(BULK_LIMITER_OFFSET + WIRE_LIMITER_PARAMS_SIZE, BULK_UPMIX2_OFFSET)
     }
 
     /// Encodes one record and decodes it at the offsets `fetchAllParams` uses.

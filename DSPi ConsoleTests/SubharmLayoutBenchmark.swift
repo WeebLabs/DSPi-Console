@@ -40,7 +40,7 @@ final class SubharmLayoutBenchmark: XCTestCase {
     @MainActor
     func testUpmixTelemetryPublishCost() throws {
         let vm = AppState.shared.viewModel
-        vm.firmwareWireFormatVersion = 31
+        vm.firmwareWireFormatVersion = 36
         vm.platformName = "RP2350"
         let controller = UpmixerWindowController()
         controller.show(vm: vm)

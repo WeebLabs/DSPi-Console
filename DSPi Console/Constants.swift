@@ -433,13 +433,65 @@ let UPMIX_SURROUND_MODE_ADAPTIVE: Int = 2
 // UpmixStatus.parked_reason (spec §6.3).
 let UPMIX_PARKED_ACTIVE:        UInt8 = 0
 let UPMIX_PARKED_DISABLED:      UInt8 = 1
-let UPMIX_PARKED_NOT_STEREO:    UInt8 = 2
+/// v2: no enabled profile serves the active input count (v1: input not stereo).
+let UPMIX_PARKED_NO_PROFILE:    UInt8 = 2
 let UPMIX_PARKED_RATE_TOO_HIGH: UInt8 = 3
+let UPMIX_PARKED_NO_SOURCE:     UInt8 = 4   // a source channel is not present
+let UPMIX_PARKED_FADING:        UInt8 = 5
+let UPMIX_PARKED_NOTHING_ROUTED: UInt8 = 6
 
-/// Exact byte length of UpmixConfigPacket / WireUpmixParams (spec §6.1).
+/// Byte length of UpmixConfigPacket bytes 0..43 (FX.UPMIX_CONFIG).
 let UPMIX_CONFIG_PACKET_SIZE: Int    = 44
-/// Byte length of the UpmixStatus telemetry response (spec §6.3).
-let UPMIX_STATUS_SIZE: UInt16        = 16
+/// Byte length of UpmixConfigPacket bytes 44..79 (FX.UPMIX_CONFIG_EXT).
+let UPMIX_CONFIG_EXT_SIZE: Int       = 36
+/// Byte length of the UpmixStatus telemetry response (v2 spec §7.4).
+let UPMIX_STATUS_SIZE: UInt16        = 32
+
+// Upmixer v2 (wire V35): two profiles, selectable source pair, module routing.
+// Per-parameter commands take wValue = profile; FX.UPMIX_ROUTE takes
+// (profile << 8) | generated channel.
+let UPMIX_PARAM_SRC_A:         UInt16 = 14
+let UPMIX_PARAM_SRC_B:         UInt16 = 15
+let UPMIX_PARAM_ACTIVE_COUNTS: UInt16 = 16
+let UPMIX_PARAM_BACK_OFFSET:   UInt16 = 17
+let UPMIX_NUM_PROFILES: Int          = 2
+/// Generated channels: A', B', C, SA, SB, BA, BB.
+let UPMIX_NUM_GEN: Int               = 7
+/// Role-neutral names (the source can be any pair) and their short forms.
+let UPMIX_GEN_NAMES = ["Front A", "Front B", "Centre", "Side A", "Side B", "Back A", "Back B"]
+let UPMIX_GEN_SHORT = ["A′", "B′", "C", "SA", "SB", "BA", "BB"]
+let UPMIX_GEN_A: Int  = 0, UPMIX_GEN_B: Int = 1, UPMIX_GEN_C: Int = 2
+let UPMIX_GEN_SA: Int = 3, UPMIX_GEN_SB: Int = 4, UPMIX_GEN_BA: Int = 5, UPMIX_GEN_BB: Int = 6
+/// Route trim in 0.5 dB steps: -40..+6 dB.
+let UPMIX_TRIM_MIN_Q1: Int           = -80
+let UPMIX_TRIM_MAX_Q1: Int           = 12
+let UPMIX_ROUTE_INVERT: UInt8        = 0x01
+/// active_counts bit k = 2(k+1) active input channels.
+let UPMIX_COUNTS_MASK: UInt8         = 0x0F
+let UPMIX_DEFAULT_ACTIVE_COUNTS: UInt8 = 0x01
+let UPMIX_BACK_OFFSET_MIN: Float     = 0
+let UPMIX_BACK_OFFSET_MAX: Float     = 10
+let UPMIX_DEFAULT_BACK_OFFSET: Float = 2
+
+// Stereo Spatializer (wire V36, FX 0xB0-0xBA, both platforms).  One global
+// configuration applied to the output pairs in the pair mask.
+let SPATIAL_MODE_WIDTH: Int          = 0
+let SPATIAL_MODE_XTC: Int            = 1
+let SPATIAL_CONFIG_SIZE: Int         = 32
+let SPATIAL_WIDTH_RANGE: ClosedRange<Float>  = 0...200
+let SPATIAL_SHELF_RANGE: ClosedRange<Float>  = 100...1500
+let SPATIAL_SPAN_RANGE: ClosedRange<Float>   = 5...30
+let SPATIAL_ATTEN_RANGE: ClosedRange<Float>  = 2.5...20
+let SPATIAL_MID_RANGE: ClosedRange<Float>    = 0...100
+let SPATIAL_TRIM_RANGE: ClosedRange<Float>   = -12...0
+let SPATIAL_DEFAULT_PAIRS: UInt8     = 0x01
+let SPATIAL_DEFAULT_WIDTH: Float     = 125
+let SPATIAL_DEFAULT_BASS_WIDTH: Float = 150
+let SPATIAL_DEFAULT_SHELF: Float     = 700
+let SPATIAL_DEFAULT_SPAN: Float      = 10
+let SPATIAL_DEFAULT_ATTEN: Float     = 3
+let SPATIAL_DEFAULT_MID: Float       = 100
+let SPATIAL_DEFAULT_TRIM: Float      = 0
 
 // Matrix mixer request codes
 
@@ -514,6 +566,12 @@ let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restore
 // Channel name request codes
 
 // Bulk parameter transfer request codes
+/// Wire format V36 (Stereo Spatializer): appends a 32-byte WireSpatialParams
+/// section at offset 6252, taking the layout to 6284 bytes.  Both platforms.
+/// Wire format V35 (Upmixer v2): appends a 116-byte WireUpmixV2Params section
+/// at offset 6136 - profile 0's packet bytes 44..79 (sources, active counts,
+/// back offset, routes), then profile 1's whole 80-byte packet.  Zeroed on
+/// RP2040.  Profile 0's first 44 bytes stay at BULK_UPMIX_OFFSET.
 /// Wire format V32 (Output Limiter): appends a 108-byte WireLimiterParams
 /// section at offset 6028, one 12-byte record per output slot, growing the flat
 /// layout from 6028 to 6136 bytes.  Present on both platforms.
@@ -570,12 +628,12 @@ let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restore
 /// (appending the detector/apply channel masks), shifting every section after the
 /// leveller by +4 and the flat layout from 5872 to 5876 bytes (RP2350).
 /// Compatibility is intentionally broken - only this layout is accepted.
-let WIRE_FORMAT_VERSION: Int            = 34
-/// Full V34 bulk transfer size (RP2350; RP2040 zero-pads the same layout).
+let WIRE_FORMAT_VERSION: Int            = 36
+/// Full V36 bulk transfer size (RP2350; RP2040 zero-pads the same layout).
 /// V26/V27/V28 all reused bytes inside existing sections; V29 appended the
-/// subharm section, V30 grew it from 16 to 36 bytes, V31 appended tube and V32
-/// appended the limiter.
-let BULK_PARAMS_SIZE: UInt16            = 6136
+/// subharm section, V30 grew it from 16 to 36 bytes, V31 appended tube, V32
+/// the limiter, V35 the upmixer v2 profiles and V36 the spatializer.
+let BULK_PARAMS_SIZE: UInt16            = 6284
 let WIRE_BULK_PARAMS_V19_SIZE: Int      = 5876
 
 // --- V16 absolute section offsets (see 8-channel-usb-input spec §9) ---
@@ -648,9 +706,15 @@ let BULK_LIMITER_OFFSET: Int            = 6028
 let WIRE_LIMITER_OUTPUT_SIZE: Int       = 12
 /// Output slots in the wire layout (RP2350 max: eight S/PDIF or I2S, one PDM).
 let WIRE_MAX_OUTPUT_CHANNELS: Int       = 9
-/// Bytes in WireLimiterParams.  It is the last section, so this takes the image
-/// to its full size.
+/// Bytes in WireLimiterParams.
 let WIRE_LIMITER_PARAMS_SIZE: Int       = WIRE_LIMITER_OUTPUT_SIZE * WIRE_MAX_OUTPUT_CHANNELS
+/// WireUpmixV2Params (V35): profile 0's 36-byte extension (+0), profile 1's
+/// 44-byte base (+36) and its extension (+80).
+let BULK_UPMIX2_OFFSET: Int             = 6136
+let WIRE_UPMIX2_PARAMS_SIZE: Int        = 116
+/// WireSpatialParams (V36), byte-identical to SpatialConfigPacket.  The last
+/// section, so it takes the image to its full size.
+let BULK_SPATIAL_OFFSET: Int            = 6252
 
 /// Bytes per WireCrosspoint (enabled, phase_invert, reserved[2], gain_db).
 let WIRE_CROSSPOINT_SIZE: Int           = 8

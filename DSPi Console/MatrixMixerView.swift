@@ -101,10 +101,8 @@ struct MatrixMixerView: View {
     private var is8ch: Bool { vm.supports8chInput }
 
     private var matrixInputs: [MatrixInput] {
-        // In stereo + upmix mode the row count exceeds the plain input count and
-        // rows 2-4 carry contextual Upmix C / Ls / Rs labels (spec §3).
-        (0..<max(vm.matrixSourceRowCount, 1)).map { i in
-            MatrixInput(index: i, name: vm.matrixRowShortName(i), color: MatrixInput.color(for: i))
+        (0..<max(vm.numMatrixInputs, 1)).map { i in
+            MatrixInput(index: i, name: vm.inputChannelName(i), color: MatrixInput.color(for: i))
         }
     }
 
@@ -130,8 +128,7 @@ struct MatrixMixerView: View {
             if is8ch {
                 // 8 input rows make a tall/wide table; let the (resizable) window
                 // scroll it rather than forcing an oversized fixed size.  The
-                // stereo + upmixer matrix (up to 5 rows) stays fixed-size so the
-                // window can shrink-to-fit when the upmixer is toggled off.
+                // stereo matrix stays fixed-size and shrinks to fit.
                 ScrollView([.vertical, .horizontal]) {
                     VStack(spacing: 0) { unifiedSection }
                         .padding()
@@ -331,6 +328,9 @@ struct MatrixMixerView: View {
             outputColor: out.color,
             outlineColor: conflictOutline
         )
+        .overlay(alignment: .top) {
+            UpmixClaimBadge(vm: vm, upmix: vm.upmix, row: input.index, output: out.index)
+        }
         .frame(width: columnWidth)
         .saturation(enabled ? 1.0 : 0.0)
         .opacity(enabled ? 1.0 : 0.3)
@@ -446,9 +446,9 @@ struct MatrixMixerView: View {
                     .foregroundColor(input.color)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .help(vm.matrixRowFullName(input.index))
+                    .help(vm.inputChannelName(input.index))
                 CompactGainField(gain: matrixInputTrimBinding(input.index))
-                    .help("Input trim (preamp) for \(vm.matrixRowFullName(input.index))")
+                    .help("Input trim (preamp) for \(vm.inputChannelName(input.index))")
             }
             .frame(width: labelWidth)
         } else {
@@ -458,7 +458,7 @@ struct MatrixMixerView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(width: labelWidth, alignment: .center)
-                .help(vm.matrixRowFullName(input.index))
+                .help(vm.inputChannelName(input.index))
         }
     }
 
@@ -806,6 +806,34 @@ struct MatrixPoint: View {
             withAnimation(.easeInOut(duration: 0.12)) {
                 isHovering = hovering
             }
+        }
+    }
+}
+
+// MARK: - Upmixer claim marker
+
+/// Marks a crosspoint whose row the upmixer replaces on this output (v2 spec
+/// §6.2): while the upmixer runs, the output carries the routed generated
+/// channels instead of this row.  The crosspoint stays: it is the mix the
+/// output falls back to when the upmixer parks.  Observes the upmixer
+/// parameters itself so a routing edit refreshes the marks without the matrix.
+private struct UpmixClaimBadge: View {
+    @ObservedObject var vm: DSPViewModel
+    @ObservedObject var upmix: UpmixParameters
+    let row: Int
+    let output: Int
+
+    var body: some View {
+        let gens = vm.upmixClaims(row: row, output: output)
+        if !gens.isEmpty {
+            Text("UPMIX")
+                .font(.system(size: 7, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 3)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.purple.opacity(0.85)))
+                .offset(y: -1)
+                .help("Taken by the Upmixer: while it runs, this output carries \(gens.map { UPMIX_GEN_NAMES[$0] }.joined(separator: " + ")) in place of this input. The crosspoint stays as the mix used when the upmixer is idle.")
         }
     }
 }

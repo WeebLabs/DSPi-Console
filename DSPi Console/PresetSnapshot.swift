@@ -90,20 +90,8 @@ struct PresetSnapshot: Equatable {
     /// One entry per wire slot; slots past the device's outputs stay at the
     /// defaults on both sides, so they never show as a change.
     let limiterOutputs: [LimiterOutputSettings]
-    let upmixEnabled: Bool
-    let upmixCenterMode: Int
-    let upmixSurroundMode: Int
-    let upmixStrengthPct: Float
-    let upmixCenterWidthPct: Float
-    let upmixThresholdPct: Float
-    let upmixAttackMs: Float
-    let upmixReleaseMs: Float
-    let upmixDetectorHpfHz: Float
-    let upmixSurroundDelayMs: Float
-    let upmixSurroundHpfHz: Float
-    let upmixSurroundLpfHz: Float
-    let upmixDecorrPct: Float
-    let upmixPresenceDB: Float
+    let upmixProfiles: [UpmixProfile]
+    let spatial: SpatialConfig
     let levellerEnabled: Bool
     let levellerAmount: Float
     let levellerSpeed: Int
@@ -395,53 +383,15 @@ extension PresetSnapshot {
         }
 
         // Stereo Upmixer
-        if old.upmixEnabled != new.upmixEnabled {
-            changes.append(.init(category: "Upmix", description: "Stereo Upmixer: \(new.upmixEnabled ? "enabled" : "disabled")"))
+        for p in 0..<min(old.upmixProfiles.count, new.upmixProfiles.count) {
+            for d in upmixProfileChanges(old.upmixProfiles[p], new.upmixProfiles[p]) {
+                changes.append(.init(category: "Upmix", description: "Upmixer profile \(p + 1): \(d)"))
+            }
         }
-        if old.upmixCenterMode != new.upmixCenterMode {
-            let names = ["Sinner", "Logician", "Off"]   // Off is wire value 2
-            let o = old.upmixCenterMode < names.count ? names[old.upmixCenterMode] : "\(old.upmixCenterMode)"
-            let n = new.upmixCenterMode < names.count ? names[new.upmixCenterMode] : "\(new.upmixCenterMode)"
-            changes.append(.init(category: "Upmix", description: "Centre mode: \(o) → \(n)"))
-        }
-        if old.upmixSurroundMode != new.upmixSurroundMode {
-            let names = ["Off", "Sinner", "Logician"]
-            let o = old.upmixSurroundMode < names.count ? names[old.upmixSurroundMode] : "\(old.upmixSurroundMode)"
-            let n = new.upmixSurroundMode < names.count ? names[new.upmixSurroundMode] : "\(new.upmixSurroundMode)"
-            changes.append(.init(category: "Upmix", description: "Surround mode: \(o) → \(n)"))
-        }
-        if old.upmixStrengthPct != new.upmixStrengthPct {
-            changes.append(.init(category: "Upmix", description: "Centre strength: \(formatVal(old.upmixStrengthPct))% → \(formatVal(new.upmixStrengthPct))%"))
-        }
-        if old.upmixCenterWidthPct != new.upmixCenterWidthPct {
-            changes.append(.init(category: "Upmix", description: "Centre width: \(formatVal(old.upmixCenterWidthPct))% → \(formatVal(new.upmixCenterWidthPct))%"))
-        }
-        if old.upmixThresholdPct != new.upmixThresholdPct {
-            changes.append(.init(category: "Upmix", description: "Correlation threshold: \(formatVal(old.upmixThresholdPct))% → \(formatVal(new.upmixThresholdPct))%"))
-        }
-        if old.upmixAttackMs != new.upmixAttackMs {
-            changes.append(.init(category: "Upmix", description: "Centre attack: \(formatVal(old.upmixAttackMs)) ms → \(formatVal(new.upmixAttackMs)) ms"))
-        }
-        if old.upmixReleaseMs != new.upmixReleaseMs {
-            changes.append(.init(category: "Upmix", description: "Centre release: \(formatVal(old.upmixReleaseMs)) ms → \(formatVal(new.upmixReleaseMs)) ms"))
-        }
-        if old.upmixDetectorHpfHz != new.upmixDetectorHpfHz {
-            changes.append(.init(category: "Upmix", description: "Detector HPF: \(formatVal(old.upmixDetectorHpfHz)) Hz → \(formatVal(new.upmixDetectorHpfHz)) Hz"))
-        }
-        if old.upmixSurroundDelayMs != new.upmixSurroundDelayMs {
-            changes.append(.init(category: "Upmix", description: "Surround delay: \(formatVal(old.upmixSurroundDelayMs)) ms → \(formatVal(new.upmixSurroundDelayMs)) ms"))
-        }
-        if old.upmixSurroundHpfHz != new.upmixSurroundHpfHz {
-            changes.append(.init(category: "Upmix", description: "Surround HPF: \(formatVal(old.upmixSurroundHpfHz)) Hz → \(formatVal(new.upmixSurroundHpfHz)) Hz"))
-        }
-        if old.upmixSurroundLpfHz != new.upmixSurroundLpfHz {
-            changes.append(.init(category: "Upmix", description: "Surround LPF: \(formatVal(old.upmixSurroundLpfHz)) Hz → \(formatVal(new.upmixSurroundLpfHz)) Hz"))
-        }
-        if old.upmixDecorrPct != new.upmixDecorrPct {
-            changes.append(.init(category: "Upmix", description: "Decorrelation: \(formatVal(old.upmixDecorrPct))% → \(formatVal(new.upmixDecorrPct))%"))
-        }
-        if old.upmixPresenceDB != new.upmixPresenceDB {
-            changes.append(.init(category: "Upmix", description: "Centre presence: \(formatVal(old.upmixPresenceDB)) dB → \(formatVal(new.upmixPresenceDB)) dB"))
+
+        // Stereo Spatializer
+        for d in spatialChanges(old.spatial, new.spatial) {
+            changes.append(.init(category: "Spatializer", description: d))
         }
 
         // Volume Leveller
@@ -704,5 +654,69 @@ enum PresetAlerts {
         default:
             return .cancel
         }
+    }
+}
+
+// MARK: - Upmixer and spatializer diffs
+
+extension PresetSnapshot {
+    /// Human-readable differences between two upmixer profiles.
+    static func upmixProfileChanges(_ o: UpmixProfile, _ n: UpmixProfile) -> [String] {
+        guard o != n else { return [] }
+        var out: [String] = []
+        let centreNames = ["Sinner", "Logician", "Off"]   // Off is wire value 2
+        let surNames = ["Off", "Sinner", "Logician"]
+        func name(_ names: [String], _ v: Int) -> String { v >= 0 && v < names.count ? names[v] : "\(v)" }
+        if o.enabled != n.enabled { out.append(n.enabled ? "enabled" : "disabled") }
+        if o.centerMode != n.centerMode {
+            out.append("centre mode \(name(centreNames, o.centerMode)) → \(name(centreNames, n.centerMode))")
+        }
+        if o.surroundMode != n.surroundMode {
+            out.append("surround mode \(name(surNames, o.surroundMode)) → \(name(surNames, n.surroundMode))")
+        }
+        let floats: [(String, KeyPath<UpmixProfile, Float>, String)] = [
+            ("centre strength", \.strengthPct, "%"), ("centre width", \.centerWidthPct, "%"),
+            ("correlation threshold", \.thresholdPct, "%"), ("centre attack", \.attackMs, " ms"),
+            ("centre release", \.releaseMs, " ms"), ("detector HPF", \.detectorHpfHz, " Hz"),
+            ("surround delay", \.surroundDelayMs, " ms"), ("surround HPF", \.surroundHpfHz, " Hz"),
+            ("surround LPF", \.surroundLpfHz, " Hz"), ("decorrelation", \.decorrPct, "%"),
+            ("centre presence", \.presenceDB, " dB"), ("back offset", \.backOffsetMs, " ms"),
+        ]
+        for (label, kp, unit) in floats where o[keyPath: kp] != n[keyPath: kp] {
+            out.append("\(label) \(formatVal(o[keyPath: kp]))\(unit) → \(formatVal(n[keyPath: kp]))\(unit)")
+        }
+        if o.srcA != n.srcA || o.srcB != n.srcB {
+            out.append("sources \(o.srcA + 1)/\(o.srcB + 1) → \(n.srcA + 1)/\(n.srcB + 1)")
+        }
+        if o.activeCounts != n.activeCounts {
+            out.append("input counts \(upmixCountsText(o.activeCounts)) → \(upmixCountsText(n.activeCounts))")
+        }
+        for g in 0..<min(o.routes.count, n.routes.count) where o.routes[g] != n.routes[g] {
+            out.append("\(UPMIX_GEN_NAMES[g]) routing changed")
+        }
+        return out
+    }
+
+    static func upmixCountsText(_ m: UInt8) -> String {
+        let s = (0..<4).filter { m & (1 << $0) != 0 }.map { "\(2 * ($0 + 1))" }
+        return s.isEmpty ? "none" : s.joined(separator: "/") + " ch"
+    }
+
+    static func spatialChanges(_ o: SpatialConfig, _ n: SpatialConfig) -> [String] {
+        guard o != n else { return [] }
+        var out: [String] = []
+        let modes = ["Width", "Crosstalk Cancellation"]
+        if o.enabled != n.enabled { out.append("Stereo Spatializer: \(n.enabled ? "enabled" : "disabled")") }
+        if o.mode != n.mode { out.append("Spatializer mode: \(modes[min(o.mode, 1)]) → \(modes[min(n.mode, 1)])") }
+        if o.pairMask != n.pairMask { out.append("Spatializer output pairs changed") }
+        let floats: [(String, KeyPath<SpatialConfig, Float>, String)] = [
+            ("width", \.widthPct, "%"), ("bass width", \.bassWidthPct, "%"), ("shelf", \.shelfHz, " Hz"),
+            ("speaker span", \.spanDeg, "°"), ("attenuation", \.attenDB, " dB"),
+            ("mid amount", \.midPct, "%"), ("trim", \.trimDB, " dB"),
+        ]
+        for (label, kp, unit) in floats where o[keyPath: kp] != n[keyPath: kp] {
+            out.append("Spatializer \(label): \(formatVal(o[keyPath: kp]))\(unit) → \(formatVal(n[keyPath: kp]))\(unit)")
+        }
+        return out
     }
 }

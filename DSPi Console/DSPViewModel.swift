@@ -1390,13 +1390,14 @@ class DSPViewModel: ObservableObject {
     // nothing lives on the view model itself.
     let limiter = LimiterParameters()
 
-    // Stereo Upmixer (V25): derives Centre + Ls/Rs matrix source rows from a
-    // stereo input.  These mirror UpmixConfigPacket (spec §6.1); defaults match
-    // the firmware factory defaults so a fresh device and the app agree before
-    // the first fetch.  The firmware clamps every float to its documented range;
-    // the app enforces the same ranges on commit so state stays identical.
-    @Published var upmixEnabled: Bool = false
+    // Stereo Upmixer v2 (V35): two profiles, each a source pair split into
+    // seven generated channels that the module routes to outputs itself.  Every
+    // field, enables included, lives in `upmix`; defaults match the firmware's.
     let upmix = UpmixParameters()
+
+    // Stereo Spatializer (V36): width / crosstalk cancellation on output pairs.
+    @Published var spatialEnabled: Bool = false
+    let spatial = SpatialParameters()
 
     // Matrix mixer state (up to 8 inputs x 9 outputs).  Backing arrays are
     // always MAX_MATRIX_INPUTS rows so crosspoint bindings for inputs 2-7 are
@@ -2210,57 +2211,34 @@ class DSPViewModel: ObservableObject {
     /// appends WireLimiterParams to the bulk layout.  Both platforms run it.
     var firmwareSupportsLimiter: Bool { firmwareWireFormatVersion >= 32 }
 
-    /// Stereo Upmixer (cmds 0x4A-0x4E) shipped in wire format V25 and gained the
-    /// presence control in V26; the app is a V26 client (strict version match on
-    /// the bulk image), so the whole feature is gated on V26.  RP2350 only: on
-    /// RP2040 the SETs STALL
-    /// and the GETs return zeros, so the window is hidden there.  Gating on both
-    /// the wire version and the platform keeps the feature out of sight on any
-    /// device that cannot run it.
+    /// Stereo Upmixer v2 (profiles, sources, module routing) shipped in wire
+    /// format V35; the app is a V36 client (strict version match on the bulk
+    /// image), so in practice this rides with the bulk read.  RP2350 only: on
+    /// RP2040 the commands are not built and the bulk section is zero.
     var firmwareSupportsUpmixer: Bool {
-        firmwareWireFormatVersion >= 26 && platformName == "RP2350"
+        firmwareWireFormatVersion >= 35 && platformName == "RP2350"
     }
 
-    /// True when the upmixer is deriving matrix source rows: it is enabled and
-    /// the active input is a plain stereo pair.  Drives the contextual row labels
-    /// in the matrix mixer (rows 2-4 become Upmix C / Ls / Rs, spec §3).  Based on
-    /// config (not the live parked state) so routing can be set up while parked.
-    var upmixDerivesRows: Bool {
-        firmwareSupportsUpmixer && upmixEnabled && effectiveInputChannels == BASE_MATRIX_INPUTS
+    /// Stereo Spatializer (FX 0xB0-0xBA) shipped in wire format V36 and runs
+    /// on both platforms.
+    var firmwareSupportsSpatializer: Bool { firmwareWireFormatVersion >= 36 }
+
+    /// The upmixer profile whose routes claim outputs at the current input
+    /// count, judged from the config rather than the live status so routing
+    /// can be set up while parked.
+    var upmixRunningProfile: Int? {
+        guard firmwareSupportsUpmixer else { return nil }
+        return upmix.runningProfile(inputCount: effectiveInputChannels)
     }
 
-    /// Number of matrix source rows to display.  In stereo + upmix mode this
-    /// exceeds the plain input count to expose the derived rows: 3 (L/R + C) when
-    /// the surround engine is OFF, 5 (L/R + C + Ls + Rs) otherwise.
-    var matrixSourceRowCount: Int {
-        guard upmixDerivesRows else { return numMatrixInputs }
-        return upmix.surroundMode == UPMIX_SURROUND_MODE_OFF ? 3 : 5
-    }
-
-    /// Short label for matrix source `row`, contextual on the upmixer state.
-    func matrixRowShortName(_ row: Int) -> String {
-        if upmixDerivesRows {
-            switch row {
-            case 2: return "C"
-            case 3: return "Ls"
-            case 4: return "Rs"
-            default: break
-            }
-        }
-        return inputChannelName(row)
-    }
-
-    /// Full/tooltip label for matrix source `row`, contextual on the upmixer state.
-    func matrixRowFullName(_ row: Int) -> String {
-        if upmixDerivesRows {
-            switch row {
-            case 2: return "Upmix Centre"
-            case 3: return "Upmix Left Surround"
-            case 4: return "Upmix Right Surround"
-            default: break
-            }
-        }
-        return inputChannelName(row)
+    /// Generated channels of the running profile routed to `output` when matrix
+    /// `row` is one of that profile's sources: the output then carries those
+    /// channels in place of the row while the upmixer runs (v2 spec §6.2).
+    func upmixClaims(row: Int, output: Int) -> [Int] {
+        guard let p = upmixRunningProfile else { return [] }
+        let prof = upmix.profiles[p]
+        guard row == prof.srcA || row == prof.srcB else { return [] }
+        return (0..<UPMIX_NUM_GEN).filter { prof.routes[$0].outMask & (UInt16(1) << output) != 0 }
     }
 
     /// An input channel's name, the one the sidebar shows (renamable, stored
@@ -2982,20 +2960,8 @@ class DSPViewModel: ObservableObject {
             tubeMixPct: tube.mixPct,
             tubeTrimDB: tube.trimDB,
             limiterOutputs: limiter.outputs,
-            upmixEnabled: upmixEnabled,
-            upmixCenterMode: upmix.centerMode,
-            upmixSurroundMode: upmix.surroundMode,
-            upmixStrengthPct: upmix.strengthPct,
-            upmixCenterWidthPct: upmix.centerWidthPct,
-            upmixThresholdPct: upmix.thresholdPct,
-            upmixAttackMs: upmix.attackMs,
-            upmixReleaseMs: upmix.releaseMs,
-            upmixDetectorHpfHz: upmix.detectorHpfHz,
-            upmixSurroundDelayMs: upmix.surroundDelayMs,
-            upmixSurroundHpfHz: upmix.surroundHpfHz,
-            upmixSurroundLpfHz: upmix.surroundLpfHz,
-            upmixDecorrPct: upmix.decorrPct,
-            upmixPresenceDB: upmix.presenceDB,
+            upmixProfiles: upmix.profiles,
+            spatial: spatial.config(enabled: spatialEnabled),
             levellerEnabled: levellerEnabled,
             levellerAmount: leveller.amount,
             levellerSpeed: leveller.speed,

@@ -527,6 +527,27 @@ final class LiveCommandSweepTests: XCTestCase {
                     act: { vm, i in vm.setCrossfeedITD(i == 0) }),
             AppCase(label: "setCrossfeedMask", command: VC.FX.CROSSFEED_OUTPUTS, candidates: [u8(0x01), u8(0x03)],
                     act: { vm, i in vm.setCrossfeedMask([0x01, 0x03][i]) }),
+            // FX: spatializer (both platforms)
+            AppCase(label: "setSpatialEnabled", command: VC.FX.SPATIAL_ENABLE, candidates: [u8(1), u8(0)],
+                    act: { vm, i in vm.setSpatialEnabled(i == 0) }),
+            AppCase(label: "setSpatialMode", command: VC.FX.SPATIAL_MODE, candidates: [u8(1), u8(0)],
+                    act: { vm, i in vm.setSpatialMode([1, 0][i]) }),
+            AppCase(label: "setSpatialPairMask", command: VC.FX.SPATIAL_PAIRS, candidates: [u8(0x02), u8(0x03)],
+                    act: { vm, i in vm.setSpatialPairMask([0x02, 0x03][i]) }),
+            AppCase(label: "setSpatialWidth", command: VC.FX.SPATIAL_WIDTH, candidates: [f32(140), f32(90)],
+                    act: { vm, i in vm.setSpatialWidth([140, 90][i]) }),
+            AppCase(label: "setSpatialBassWidth", command: VC.FX.SPATIAL_BASS_WIDTH, candidates: [f32(160), f32(110)],
+                    act: { vm, i in vm.setSpatialBassWidth([160, 110][i]) }),
+            AppCase(label: "setSpatialShelf", command: VC.FX.SPATIAL_SHELF, candidates: [f32(600), f32(900)],
+                    act: { vm, i in vm.setSpatialShelf([600, 900][i]) }),
+            AppCase(label: "setSpatialSpan", command: VC.FX.SPATIAL_SPAN, candidates: [f32(15), f32(20)],
+                    act: { vm, i in vm.setSpatialSpan([15, 20][i]) }),
+            AppCase(label: "setSpatialAtten", command: VC.FX.SPATIAL_ATTEN, candidates: [f32(5), f32(8)],
+                    act: { vm, i in vm.setSpatialAtten([5, 8][i]) }),
+            AppCase(label: "setSpatialMid", command: VC.FX.SPATIAL_MID, candidates: [f32(50), f32(75)],
+                    act: { vm, i in vm.setSpatialMid([50, 75][i]) }),
+            AppCase(label: "setSpatialTrim", command: VC.FX.SPATIAL_TRIM, candidates: [f32(-3), f32(-6)],
+                    act: { vm, i in vm.setSpatialTrim([-3, -6][i]) }),
             // FX: subharmonic synth
             AppCase(label: "setSubharm", command: VC.FX.SUBHARM_ENABLE, candidates: [u8(1), u8(0)],
                     act: { vm, i in vm.setSubharm(i == 0) }),
@@ -609,6 +630,25 @@ final class LiveCommandSweepTests: XCTestCase {
                     act: { vm, i in vm.setUpmixSurroundMode(i) }),
             AppCase(label: "setUpmixCenterMode", command: VC.FX.UPMIX_CENTER_MODE, candidates: [f32(0), f32(1)],
                     act: { vm, i in vm.setUpmixCenterMode(i) }),
+            // Upmixer v2: profile-addressed parameters, written to profile 1
+            // with profile 0 as the neighbour that must not move.
+            AppCase(label: "setUpmixStrength(profile 1)", command: VC.FX.UPMIX_STRENGTH, address: 1, neighbour: 0,
+                    candidates: [f32(45), f32(65)], act: { vm, i in vm.setUpmixStrength([45, 65][i], profile: 1) }),
+            AppCase(label: "setUpmixSourceA", command: VC.FX.UPMIX_SOURCE_A, address: 1, neighbour: 0,
+                    candidates: [f32(2), f32(3)], act: { vm, i in vm.setUpmixSourceA([2, 3][i], profile: 1) }),
+            AppCase(label: "setUpmixSourceB", command: VC.FX.UPMIX_SOURCE_B, address: 1, neighbour: 0,
+                    candidates: [f32(4), f32(5)], act: { vm, i in vm.setUpmixSourceB([4, 5][i], profile: 1) }),
+            AppCase(label: "setUpmixActiveCounts", command: VC.FX.UPMIX_ACTIVE_COUNTS, address: 1, neighbour: 0,
+                    candidates: [f32(4), f32(12)], act: { vm, i in vm.setUpmixActiveCounts([4, 12][i], profile: 1) }),
+            AppCase(label: "setUpmixBackOffset", command: VC.FX.UPMIX_BACK_OFFSET, address: 1, neighbour: 0,
+                    candidates: [f32(3), f32(5)], act: { vm, i in vm.setUpmixBackOffset([3, 5][i], profile: 1) }),
+            AppCase(label: "setUpmixRoute", command: VC.FX.UPMIX_ROUTE,
+                    address: UInt16(1 << 8 | UPMIX_GEN_SA), neighbour: UInt16(UPMIX_GEN_SA),
+                    candidates: [Data([0x10, 0x00, UInt8(bitPattern: -6), 0]), Data([0x20, 0x00, 4, 1])],
+                    act: { vm, i in
+                        vm.setUpmixRoute(UPMIX_GEN_SA, [UpmixRoute(outMask: 0x10, trimQ1: -6, invert: false),
+                                                        UpmixRoute(outMask: 0x20, trimQ1: 4, invert: true)][i], profile: 1)
+                    }),
         ]
 
         // Macro step 2 of macro 3: a valid step (master volume SET) that two
@@ -1715,23 +1755,47 @@ final class LiveCommandSweepTests: XCTestCase {
         // FX
         vm.fetchUpmixConfig(); land()
         let up = readData(VC.FX.UPMIX_CONFIG)
-        expect("UPMIX_CONFIG enable vs UPMIX_ENABLE", vm.upmixEnabled, f32le(readData(VC.FX.UPMIX_ENABLE)).map { $0 != 0 })
-        expect("UPMIX_CONFIG centre mode vs UPMIX_CENTER_MODE", Float(vm.upmix.centerMode), f32le(readData(VC.FX.UPMIX_CENTER_MODE)))
-        expect("UPMIX_CONFIG surround mode vs UPMIX_SURROUND_MODE", Float(vm.upmix.surroundMode), f32le(readData(VC.FX.UPMIX_SURROUND_MODE)))
-        expect("UPMIX_CONFIG presence vs UPMIX_PRESENCE", vm.upmix.presenceDB, f32le(readData(VC.FX.UPMIX_PRESENCE)))
-        for (label, value, cmd) in [("strength", vm.upmix.strengthPct, VC.FX.UPMIX_STRENGTH),
-                                    ("width", vm.upmix.centerWidthPct, VC.FX.UPMIX_CENTER_WIDTH),
-                                    ("threshold", vm.upmix.thresholdPct, VC.FX.UPMIX_THRESHOLD),
-                                    ("attack", vm.upmix.attackMs, VC.FX.UPMIX_ATTACK),
-                                    ("release", vm.upmix.releaseMs, VC.FX.UPMIX_RELEASE),
-                                    ("detector HPF", vm.upmix.detectorHpfHz, VC.FX.UPMIX_DET_HPF),
-                                    ("surround delay", vm.upmix.surroundDelayMs, VC.FX.UPMIX_SUR_DELAY),
-                                    ("surround HPF", vm.upmix.surroundHpfHz, VC.FX.UPMIX_SUR_HPF),
-                                    ("surround LPF", vm.upmix.surroundLpfHz, VC.FX.UPMIX_SUR_LPF),
-                                    ("decorrelation", vm.upmix.decorrPct, VC.FX.UPMIX_DECORR)] {
+        expect("UPMIX_CONFIG enable vs UPMIX_ENABLE", vm.upmix.profiles[0].enabled, f32le(readData(VC.FX.UPMIX_ENABLE)).map { $0 != 0 })
+        expect("UPMIX_CONFIG centre mode vs UPMIX_CENTER_MODE", Float(vm.upmix.profiles[0].centerMode), f32le(readData(VC.FX.UPMIX_CENTER_MODE)))
+        expect("UPMIX_CONFIG surround mode vs UPMIX_SURROUND_MODE", Float(vm.upmix.profiles[0].surroundMode), f32le(readData(VC.FX.UPMIX_SURROUND_MODE)))
+        expect("UPMIX_CONFIG presence vs UPMIX_PRESENCE", vm.upmix.profiles[0].presenceDB, f32le(readData(VC.FX.UPMIX_PRESENCE)))
+        for (label, value, cmd) in [("strength", vm.upmix.profiles[0].strengthPct, VC.FX.UPMIX_STRENGTH),
+                                    ("width", vm.upmix.profiles[0].centerWidthPct, VC.FX.UPMIX_CENTER_WIDTH),
+                                    ("threshold", vm.upmix.profiles[0].thresholdPct, VC.FX.UPMIX_THRESHOLD),
+                                    ("attack", vm.upmix.profiles[0].attackMs, VC.FX.UPMIX_ATTACK),
+                                    ("release", vm.upmix.profiles[0].releaseMs, VC.FX.UPMIX_RELEASE),
+                                    ("detector HPF", vm.upmix.profiles[0].detectorHpfHz, VC.FX.UPMIX_DET_HPF),
+                                    ("surround delay", vm.upmix.profiles[0].surroundDelayMs, VC.FX.UPMIX_SUR_DELAY),
+                                    ("surround HPF", vm.upmix.profiles[0].surroundHpfHz, VC.FX.UPMIX_SUR_HPF),
+                                    ("surround LPF", vm.upmix.profiles[0].surroundLpfHz, VC.FX.UPMIX_SUR_LPF),
+                                    ("decorrelation", vm.upmix.profiles[0].decorrPct, VC.FX.UPMIX_DECORR)] {
             expect("UPMIX_CONFIG \(label) vs its own command", value, f32le(readData(cmd)))
         }
         _ = up
+        if implemented(VC.FX.UPMIX_CONFIG_EXT, set: false) {
+            for p in 0..<UPMIX_NUM_PROFILES {
+                let a = UInt16(p)
+                expect("UPMIX_CONFIG_EXT[\(p)] source A vs UPMIX_SOURCE_A", Float(vm.upmix.profiles[p].srcA), f32le(readData(VC.FX.UPMIX_SOURCE_A, a)))
+                expect("UPMIX_CONFIG_EXT[\(p)] counts vs UPMIX_ACTIVE_COUNTS", Float(vm.upmix.profiles[p].activeCounts), f32le(readData(VC.FX.UPMIX_ACTIVE_COUNTS, a)))
+                expect("UPMIX_CONFIG_EXT[\(p)] route C vs UPMIX_ROUTE", UpmixProfile.routePacket(vm.upmix.profiles[p].routes[UPMIX_GEN_C]),
+                       readData(VC.FX.UPMIX_ROUTE, UInt16(p << 8 | UPMIX_GEN_C)))
+            }
+        }
+        if implemented(VC.FX.SPATIAL_CONFIG, set: false) {
+            vm.fetchSpatialConfig(); land()
+            expect("SPATIAL_CONFIG enable vs SPATIAL_ENABLE", vm.spatialEnabled, readData(VC.FX.SPATIAL_ENABLE).map { $0[0] != 0 })
+            expect("SPATIAL_CONFIG mode vs SPATIAL_MODE", vm.spatial.mode, readData(VC.FX.SPATIAL_MODE).map { Int($0[0]) })
+            expect("SPATIAL_CONFIG pairs vs SPATIAL_PAIRS", vm.spatial.pairMask, readData(VC.FX.SPATIAL_PAIRS).map { $0[0] })
+            for (label, value, cmd) in [("width", vm.spatial.widthPct, VC.FX.SPATIAL_WIDTH),
+                                        ("bass width", vm.spatial.bassWidthPct, VC.FX.SPATIAL_BASS_WIDTH),
+                                        ("shelf", vm.spatial.shelfHz, VC.FX.SPATIAL_SHELF),
+                                        ("span", vm.spatial.spanDeg, VC.FX.SPATIAL_SPAN),
+                                        ("atten", vm.spatial.attenDB, VC.FX.SPATIAL_ATTEN),
+                                        ("mid", vm.spatial.midPct, VC.FX.SPATIAL_MID),
+                                        ("trim", vm.spatial.trimDB, VC.FX.SPATIAL_TRIM)] {
+                expect("SPATIAL_CONFIG \(label) vs its own command", value, f32le(readData(cmd)))
+            }
+        }
         expect("SUBHARM_HEADROOM", { vm.fetchSubharmHeadroom(); land(); return vm.subharm.headroomDB }(), f32le(readData(VC.FX.SUBHARM_HEADROOM)))
         expect("SUBHARM_SOLO", { vm.fetchSubharmSolo(); land(); return vm.subharm.solo }(), readData(VC.FX.SUBHARM_SOLO).map { $0[0] != 0 })
         expect("SUBHARM_METER length", readData(VC.FX.SUBHARM_METER)?.count, outputs * 2)

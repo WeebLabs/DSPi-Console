@@ -1380,154 +1380,243 @@ extension DSPViewModel {
         }
     }
 
-    // MARK: - Stereo Upmixer (V25, cmds 0x4A-0x4E)
-
-    /// Sends one upmix parameter as a 4-byte LE float via its FX.UPMIX_* command
-    /// (spec §6.2).  Preferred for live sliders: no read-modify-write race with
-    /// other controllers.  The firmware clamps out-of-range values.
-    private func sendUpmixParam(_ paramId: UInt16, _ value: Float) {
-        guard Int(paramId) < Self.upmixCommands.count else { return }
-        var v = value
-        transport.send(Self.upmixCommands[Int(paramId)], data: Data(bytes: &v, count: 4))
-    }
+    // MARK: - Stereo Upmixer v2 (wire V35, FX 0x80-0x83 / 0x90-0xA1)
 
     /// One command per upmixer parameter, indexed by UPMIX_PARAM_* (RP2350 only).
+    /// Every one is addressed by profile (wValue 0 or 1).
     static let upmixCommands: [VendorCommand] = [
         VC.FX.UPMIX_ENABLE, VC.FX.UPMIX_CENTER_MODE, VC.FX.UPMIX_SURROUND_MODE, VC.FX.UPMIX_STRENGTH,
         VC.FX.UPMIX_CENTER_WIDTH, VC.FX.UPMIX_THRESHOLD, VC.FX.UPMIX_ATTACK, VC.FX.UPMIX_RELEASE,
         VC.FX.UPMIX_DET_HPF, VC.FX.UPMIX_SUR_DELAY, VC.FX.UPMIX_SUR_HPF, VC.FX.UPMIX_SUR_LPF,
-        VC.FX.UPMIX_DECORR, VC.FX.UPMIX_PRESENCE,
+        VC.FX.UPMIX_DECORR, VC.FX.UPMIX_PRESENCE, VC.FX.UPMIX_SOURCE_A, VC.FX.UPMIX_SOURCE_B,
+        VC.FX.UPMIX_ACTIVE_COUNTS, VC.FX.UPMIX_BACK_OFFSET,
     ]
 
-    func setUpmixEnabled(_ enabled: Bool) {
-        self.upmixEnabled = enabled
-        sendUpmixParam(UPMIX_PARAM_ENABLED, enabled ? 1.0 : 0.0)
+    /// Sends one upmix parameter of `profile` as a 4-byte LE float. Preferred
+    /// for live sliders: no read-modify-write race with other controllers.
+    private func sendUpmixParam(_ profile: Int, _ paramId: UInt16, _ value: Float) {
+        guard Int(paramId) < Self.upmixCommands.count, (0..<UPMIX_NUM_PROFILES).contains(profile) else { return }
+        var v = value
+        transport.send(Self.upmixCommands[Int(paramId)], value: UInt16(profile), data: Data(bytes: &v, count: 4))
     }
 
-    func setUpmixCenterMode(_ mode: Int) {
-        self.upmix.centerMode = mode
-        sendUpmixParam(UPMIX_PARAM_CENTER_MODE, Float(mode))
+    /// Device-only send for a slider drag; the model is written on release.
+    func sendUpmixParamToDevice(_ index: UInt16, _ value: Float, profile: Int = 0) {
+        sendUpmixParam(profile, index, value)
     }
 
-    func setUpmixSurroundMode(_ mode: Int) {
-        self.upmix.surroundMode = mode
-        sendUpmixParam(UPMIX_PARAM_SURROUND_MODE, Float(mode))
+    /// Edits the local copy of a profile, then sends one parameter.
+    private func setUpmix(_ profile: Int, _ paramId: UInt16, _ value: Float,
+                          _ change: (inout UpmixProfile) -> Void) {
+        guard upmix.profiles.indices.contains(profile) else { return }
+        change(&upmix.profiles[profile])
+        sendUpmixParam(profile, paramId, value)
     }
 
-    /// Device-only live send for a drag; see `sendFloatParamToDevice`.
-    func sendUpmixParamToDevice(_ index: UInt16, _ value: Float) {
-        sendUpmixParam(index, value)
+    func setUpmixEnabled(_ enabled: Bool, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_ENABLED, enabled ? 1 : 0) { $0.enabled = enabled }
+    }
+    func setUpmixCenterMode(_ mode: Int, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_CENTER_MODE, Float(mode)) { $0.centerMode = mode }
+    }
+    func setUpmixSurroundMode(_ mode: Int, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_SURROUND_MODE, Float(mode)) { $0.surroundMode = mode }
+    }
+    func setUpmixStrength(_ pct: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_STRENGTH, pct) { $0.strengthPct = pct }
+    }
+    func setUpmixCenterWidth(_ pct: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_CENTER_WIDTH, pct) { $0.centerWidthPct = pct }
+    }
+    func setUpmixThreshold(_ pct: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_THRESHOLD, pct) { $0.thresholdPct = pct }
+    }
+    func setUpmixAttack(_ ms: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_ATTACK, ms) { $0.attackMs = ms }
+    }
+    func setUpmixRelease(_ ms: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_RELEASE, ms) { $0.releaseMs = ms }
+    }
+    func setUpmixDetectorHpf(_ hz: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_DET_HPF, hz) { $0.detectorHpfHz = hz }
+    }
+    func setUpmixSurroundDelay(_ ms: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_SUR_DELAY, ms) { $0.surroundDelayMs = ms }
+    }
+    func setUpmixSurroundHpf(_ hz: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_SUR_HPF, hz) { $0.surroundHpfHz = hz }
+    }
+    func setUpmixSurroundLpf(_ hz: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_SUR_LPF, hz) { $0.surroundLpfHz = hz }
+    }
+    func setUpmixDecorr(_ pct: Float, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_DECORR, pct) { $0.decorrPct = pct }
+    }
+    /// The device stores presence in 0.5 dB steps; the local copy keeps the
+    /// rounded value so it matches what a read-back would return.
+    func setUpmixPresence(_ db: Float, profile: Int = 0) {
+        let q = (db * 2).rounded() / 2
+        setUpmix(profile, UPMIX_PARAM_PRESENCE, q) { $0.presenceDB = q }
+    }
+    func setUpmixSourceA(_ ch: Int, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_SRC_A, Float(ch)) { $0.srcA = ch }
+    }
+    func setUpmixSourceB(_ ch: Int, profile: Int = 0) {
+        setUpmix(profile, UPMIX_PARAM_SRC_B, Float(ch)) { $0.srcB = ch }
+    }
+    func setUpmixActiveCounts(_ mask: UInt8, profile: Int = 0) {
+        let m = mask & UPMIX_COUNTS_MASK
+        setUpmix(profile, UPMIX_PARAM_ACTIVE_COUNTS, Float(m)) { $0.activeCounts = m }
+    }
+    func setUpmixBackOffset(_ ms: Float, profile: Int = 0) {
+        let c = min(max(ms, UPMIX_BACK_OFFSET_MIN), UPMIX_BACK_OFFSET_MAX)
+        setUpmix(profile, UPMIX_PARAM_BACK_OFFSET, c) { $0.backOffsetMs = c }
     }
 
-    func setUpmixStrength(_ pct: Float) {
-        self.upmix.strengthPct = pct
-        sendUpmixParam(UPMIX_PARAM_STRENGTH, pct)
+    /// Routes generated channel `g` of `profile` (FX.UPMIX_ROUTE). Bits above
+    /// the device's output count are dropped: the firmware refuses them.
+    func setUpmixRoute(_ g: Int, _ route: UpmixRoute, profile: Int = 0) {
+        guard upmix.profiles.indices.contains(profile), (0..<UPMIX_NUM_GEN).contains(g) else { return }
+        var r = route
+        r.outMask &= UInt16((1 << numOutputChannels) - 1)
+        r.trimQ1 = min(max(r.trimQ1, UPMIX_TRIM_MIN_Q1), UPMIX_TRIM_MAX_Q1)
+        upmix.profiles[profile].routes[g] = r
+        transport.send(VC.FX.UPMIX_ROUTE, value: UInt16(profile << 8 | g), data: UpmixProfile.routePacket(r))
     }
 
-    func setUpmixCenterWidth(_ pct: Float) {
-        self.upmix.centerWidthPct = pct
-        sendUpmixParam(UPMIX_PARAM_CENTER_WIDTH, pct)
+    /// Writes a whole profile in two transfers (template or preset apply). The
+    /// extension goes first so a profile being switched on already has its
+    /// sources and routes when the base packet's enable lands.
+    func applyUpmixProfile(_ p: UpmixProfile, profile: Int) {
+        guard upmix.profiles.indices.contains(profile) else { return }
+        var q = p
+        for g in q.routes.indices { q.routes[g].outMask &= UInt16((1 << numOutputChannels) - 1) }
+        upmix.profiles[profile] = q
+        transport.send(VC.FX.UPMIX_CONFIG_EXT, value: UInt16(profile), data: q.extPacket)
+        transport.send(VC.FX.UPMIX_CONFIG, value: UInt16(profile), data: q.basePacket)
     }
 
-    func setUpmixThreshold(_ pct: Float) {
-        self.upmix.thresholdPct = pct
-        sendUpmixParam(UPMIX_PARAM_THRESHOLD, pct)
-    }
-
-    func setUpmixAttack(_ ms: Float) {
-        self.upmix.attackMs = ms
-        sendUpmixParam(UPMIX_PARAM_ATTACK, ms)
-    }
-
-    func setUpmixRelease(_ ms: Float) {
-        self.upmix.releaseMs = ms
-        sendUpmixParam(UPMIX_PARAM_RELEASE, ms)
-    }
-
-    func setUpmixDetectorHpf(_ hz: Float) {
-        self.upmix.detectorHpfHz = hz
-        sendUpmixParam(UPMIX_PARAM_DET_HPF, hz)
-    }
-
-    func setUpmixSurroundDelay(_ ms: Float) {
-        self.upmix.surroundDelayMs = ms
-        sendUpmixParam(UPMIX_PARAM_SUR_DELAY, ms)
-    }
-
-    func setUpmixSurroundHpf(_ hz: Float) {
-        self.upmix.surroundHpfHz = hz
-        sendUpmixParam(UPMIX_PARAM_SUR_HPF, hz)
-    }
-
-    func setUpmixSurroundLpf(_ hz: Float) {
-        self.upmix.surroundLpfHz = hz
-        sendUpmixParam(UPMIX_PARAM_SUR_LPF, hz)
-    }
-
-    func setUpmixDecorr(_ pct: Float) {
-        self.upmix.decorrPct = pct
-        sendUpmixParam(UPMIX_PARAM_DECORR, pct)
-    }
-
-    /// Centre presence bell gain (dB).  SET_PARAM carries a plain float dB (the
-    /// firmware quantizes to 0.5 dB steps when it packs the config packet).
-    func setUpmixPresence(_ db: Float) {
-        self.upmix.presenceDB = db
-        sendUpmixParam(UPMIX_PARAM_PRESENCE, db)
-    }
-
-    /// Reads the whole 44-byte UpmixConfigPacket in one transfer and publishes it
-    /// (spec §6.1).  Called after a preset load / bulk SET; the bulk parse also
-    /// keeps these fields current.  On RP2040 the GET returns zeros (feature off).
+    /// Reads both profiles (base and extension, four transfers) and publishes
+    /// them. The bulk parse also keeps them current.
     func fetchUpmixConfig() {
-        guard let d = transport.getData(VC.FX.UPMIX_CONFIG, length: UInt16(UPMIX_CONFIG_PACKET_SIZE)),
-              d.count >= UPMIX_CONFIG_PACKET_SIZE else { return }
-        let enabled = d[0] != 0
-        let centerMode = Int(d[1])
-        let surroundMode = Int(d[2])
-        // Byte 3 = presence_q1 (signed i8, 0.5 dB steps); V25 firmware wrote 0 here.
-        let presence = Float(Int8(bitPattern: d[3])) / 2.0
-        func f(_ off: Int) -> Float { d.withUnsafeBytes { $0.load(fromByteOffset: off, as: Float.self) } }
-        let strength = f(4), width = f(8), threshold = f(12), attack = f(16), release = f(20)
-        let detHpf = f(24), surDelay = f(28), surHpf = f(32), surLpf = f(36), decorr = f(40)
+        var read: [UpmixProfile] = []
+        for p in 0..<UPMIX_NUM_PROFILES {
+            guard let base = transport.getData(VC.FX.UPMIX_CONFIG, value: UInt16(p), length: UInt16(UPMIX_CONFIG_PACKET_SIZE)),
+                  let ext = transport.getData(VC.FX.UPMIX_CONFIG_EXT, value: UInt16(p), length: UInt16(UPMIX_CONFIG_EXT_SIZE))
+            else { return }
+            var prof = UpmixProfile()
+            prof.decodeBase(base)
+            prof.decodeExt(ext)
+            read.append(prof)
+        }
         DispatchQueue.main.async {
-            self.upmixEnabled = enabled
-            self.upmix.centerMode = centerMode
-            self.upmix.surroundMode = surroundMode
-            self.upmix.presenceDB = presence
-            self.upmix.strengthPct = strength
-            self.upmix.centerWidthPct = width
-            self.upmix.thresholdPct = threshold
-            self.upmix.attackMs = attack
-            self.upmix.releaseMs = release
-            self.upmix.detectorHpfHz = detHpf
-            self.upmix.surroundDelayMs = surDelay
-            self.upmix.surroundHpfHz = surHpf
-            self.upmix.surroundLpfHz = surLpf
-            self.upmix.decorrPct = decorr
+            if self.upmix.profiles != read { self.upmix.profiles = read }
         }
     }
 
-    /// Polls the 16-byte UpmixStatus telemetry (spec §6.3).  Called from the
+    /// Polls the 32-byte UpmixStatus telemetry (v2 spec §7.4). Called from the
     /// shared poll timer only while the upmixer window is open.
     func fetchUpmixStatus() {
         guard let d = transport.getData(VC.FX.UPMIX_STATUS, length: UPMIX_STATUS_SIZE),
-              d.count >= 16 else { return }
-        let active = d[0] != 0
-        let parked = d[1]
-        let corr = d.withUnsafeBytes { $0.load(fromByteOffset: 2, as: Int16.self) }
-        let balance = d.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt16.self) }
-        let centerGain = d.withUnsafeBytes { $0.load(fromByteOffset: 6, as: UInt16.self) }
-        let lsGain = d.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt16.self) }
-        let rsGain = d.withUnsafeBytes { $0.load(fromByteOffset: 10, as: UInt16.self) }
+              d.count >= Int(UPMIX_STATUS_SIZE) else { return }
+        func u16(_ o: Int) -> UInt16 { UInt16(d[d.startIndex + o]) | UInt16(d[d.startIndex + o + 1]) << 8 }
+        let active = d[d.startIndex] != 0
+        let parked = d[d.startIndex + 1]
+        let corr = Int16(bitPattern: u16(2))
+        let balance = Int16(bitPattern: u16(4))
+        let centerGain = u16(6), lsGain = u16(8), rsGain = u16(10)
+        let profRaw = d[d.startIndex + 16]
+        let clip = d[d.startIndex + 17]
+        let peaks = (0..<UPMIX_NUM_GEN).map { Float(u16(18 + 2 * $0)) / 32767.0 }
         DispatchQueue.main.async {
-            self.upmix.telemetry.active = active
-            self.upmix.telemetry.parkedReason = parked
-            self.upmix.telemetry.corr = Float(corr) / 16384.0        // Q14, [-1, +1]
-            self.upmix.telemetry.balance = Float(balance) / 16384.0  // Q14, 0..1
-            self.upmix.telemetry.centerGain = Float(centerGain) / 32767.0  // Q15, 0..1
-            self.upmix.telemetry.lsGain = Float(lsGain) / 32767.0
-            self.upmix.telemetry.rsGain = Float(rsGain) / 32767.0
+            let t = self.upmix.telemetry
+            t.active = active
+            t.parkedReason = parked
+            t.corr = Float(corr) / 16384.0              // Q14, [-1, +1]
+            t.balance = Float(balance) / 16384.0        // Q14, 0..1
+            t.centerGain = Float(centerGain) / 32767.0  // Q15, 0..1
+            t.lsGain = Float(lsGain) / 32767.0
+            t.rsGain = Float(rsGain) / 32767.0
+            let prof: Int? = profRaw == 0xFF ? nil : Int(profRaw)
+            if t.activeProfile != prof { t.activeProfile = prof }
+            if t.genClip != clip { t.genClip = clip }
+            t.genPeak = peaks
+        }
+    }
+
+    // MARK: - Stereo Spatializer (wire V36, FX 0xB0-0xBA)
+
+    func setSpatialEnabled(_ enabled: Bool) {
+        spatialEnabled = enabled
+        transport.send(VC.FX.SPATIAL_ENABLE, data: Data([enabled ? 1 : 0]))
+    }
+
+    func setSpatialMode(_ mode: Int) {
+        spatial.mode = mode
+        transport.send(VC.FX.SPATIAL_MODE, data: Data([UInt8(clamping: mode)]))
+    }
+
+    /// The firmware masks the pair mask to its own pair count.
+    func setSpatialPairMask(_ mask: UInt8) {
+        let m = mask & UInt8((1 << numOutputSlots) - 1)
+        spatial.pairMask = m
+        transport.send(VC.FX.SPATIAL_PAIRS, data: Data([m]))
+    }
+
+    func setSpatialPair(_ pair: Int, enabled: Bool) {
+        guard pair >= 0, pair < 8 else { return }
+        var m = spatial.pairMask
+        if enabled { m |= UInt8(1) << pair } else { m &= ~(UInt8(1) << pair) }
+        setSpatialPairMask(m)
+    }
+
+    /// Float parameter commands, clamped here as the firmware clamps them, so
+    /// the local copy matches a read-back.
+    func setSpatialWidth(_ v: Float) {
+        let c = v.clamped(to: SPATIAL_WIDTH_RANGE); spatial.widthPct = c
+        sendFloatParamToDevice(VC.FX.SPATIAL_WIDTH, c)
+    }
+    func setSpatialBassWidth(_ v: Float) {
+        let c = v.clamped(to: SPATIAL_WIDTH_RANGE); spatial.bassWidthPct = c
+        sendFloatParamToDevice(VC.FX.SPATIAL_BASS_WIDTH, c)
+    }
+    func setSpatialShelf(_ v: Float) {
+        let c = v.clamped(to: SPATIAL_SHELF_RANGE); spatial.shelfHz = c
+        sendFloatParamToDevice(VC.FX.SPATIAL_SHELF, c)
+    }
+    func setSpatialSpan(_ v: Float) {
+        let c = v.clamped(to: SPATIAL_SPAN_RANGE); spatial.spanDeg = c
+        sendFloatParamToDevice(VC.FX.SPATIAL_SPAN, c)
+    }
+    func setSpatialAtten(_ v: Float) {
+        let c = v.clamped(to: SPATIAL_ATTEN_RANGE); spatial.attenDB = c
+        sendFloatParamToDevice(VC.FX.SPATIAL_ATTEN, c)
+    }
+    func setSpatialMid(_ v: Float) {
+        let c = v.clamped(to: SPATIAL_MID_RANGE); spatial.midPct = c
+        sendFloatParamToDevice(VC.FX.SPATIAL_MID, c)
+    }
+    func setSpatialTrim(_ v: Float) {
+        let c = v.clamped(to: SPATIAL_TRIM_RANGE); spatial.trimDB = c
+        sendFloatParamToDevice(VC.FX.SPATIAL_TRIM, c)
+    }
+
+    /// Writes the whole section in one transfer (templates and preset apply).
+    func applySpatialConfig(_ c: SpatialConfig) {
+        var q = c
+        q.pairMask &= UInt8((1 << numOutputSlots) - 1)
+        spatialEnabled = q.enabled
+        spatial.load(q)
+        transport.send(VC.FX.SPATIAL_CONFIG, data: q.packet)
+    }
+
+    func fetchSpatialConfig() {
+        guard let d = transport.getData(VC.FX.SPATIAL_CONFIG, length: UInt16(SPATIAL_CONFIG_SIZE)),
+              d.count >= SPATIAL_CONFIG_SIZE else { return }
+        let c = SpatialConfig(packet: d)
+        DispatchQueue.main.async {
+            self.spatialEnabled = c.enabled
+            self.spatial.load(c)
         }
     }
 
@@ -3369,8 +3458,8 @@ extension DSPViewModel {
         // accepted.  A short or wrong-version payload means incompatible
         // firmware - the device is still connected, so don't disconnect (avoids
         // a reconnect loop); just record the version so the UI can react.
-        // Requiring the full V32 size keeps the last section (limiter, offset
-        // 6028..6135) in range along with every section before it.
+        // Requiring the full V36 size keeps the last section (spatializer,
+        // offset 6252..6283) in range along with every section before it.
         guard data.count >= Int(BULK_PARAMS_SIZE), Int(data[0]) == WIRE_FORMAT_VERSION else {
             DispatchQueue.main.async { self.firmwareWireFormatVersion = Int(data.first ?? 0) }
             return false
@@ -3604,14 +3693,16 @@ extension DSPViewModel {
         let pbCharacter: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PSYBASS_OFFSET + 16, as: Float.self) }
         let pbOriginal: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PSYBASS_OFFSET + 20, as: Float.self) }
 
-        // --- Stereo Upmixer (offset 5900, WireUpmixParams 44 bytes) ---
-        let umEnabled = data[BULK_UPMIX_OFFSET] != 0
-        let umCenterMode = Int(data[BULK_UPMIX_OFFSET + 1])
-        let umSurroundMode = Int(data[BULK_UPMIX_OFFSET + 2])
-        let umPresence = Float(Int8(bitPattern: data[BULK_UPMIX_OFFSET + 3])) / 2.0  // presence_q1 -> dB
-        func umF(_ off: Int) -> Float { data.withUnsafeBytes { $0.load(fromByteOffset: BULK_UPMIX_OFFSET + off, as: Float.self) } }
-        let umStrength = umF(4), umWidth = umF(8), umThreshold = umF(12), umAttack = umF(16), umRelease = umF(20)
-        let umDetHpf = umF(24), umSurDelay = umF(28), umSurHpf = umF(32), umSurLpf = umF(36), umDecorr = umF(40)
+        // --- Stereo Upmixer: profile 0's base at 5900 (44 bytes), then at 6136
+        // profile 0's extension, profile 1's base and its extension (V35) ---
+        var umProfiles = [UpmixProfile](repeating: UpmixProfile(), count: UPMIX_NUM_PROFILES)
+        umProfiles[0].decodeBase(data, at: BULK_UPMIX_OFFSET)
+        umProfiles[0].decodeExt(data, at: BULK_UPMIX2_OFFSET)
+        umProfiles[1].decodeBase(data, at: BULK_UPMIX2_OFFSET + UPMIX_CONFIG_EXT_SIZE)
+        umProfiles[1].decodeExt(data, at: BULK_UPMIX2_OFFSET + UPMIX_CONFIG_EXT_SIZE + UPMIX_CONFIG_PACKET_SIZE)
+
+        // --- Stereo Spatializer (offset 6252, WireSpatialParams 32 bytes, V36) ---
+        let spConfig = SpatialConfig(packet: data, at: BULK_SPATIAL_OFFSET)
 
         // --- Subharmonic Synthesizer (offset 5944, WireSubharmParams 36 bytes) ---
         // `solo` is deliberately not on the wire, so it is not parsed here and a
@@ -3714,20 +3805,9 @@ extension DSPViewModel {
 
             self.limiter.outputs = lmOutputs
 
-            self.upmixEnabled = umEnabled
-            self.upmix.centerMode = umCenterMode
-            self.upmix.surroundMode = umSurroundMode
-            self.upmix.presenceDB = umPresence
-            self.upmix.strengthPct = umStrength
-            self.upmix.centerWidthPct = umWidth
-            self.upmix.thresholdPct = umThreshold
-            self.upmix.attackMs = umAttack
-            self.upmix.releaseMs = umRelease
-            self.upmix.detectorHpfHz = umDetHpf
-            self.upmix.surroundDelayMs = umSurDelay
-            self.upmix.surroundHpfHz = umSurHpf
-            self.upmix.surroundLpfHz = umSurLpf
-            self.upmix.decorrPct = umDecorr
+            if self.upmix.profiles != umProfiles { self.upmix.profiles = umProfiles }
+            self.spatialEnabled = spConfig.enabled
+            self.spatial.load(spConfig)
 
             self.channelDelays = delays
 
@@ -4206,7 +4286,7 @@ extension DSPViewModel {
     /// The listed offsets are decoded in place: EQ and crossover bands, channel
     /// names, dac_hw_mute, user volume, LG, and the input / I2S / ADAT config.
     /// Anything else - the DSP feature blocks (loudness, crossfeed, leveller,
-    /// psybass, subharm, tube, limiter, upmixer, preamp, output gain / mute / delay) - falls through to
+    /// psybass, subharm, tube, limiter, upmixer, spatializer, preamp, output gain / mute / delay) - falls through to
     /// a coalesced full re-read instead, which costs one bulk transfer but
     /// needs no per-block decoder here and cannot drift out of step with the
     /// wire format.  That path is what lets a bound pot or IR button move those

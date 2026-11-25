@@ -2064,7 +2064,7 @@ struct SpectrumSettingsTab: View {
                             .labelsHidden()
                         }
                     }
-                    Text("Six decibels of headroom above full scale is the default because upmix-derived rows and hot EQ can legitimately exceed 0 dBFS.")
+                    Text("Six decibels of headroom above full scale is the default because upmixer channels and hot EQ can legitimately exceed 0 dBFS.")
                         .font(.caption).foregroundColor(.secondary)
                 }
                 .padding(.vertical, 4)
@@ -9885,8 +9885,7 @@ class MatrixMixerWindowController: NSObject, ObservableObject {
     private var window: NSWindow?
     @Published var isVisible: Bool = false
     /// Observes the state that changes the matrix source-row count so the fixed-
-    /// size (stereo) window can shrink-to-fit when the row count drops - e.g. when
-    /// the upmixer is toggled off, removing the derived C/Ls/Rs rows.
+    /// size (stereo) window can shrink-to-fit when the row count drops.
     private var rowCountCancellable: AnyCancellable?
     /// Keeps the tour's card panel beside this window while a step is hosted
     /// here.  Separate from the row-count subscription because it answers a
@@ -9924,14 +9923,11 @@ class MatrixMixerWindowController: NSObject, ObservableObject {
             window?.isReleasedWhenClosed = false
             window?.delegate = self
 
-            // Re-fit the window whenever the source-row count can change.  Merge
-            // the upmixer state (enable + surround mode gate the derived rows) and
-            // the input-channel signals; each fires on the main thread after the
-            // published value updates, so `refitToContent` sees the new layout.
+            // Re-fit the window whenever the source-row count can change: the
+            // input-channel signals fire on the main thread after the published
+            // value updates, so `refitToContent` sees the new layout.
             let vm = AppState.shared.viewModel
             let triggers: [AnyPublisher<Void, Never>] = [
-                vm.$upmixEnabled.map { _ in () }.eraseToAnyPublisher(),
-                vm.upmix.$surroundMode.map { _ in () }.eraseToAnyPublisher(),
                 vm.$activeInputChannels.map { _ in () }.eraseToAnyPublisher(),
                 vm.$hostConfiguredInputChannels.map { _ in () }.eraseToAnyPublisher(),
                 vm.$inputSource.map { _ in () }.eraseToAnyPublisher(),
@@ -9983,8 +9979,7 @@ class MatrixMixerWindowController: NSObject, ObservableObject {
 
     /// Resize the window to fit its current SwiftUI content.  Called when the
     /// matrix source-row count changes while the window is open so it never leaves
-    /// dead space, nor clips into scrollbars, as rows appear/disappear (e.g. the
-    /// upmixer's derived C/Ls/Rs rows).  Mirrors the sizing rule in `show()`: the
+    /// dead space, nor clips into scrollbars, as rows appear/disappear.  Mirrors the sizing rule in `show()`: the
     /// 8-channel-capable window is clamped to the screen (and still scrolls when a
     /// genuine 8-row matrix is taller than the display); the stereo window fits
     /// exactly.
@@ -11425,6 +11420,7 @@ struct DSPi_ConsoleApp: App {
     @StateObject private var subharmWindowController = SubharmonicSynthWindowController()
     @StateObject private var tubeWindowController = TubeModellerWindowController()
     @StateObject private var upmixerWindowController = UpmixerWindowController()
+    @StateObject private var spatializerWindowController = SpatializerWindowController()
     @StateObject private var levellerWindowController = VolumeLevellerWindowController()
     @StateObject private var autoEQBrowserController = AutoEQBrowserController()
     @StateObject private var matrixMixerWindowController = MatrixMixerWindowController()
@@ -11470,6 +11466,7 @@ struct DSPi_ConsoleApp: App {
                 .environmentObject(subharmWindowController)
                 .environmentObject(tubeWindowController)
                 .environmentObject(upmixerWindowController)
+                .environmentObject(spatializerWindowController)
                 .environmentObject(levellerWindowController)
                 .environmentObject(statsWindowController)
                 .environmentObject(graphWindowController)
@@ -11691,6 +11688,11 @@ struct DSPi_ConsoleApp: App {
                     upmixerWindowController.show(vm: AppState.shared.viewModel)
                 }
                 .keyboardShortcut("U", modifiers: [.command, .shift])
+
+                Button("Stereo Spatializer...") {
+                    spatializerWindowController.show(vm: AppState.shared.viewModel)
+                }
+                .keyboardShortcut("R", modifiers: [.command, .shift])
 
                 Button("Volume Leveller...") {
                     levellerWindowController.show(vm: AppState.shared.viewModel)
