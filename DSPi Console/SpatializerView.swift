@@ -655,18 +655,21 @@ private struct SpatialStagePane: View {
 
 // MARK: - Stage drawing
 
-private enum StageInk {
+enum StageInk {
     static let image = Color(red: 0.32, green: 0.62, blue: 1.00)
     static let bass = Color(red: 1.00, green: 0.64, blue: 0.26)
     static let cancel = Color(red: 0.97, green: 0.36, blue: 0.42)
     static let virtual = Color(red: 0.66, green: 0.50, blue: 1.00)
 }
 
-/// Polar layout shared by both modes: the listener near the bottom, angles
+/// Polar layout shared by both modes (and the upmixer room): the listener near the bottom, angles
 /// measured from straight ahead, positive to the right.
-private struct StageGeometry {
+struct StageGeometry {
     let size: CGSize
-    var head: CGPoint { CGPoint(x: size.width / 2, y: size.height * 0.80) }
+    /// Listener height as a fraction of the pane: low for a front stage,
+    /// centred for a surround room.
+    var headY: CGFloat = 0.80
+    var head: CGPoint { CGPoint(x: size.width / 2, y: size.height * headY) }
     var radius: CGFloat { min(size.width * 0.42, size.height * 0.64) }
 
     func point(_ deg: Double, _ r: CGFloat) -> CGPoint {
@@ -689,7 +692,7 @@ private struct StageGeometry {
     var rightEar: CGPoint { CGPoint(x: head.x + 14, y: head.y + 1) }
 }
 
-private enum StagePainter {
+enum StagePainter {
     /// Range rings and angle spokes, like a polar plot seen from above.
     static func grid(_ ctx: GraphicsContext, _ g: StageGeometry) {
         let R = g.radius
