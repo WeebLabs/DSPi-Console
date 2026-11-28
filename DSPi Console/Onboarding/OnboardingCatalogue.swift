@@ -267,8 +267,11 @@ enum OnboardingCatalogue {
             "I2S brings audio in directly from an ADC or another digital source over a few wires, instead of over USB. The important choice is which side generates the clock; everything else follows from it.",
             { $0.i2sInputSupported }),
         jit("upmixer", "Stereo Upmixer",
-            "Splits a pair of channels into fronts, a centre and side and back ambience, so a two-channel source can drive more speakers. Nothing is invented: the extra channels are pulled out of what the pair already contains. Pick a template to start, then route each channel to its outputs here rather than in the matrix.",
-            { $0.platformName == "RP2350" }),
+            "Splits a pair of channels into fronts, a centre and side and back ambience, so a two-channel source can drive more speakers. Nothing is invented: the extra channels are pulled out of what the pair already contains. Pick a layout to start, then click any speaker in the room to choose its outputs; the matrix is not involved.",
+            { $0.platformName == "RP2350" },
+            // Rewritten for upmixer v2 (layouts and the room replace templates
+            // and matrix rows), so people who saw the old card see this once.
+            introducedIn: FirmwareVersion(1, 1, 7, 1)),
         jit("spatializer", "Stereo Spatializer",
             "Changes how wide the stereo image sounds. Width spreads or narrows it on speakers or headphones without touching the centre. Crosstalk cancellation is for a pair of speakers in front of you: it cancels each speaker's leak to the far ear so sound appears beyond them, in a narrow sweet spot.",
             { $0.firmwareSupportsSpatializer },

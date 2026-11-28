@@ -9,7 +9,14 @@
       "Pin menus now come from the board itself, so they offer exactly the pins it will accept. A pin another function holds is shown greyed out with that function's name, and the Pin Overview lists stored pins as well as the ones in use.",
       "A function that is switched off, such as MCK, ADAT or an extra S/PDIF input, keeps its pin without holding it, so another function can use that pin meanwhile. Switching it back on is refused while the pin is taken, and Console names what holds it.",
       "Switching an output or the input to I2S, or turning on the subwoofer output, now checks the pins it needs first and says which function is in the way.",
-      "Importing a configuration, Revert in Settings and Reset Pins apply pins in an order the board accepts, and swap two pins through a free one when needed. If the board replaces a pin or switches a function off while loading a preset or starting up, Console tells you which."
+      "Importing a configuration, Revert in Settings and Reset Pins apply pins in an order the board accepts, and swap two pins through a free one when needed. If the board replaces a pin or switches a function off while loading a preset or starting up, Console tells you which.",
+      "Each input now has its own switch under Settings > Inputs, and S/PDIF can run 1 to 4 inputs. An input that is switched on keeps its pins whether or not it is the selected source, and the source menu offers only the inputs that are on.",
+      "The Stereo Upmixer has two profiles, each with its own source pair, the input channel counts it runs on, and routing for every speaker with trim and polarity. Pick a layout from 3.0 to Vocal Cut, or click a speaker in the room picture to choose its outputs. The upmixer no longer takes over rows of the matrix.",
+      "New Stereo Spatializer under Tools (Shift-Command-R). Width widens or narrows the stereo image, and Crosstalk Cancellation lets a pair of speakers place sound beyond them. Choose the output pairs it runs on.",
+      "DSPi Link follows version 1.3 of its protocol. A new hub starts with open access, and pairing stays an option under Settings > Networking; turning pairing on, or changing it, asks every client to pair again.",
+      "A web page open in a browser on your network can no longer control a DSPi Link hub through that browser. Only the hub's own web page can.",
+      "A board shared by another hub is updated on the computer it is plugged into, not from this Mac. A board on older firmware, or behind a hub running an older Console, now says so instead of reconnecting over and over.",
+      "Over DSPi Link, a command the board or hub turns away because it was busy is sent again, and any other refusal is shown in the status bar instead of being lost. The spectrum analyser now shows several channels through an ESP32 bridge."
     ]
   },
   {
