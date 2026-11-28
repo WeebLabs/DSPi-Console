@@ -53,18 +53,44 @@ final class HubBrowserSelfTests: XCTestCase {
         browser.addManual("10.0.0.9:12000")
         XCTAssertEqual(asked.map { $0.absoluteString },
                        ["http://127.0.0.1:11915/dspi/v1/info", "http://10.0.0.9:12000/dspi/v1/info"])
-        let marked = expectation(for: NSPredicate { _, _ in
-            browser.hubs.first { $0.host == "127.0.0.1" }?.isSelf == true
-        }, evaluatedWith: nil)
-        wait(for: [marked], timeout: 2)
+        waitUntil { browser.hubs.first { $0.host == "127.0.0.1" }?.isSelf == true }
         XCTAssertEqual(browser.hubs.first { $0.host == "10.0.0.9" }?.isSelf, false)
     }
 
     // MARK: - Manual entry (spec 3.3)
 
-    private func waitUntil(_ condition: @escaping () -> Bool) {
-        let e = expectation(for: NSPredicate { _, _ in condition() }, evaluatedWith: nil)
-        wait(for: [e], timeout: 2)
+    /// Spins the main run loop; an NSPredicate expectation polls only once a
+    /// second, which left little of a short timeout.
+    private func waitUntil(_ timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line,
+                           _ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return XCTFail("condition never held", file: file, line: line) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    /// However often the connection to a down hub fails, its info endpoint
+    /// is asked by one backoff chain: a refresh restarts that chain rather
+    /// than adding one.
+    func testRefreshingADownManualHubKeepsOneRetryChain() {
+        var asks = 0
+        let browser = HubBrowser(ownHubID: nil, fetchInfo: { _, done in asks += 1; done(nil) })
+        browser.infoRetryBase = 0.3
+        browser.addManual("10.0.0.7")
+        waitUntil { browser.pendingInfoRetries == 1 }
+        let id = browser.hubs[0].id
+        for _ in 0..<5 {
+            browser.refreshAddress(ofHub: id)
+            waitUntil { browser.pendingInfoRetries == 1 }
+        }
+        XCTAssertEqual(asks, 6, "each refresh asks once, now")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+        XCTAssertEqual(asks, 7, "then one retry, not one per refresh")
+        XCTAssertEqual(browser.pendingInfoRetries, 1)
+
+        browser.removeManual(browser.hubs[0])
+        XCTAssertEqual(browser.pendingInfoRetries, 0, "a removed entry is not asked again")
     }
 
     /// A typed address takes the hub's own id, name and WebSocket URL from the

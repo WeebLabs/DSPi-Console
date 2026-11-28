@@ -377,15 +377,21 @@ final class HubBrowser: ObservableObject {
     /// First retry after a manual hub's info endpoint did not answer; doubles
     /// up to 60 s while the entry stays.  Tests shorten it.
     var infoRetryBase: TimeInterval = 5
-    /// Manual entries ("host|port") whose info request is in flight, so a
-    /// retry and a refresh never run two chains for one hub.
+    /// Manual entries ("host|port") whose info request is in flight.
     private var infoFetches = Set<String>()
+    /// The one retry waiting per manual entry.  A refresh replaces it rather
+    /// than starting a second chain, so a hub that stays down is asked at the
+    /// backoff rate however often its connection fails.
+    private var infoRetries: [String: DispatchWorkItem] = [:]
+    /// Retries waiting, for tests.
+    var pendingInfoRetries: Int { infoRetries.count }
 
     /// The info endpoint answers without a session.  A hub that is down when
     /// added is asked again later, since until it answers its devices are
     /// unknown and its id is only a stand-in.
     private func fetchManualInfo(host: String, port: Int, attempt: Int) {
         let key = "\(host)|\(port)"
+        infoRetries.removeValue(forKey: key)?.cancel()
         guard !infoFetches.contains(key),
               let hub = manual.first(where: { $0.host == host && $0.port == port }),
               let url = hub.infoURL else { return }
@@ -396,10 +402,16 @@ final class HubBrowser: ObservableObject {
                 guard let self = self else { return }
                 self.infoFetches.remove(key)
                 guard let info = info else {
+                    guard self.manual.contains(where: { $0.host == host && $0.port == port }) else { return }
                     let delay = min(60, self.infoRetryBase * pow(2, Double(attempt)))
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        self?.fetchManualInfo(host: host, port: port, attempt: attempt + 1)
+                    let retry = DispatchWorkItem { [weak self] in
+                        guard let self = self else { return }
+                        self.infoRetries[key] = nil
+                        self.fetchManualInfo(host: host, port: port, attempt: attempt + 1)
                     }
+                    self.infoRetries.removeValue(forKey: key)?.cancel()
+                    self.infoRetries[key] = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
                     return
                 }
                 self.applyInfo(info, host: host, port: port)
@@ -427,6 +439,7 @@ final class HubBrowser: ObservableObject {
 
     func removeManual(_ hub: DiscoveredHub) {
         manual.removeAll { $0.host == hub.host && $0.port == hub.port }
+        infoRetries.removeValue(forKey: "\(hub.host)|\(hub.port)")?.cancel()
         publish()
     }
 
@@ -513,7 +526,8 @@ final class HubBrowser: ObservableObject {
     func refreshAddress(ofHub id: String) {
         guard let name = browsed.first(where: { $0.value.id == id })?.key else {
             // A typed address cannot move, but the hub behind it may have
-            // changed its id, URL or devices since it was added.
+            // changed its id, URL or devices since it was added.  This asks
+            // now and restarts the backoff; it never adds a second chain.
             if let hub = manual.first(where: { $0.id == id }) {
                 fetchManualInfo(host: hub.host, port: hub.port, attempt: 0)
             }
