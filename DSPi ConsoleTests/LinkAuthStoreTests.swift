@@ -386,4 +386,18 @@ final class LinkAuthStoreTests: XCTestCase {
             XCTAssertEqual(error(store.authenticate(token: bogus, from: "10.3.3.3", now: t0)), .unknownToken)
         }
     }
+
+    /// The hub acts on a mode change (closing open-access sessions), so the
+    /// store reports changes, and only changes.
+    func testAuthModeChangeIsReportedOnce() {
+        let store = makeStore()
+        store.authMode = .none
+        var seen: [LinkAuthMode] = []
+        store.onAuthModeChanged = { seen.append($0) }
+        store.authMode = .none
+        store.authMode = .pin
+        store.authMode = .pin
+        store.authMode = .none
+        XCTAssertEqual(seen, [.pin, .none])
+    }
 }

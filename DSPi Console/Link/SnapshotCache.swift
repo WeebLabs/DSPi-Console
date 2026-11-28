@@ -33,12 +33,24 @@ final class SnapshotCache {
     private static let paramHeaderLen = 12
     private static let eventParamChanged: UInt8 = 0x02
 
-    /// Replace the whole blob after a fresh STORE.ALL_PARAMS.  The wire
-    /// version is byte 0 of the header.
-    func setBulk(_ data: Data, now: Date = Date()) {
+    /// Bumped by every `invalidate`, so a read issued before an invalidation
+    /// cannot land after it and refill the cache with the stale blob.
+    private var epochValue: UInt64 = 0
+    var epoch: UInt64 {
         lock.lock(); defer { lock.unlock() }
+        return epochValue
+    }
+
+    /// Replace the whole blob after a fresh STORE.ALL_PARAMS.  The wire
+    /// version is byte 0 of the header.  With `ifEpoch`, the blob is stored
+    /// only if nothing invalidated the cache since that epoch was read.
+    @discardableResult
+    func setBulk(_ data: Data, now: Date = Date(), ifEpoch expected: UInt64? = nil) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if let expected, expected != epochValue { return false }
         bulk = data
         updatedAt = now
+        return true
     }
 
     /// Record the latest status frame (MEAS.LEVELS), which the
@@ -55,6 +67,7 @@ final class SnapshotCache {
         lock.lock(); defer { lock.unlock() }
         bulk = nil
         updatedAt = .distantPast
+        epochValue &+= 1
     }
 
     /// Apply one PARAM_CHANGED packet to the cached blob.  A packet whose

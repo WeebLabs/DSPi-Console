@@ -65,6 +65,14 @@ final class NotifyRelay {
         return sessions.count
     }
 
+    /// Frames dropped from slow sessions' queues, all sessions together, for
+    /// `hub.stats` `notify_dropped`.
+    private var dropped = 0
+    var droppedCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return dropped
+    }
+
     // MARK: - Registration
 
     func addSession(_ id: LinkSessionID,
@@ -106,6 +114,7 @@ final class NotifyRelay {
             while session.buffer.count > capacity {
                 session.buffer.removeFirst()
                 session.behind = true
+                dropped &+= 1
             }
             scheduleDrainLocked(session)
         }
@@ -117,9 +126,9 @@ final class NotifyRelay {
     /// Send a RESYNC to every session, e.g. on device reattach (reason 1) or a
     /// hub cache rebuild (reason 2).  Ordered behind each session's pending
     /// deliveries so a client does not re-read state before seeing queued events.
-    func resyncAll(handle: UInt8, reason: UInt8) {
+    func resyncAll(handle: UInt8, reason: UInt8, excluding: Set<LinkSessionID> = []) {
         lock.lock()
-        let targets = Array(sessions.values)
+        let targets = sessions.filter { !excluding.contains($0.key) }.map { $0.value }
         lock.unlock()
         let frame = LinkResyncFrame(handle: handle, reason: reason)
         for session in targets {

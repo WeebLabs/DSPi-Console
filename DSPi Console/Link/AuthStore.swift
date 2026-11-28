@@ -165,11 +165,17 @@ final class LinkAuthStore {
         }
         set {
             lock.lock()
+            let changed = state.authMode != newValue
             state.authMode = newValue
             saveLocked()
             lock.unlock()
+            if changed { onAuthModeChanged?(newValue) }
         }
     }
+
+    /// Fired after the mode changes, outside the lock, so the hub can bring
+    /// its live sessions into line with the new mode.
+    var onAuthModeChanged: ((LinkAuthMode) -> Void)?
 
     // MARK: - Pairing window
 

@@ -85,4 +85,16 @@ final class LinkSnapshotCacheTests: XCTestCase {
         c.applyParamChange(packet: paramPacket(offset: 16, value: [9,9,9,9]), now: t1)
         XCTAssertEqual(c.snapshot()?.updatedAt, t1)
     }
+
+    /// A read issued before an invalidation must not land after it and
+    /// refill the cache with the blob the invalidation retired.
+    func testReadFromBeforeAnInvalidationIsNotStored() {
+        let c = SnapshotCache()
+        let issued = c.epoch
+        c.invalidate()
+        XCTAssertFalse(c.setBulk(blob(), ifEpoch: issued))
+        XCTAssertFalse(c.hasBulk)
+        XCTAssertTrue(c.setBulk(blob(), ifEpoch: c.epoch))
+        XCTAssertTrue(c.hasBulk)
+    }
 }

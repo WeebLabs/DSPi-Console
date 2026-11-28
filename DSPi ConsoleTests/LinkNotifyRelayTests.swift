@@ -202,6 +202,36 @@ final class LinkNotifyRelayTests: XCTestCase {
         }
     }
 
+    /// A reattach RESYNC can leave out a session (the local UI, which
+    /// re-reads on its own connect).
+    func testResyncAllSkipsExcludedSessions() {
+        let relay = NotifyRelay()
+        let ra = ResyncSink(), rb = ResyncSink()
+        let expB = expectation(description: "b resync")
+        relay.addSession(1, deliver: { _ in }, resync: { ra.add($0) })
+        relay.addSession(2, deliver: { _ in }, resync: { rb.add($0); expB.fulfill() })
+
+        relay.resyncAll(handle: 0, reason: 1, excluding: [1])
+
+        wait(for: [expB], timeout: 3)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(ra.count, 0)
+        XCTAssertEqual(rb.count, 1)
+    }
+
+    /// Dropped frames are counted for hub.stats `notify_dropped`.
+    func testDroppedFramesAreCounted() {
+        let relay = NotifyRelay(capacity: 1)
+        let release = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        relay.addSession(1, deliver: { _ in entered.signal(); release.wait() }, resync: { _ in })
+        relay.publish(handle: 0, notification: notification([0x02, 0x00], origin: 0))
+        entered.wait()                       // the first frame is being delivered
+        for _ in 0..<4 { relay.publish(handle: 0, notification: notification([0x02, 0x00], origin: 0)) }
+        XCTAssertEqual(relay.droppedCount, 3, "a one-frame queue keeps the newest and drops three")
+        for _ in 0..<2 { release.signal() }
+    }
+
     // MARK: - Removal and count
 
     func testRemoveSessionStopsDeliveryAndUpdatesCount() {

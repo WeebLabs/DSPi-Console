@@ -115,10 +115,16 @@ final class CommandRouter {
 
     /// Submit one command.  The completion runs on an arbitrary queue with the
     /// routed result.  Rejections (auth, lock, rate) complete synchronously
-    /// before the device is ever touched.
+    /// before the device is ever touched, so they can overtake the session's
+    /// earlier queued commands; LinkSessionHandler puts a remote session's
+    /// replies back in the order it sent them (spec 8.2).
     func submit(_ request: LinkCmdRequest,
                 session: RouterSession,
-                completion: @escaping (RoutedResult) -> Void) {
+                completion answer: @escaping (RoutedResult) -> Void) {
+        let completion: (RoutedResult) -> Void = { [weak self] result in
+            self?.count(result.response.status)
+            answer(result)
+        }
         let direction: LinkCommandDirection = request.direction == .set ? .set : .get
 
         // 1. Authorization: the role must permit this command.  Fails safe:
@@ -276,7 +282,13 @@ final class CommandRouter {
         let sem = DispatchSemaphore(value: 0)
         var result: LinkCmdResponse?
         execQueue.async {
+            let started = Date()
             let r = device.execute(request)
+            let elapsed = Date().timeIntervalSince(started)
+            self.stateLock.lock()
+            self.statsStore.executed += 1
+            self.statsStore.totalExecTime += elapsed
+            self.stateLock.unlock()
             result = r
             sem.signal()
         }
@@ -284,6 +296,30 @@ final class CommandRouter {
             return LinkCmdResponse(tag: request.tag, status: .timeout)
         }
         return result ?? LinkCmdResponse(tag: request.tag, status: .error)
+    }
+
+    // MARK: - Stats
+
+    /// `hub.stats` counters (spec 7.9): every answered command, those that
+    /// were not OK, and the device time of the ones that reached it.
+    struct Stats {
+        var commands = 0
+        var errors = 0
+        var executed = 0
+        var totalExecTime: TimeInterval = 0
+    }
+    private var statsStore = Stats()   // guarded by stateLock
+
+    var stats: Stats {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return statsStore
+    }
+
+    private func count(_ status: LinkStatus) {
+        stateLock.lock()
+        statsStore.commands += 1
+        if status != .ok { statsStore.errors += 1 }
+        stateLock.unlock()
     }
 
     private func reject(_ request: LinkCmdRequest, _ status: LinkStatus) -> RoutedResult {
