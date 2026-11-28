@@ -323,6 +323,21 @@ struct GettingStartedView: View {
     /// Firmware Update window does it.
     @ViewBuilder
     private func connectedDeviceCard(_ match: FirmwareMatch) -> some View {
+        if match != .match && vm.isRemoteBoard {
+            // Installs copy to a drive on this computer, so a board on a hub
+            // is updated where it is plugged in (`DSPViewModel.isRemoteBoard`).
+            InstallStateCard(
+                icon: "network",
+                tint: .secondary,
+                title: "Update over USB",
+                message: "Your DSPi is running firmware \(deviceVersion ?? "unknown"); this Console pairs with \(bundledVersion). It is connected to \(vm.remoteHubName.map { "\"\($0)\"" } ?? "another computer"), so update it with DSPi Console on the computer it is plugged into, or plug it into this Mac.")
+        } else {
+            connectedDeviceCardBody(match)
+        }
+    }
+
+    @ViewBuilder
+    private func connectedDeviceCardBody(_ match: FirmwareMatch) -> some View {
         switch match {
         case .match:
             InstallStateCard(

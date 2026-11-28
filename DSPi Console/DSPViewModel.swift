@@ -2099,8 +2099,22 @@ class DSPViewModel: ObservableObject {
     }
 
     /// A board the update flow can restart into its bootloader: a connected
-    /// paged board, or a local legacy one.
-    var canEnterBootloader: Bool { isDeviceConnected || legacyFirmwareVersion != nil }
+    /// paged board, or a local legacy one, but never one reached through a
+    /// DSPi Link hub (see `isRemoteBoard`).
+    var canEnterBootloader: Bool {
+        !isRemoteBoard && (isDeviceConnected || legacyFirmwareVersion != nil)
+    }
+
+    /// The selected board is reached through a DSPi Link hub. This Console's
+    /// installer copies a UF2 to a BOOTSEL drive on this computer, so it can
+    /// only update a board plugged in here: a bootloader request sent through
+    /// the hub would leave the board in BOOTSEL on the hub's side, where a
+    /// bridge has nothing to flash it with. Remote install is `fw.install`
+    /// (spec 7.8), which this Console does not implement yet.
+    var isRemoteBoard: Bool { selectedDevice?.isRemote == true }
+
+    /// The hub the selected board is reached through, for messages.
+    var remoteHubName: String? { selectedDevice?.hub?.hubName }
 
     /// Bulk wire-format version (WIRE_FORMAT_VERSION), captured from byte 0 of
     /// the last STORE.ALL_PARAMS reply.  This - not the firmware release

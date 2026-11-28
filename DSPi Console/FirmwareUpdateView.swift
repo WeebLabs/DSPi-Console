@@ -228,6 +228,12 @@ struct FirmwareUpdateView: View {
                     spinning: true,
                     title: "Looking for the board",
                     message: "Waiting for it to appear in bootloader mode. If nothing happens after a few seconds, unplug the board, hold BOOTSEL, and plug it back in.")
+            } else if vm.isRemoteBoard {
+                InstallStateCard(
+                    icon: "network",
+                    tint: .secondary,
+                    title: "Update over USB",
+                    message: "This board is connected to \(vm.remoteHubName.map { "\"\($0)\"" } ?? "another computer") and can only be updated over USB. Update it with DSPi Console on the computer it is plugged into, or plug it into this Mac.")
             } else if vm.canEnterBootloader {
                 InstallStateCard(
                     icon: "checkmark.circle",
@@ -400,7 +406,9 @@ struct FirmwareUpdateView: View {
                 start()
             }
             .keyboardShortcut(.defaultAction)
-            .disabled(confirmed)
+            // A remote board cannot be updated from here (`isRemoteBoard`);
+            // arming would only wait for a local drive that never appears.
+            .disabled(confirmed || vm.isRemoteBoard)
         }
     }
 

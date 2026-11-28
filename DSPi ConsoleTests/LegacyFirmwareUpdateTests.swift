@@ -16,9 +16,10 @@ final class LegacyFirmwareUpdateTests: XCTestCase {
         private(set) var pagedSets: [VendorCommand] = []
         private let lock = NSLock()
 
-        init(protocolState: DeviceProtocolState, connected: Bool) {
+        init(protocolState: DeviceProtocolState, connected: Bool, selected: DSPiDevice? = nil) {
             self.protocolState = protocolState
             self.connected = connected
+            self.selectedDevice = selected
         }
 
         var session: LinkSessionID = 1
@@ -28,7 +29,7 @@ final class LegacyFirmwareUpdateTests: XCTestCase {
         var availableDevices: [DSPiDevice] = []
         var availableDevicesPublisher: AnyPublisher<[DSPiDevice], Never> { Just([]).eraseToAnyPublisher() }
         var selectedDevice: DSPiDevice? = nil
-        var selectedDevicePublisher: AnyPublisher<DSPiDevice?, Never> { Just(nil).eraseToAnyPublisher() }
+        var selectedDevicePublisher: AnyPublisher<DSPiDevice?, Never> { Just(selectedDevice).eraseToAnyPublisher() }
         var errorMessage: String? = nil
         var errorMessagePublisher: AnyPublisher<String?, Never> { Just(nil).eraseToAnyPublisher() }
         var deviceProtocol: DeviceProtocolState { protocolState }
@@ -108,6 +109,25 @@ final class LegacyFirmwareUpdateTests: XCTestCase {
         vm.releaseFirmwareInstallLock()
         XCTAssertEqual(fake.calls.legacy, 0)
         XCTAssertTrue(fake.calls.paged.contains(VC.SYS.ENTER_BOOTLOADER))
+    }
+
+    /// A board reached through a DSPi Link hub is never sent to the
+    /// bootloader: the installer copies to a drive on this computer, so the
+    /// board would be left in BOOTSEL on the hub's side.
+    func testRemoteBoardIsNeverSentToTheBootloader() {
+        let remote = DSPiDevice(serial: "AAAA", locationID: 0,
+                                hub: RemoteHubRef(hubID: "hub-1", hubName: "Studio", handle: 0))
+        let fake = FakeTransport(protocolState: .paged(major: 1, minor: 0), connected: true, selected: remote)
+        let vm = DSPViewModel(transport: fake)
+        pump { vm.isDeviceConnected && vm.selectedDevice != nil }
+        XCTAssertTrue(vm.isRemoteBoard)
+        XCTAssertEqual(vm.remoteHubName, "Studio")
+        XCTAssertFalse(vm.canEnterBootloader)
+        let done = expectation(description: "refused")
+        vm.enterBootloaderForInstall { sent in XCTAssertFalse(sent); done.fulfill() }
+        wait(for: [done], timeout: 3)
+        XCTAssertEqual(fake.calls.legacy, 0)
+        XCTAssertFalse(fake.calls.paged.contains(VC.SYS.ENTER_BOOTLOADER))
     }
 
     /// A board flashed back to 1.1.6 is never attached; the verifier must still

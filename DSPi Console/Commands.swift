@@ -3285,6 +3285,12 @@ extension DSPViewModel {
     /// happened.  `completion` (main thread) gets false when the lock was
     /// refused and nothing was sent.
     func enterBootloaderForInstall(completion: @escaping (Bool) -> Void) {
+        // Every caller gates on `canEnterBootloader`; this keeps a remote
+        // board out of BOOTSEL even if one does not (see `isRemoteBoard`).
+        guard !isRemoteBoard else {
+            DispatchQueue.main.async { completion(false) }
+            return
+        }
         let transport = self.transport
         if legacyFirmwareVersion != nil {
             // A 1.1.6 board has no router, so there is no lock to take.  Its
