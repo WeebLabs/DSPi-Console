@@ -126,6 +126,32 @@ final class RtaSharingTests: XCTestCase {
         RtaConfig(tap: RTA_TAP_OUTPUT, channelMask: mask, fftOrder: 10, avgMs: 300, peakDecayDBs: 12)
     }
 
+    // MARK: Band reads
+
+    /// A bridge answers MEAS.RTA_BANDS_ALL USB-only (DSPi-Link spec 9.2): a
+    /// multichannel view falls back to one MEAS.RTA_BANDS read per channel,
+    /// stops trying the all-channel read, and tries it again on the next
+    /// device.
+    func testMultichannelBandsFallBackToPerChannelReads() {
+        engine.subscribe(RtaRequest(tap: RTA_TAP_OUTPUT, mask: 0b101))
+        tick()
+        let first = fake.bandReads
+        XCTAssertEqual(first.first?.request, VC.MEAS.RTA_BANDS_ALL)
+        XCTAssertEqual(first.dropFirst().map(\.request), [VC.MEAS.RTA_BANDS, VC.MEAS.RTA_BANDS])
+        XCTAssertEqual(first.dropFirst().map(\.value), [0, 2], "the same tick reads each channel")
+
+        tick()
+        let second = fake.bandReads.dropFirst(first.count)
+        XCTAssertFalse(second.contains { $0.request == VC.MEAS.RTA_BANDS_ALL }, "not tried again")
+        XCTAssertEqual(second.map(\.value), [0, 2])
+
+        engine.deviceDisconnected()
+        let before = fake.bandReads.count
+        tick()
+        XCTAssertEqual(fake.bandReads.dropFirst(before).first?.request, VC.MEAS.RTA_BANDS_ALL,
+                       "a new device gets the all-channel read again")
+    }
+
     // MARK: Own echo
 
     /// Our echo confirms the push: no more pushes, the clamped averaging is

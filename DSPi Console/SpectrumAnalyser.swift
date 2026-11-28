@@ -508,6 +508,10 @@ final class RtaEngine: ObservableObject {
     /// not read four times per frame the way a 256-point one is read once.
     private var pollFrameInterval: TimeInterval = 1024.0 / 48000.0
     private var lastBinRead: Date = .distantPast
+    /// `MEAS.RTA_BANDS_ALL` failed on this connection: a bridge hub answers it
+    /// 0x16, USB-only (DSPi-Link spec 9.2), so the bands are read per channel
+    /// until the device changes. Under `lock`.
+    private var bandsAllUnavailable = false
     private var lastStatusRead: Date = .distantPast
     /// Guards `render` and `binAverage`.  Never taken while holding `lock`.
     private let renderLock = NSLock()
@@ -798,6 +802,7 @@ final class RtaEngine: ObservableObject {
         appliedConfig = nil
         lastAttempted = nil
         pushAttempts = 0
+        bandsAllUnavailable = false
         forgetSharingLocked()
         lock.unlock()
         DispatchQueue.main.async { [weak self] in
@@ -885,20 +890,31 @@ final class RtaEngine: ObservableObject {
         // transfer and each frame names its own channel, so a multichannel view
         // costs one read rather than one per channel.
         var frames: [UInt8: RtaBandFrame] = [:]
-        if want.channelMask.nonzeroBitCount > 1 {
+        lock.lock()
+        let tryAll = want.channelMask.nonzeroBitCount > 1 && !bandsAllUnavailable
+        lock.unlock()
+        var readAll = false
+        if tryAll {
             let maxFrames = 16
             if let d = transport.getData(VC.MEAS.RTA_BANDS_ALL, length: UInt16(bandFrameSize * maxFrames)) {
+                readAll = true
                 var off = 0
                 while off + bandFrameSize <= d.count {
                     if let f = RtaBandFrame.fromData(d, at: off, maxBands: bandSlots) { frames[f.channel] = f }
                     off += bandFrameSize
                 }
+            } else {
+                // Behind a bridge this is answered USB-only; read per channel,
+                // now and for the rest of this connection.
+                lock.lock(); bandsAllUnavailable = true; lock.unlock()
             }
-        } else {
-            let ch = want.channelMask.trailingZeroBitCount   // exactly one bit set here
-            if let d = transport.getData(VC.MEAS.RTA_BANDS, value: UInt16(ch), length: UInt16(bandFrameSize)),
-               let f = RtaBandFrame.fromData(d, maxBands: bandSlots) {
-                frames[f.channel] = f
+        }
+        if !readAll {
+            for ch in 0..<16 where want.channelMask & (UInt16(1) << ch) != 0 {
+                if let d = transport.getData(VC.MEAS.RTA_BANDS, value: UInt16(ch), length: UInt16(bandFrameSize)),
+                   let f = RtaBandFrame.fromData(d, maxBands: bandSlots) {
+                    frames[f.channel] = f
+                }
             }
         }
 
