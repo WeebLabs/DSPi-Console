@@ -21,7 +21,8 @@
       "A web page in a browser on your network can no longer control a DSPi Link hub. Only the hub's own web page can.",
       "A board shared by another hub must be updated on the computer it is plugged into. A board with older firmware now says so instead of reconnecting over and over.",
       "Over DSPi Link, a command the board turns away while busy is sent again. Any other refusal appears in the status bar.",
-      "The spectrum analyser can show several channels through an ESP32 bridge."
+      "The spectrum analyser can show several channels through an ESP32 bridge.",
+      "Software Update can now offer beta releases. The option is under Settings > Software Update and is on by default."
     ]
   },
   {

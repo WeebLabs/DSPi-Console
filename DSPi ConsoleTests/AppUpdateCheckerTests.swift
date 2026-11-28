@@ -2,7 +2,8 @@ import XCTest
 @testable import DSPi_Console
 
 /// Which GitHub release the update check offers.  Betas are told apart by tag
-/// alone, since the releases are not flagged as pre-releases.
+/// alone, since the releases are not flagged as pre-releases, and are offered
+/// only while the user includes them (on by default).
 final class AppUpdateCheckerTests: XCTestCase {
     private func release(_ tag: String, draft: Bool = false) -> AppUpdateChecker.Release {
         AppUpdateChecker.Release(tagName: tag,
@@ -10,14 +11,35 @@ final class AppUpdateCheckerTests: XCTestCase {
                                  draft: draft)
     }
 
-    private func offered(_ tags: [String], over current: String) -> String? {
+    private func offered(_ tags: [String], over current: String, includeBetas: Bool = true) -> String? {
         AppUpdateChecker.newestUpdate(in: tags.map { release($0) },
-                                      over: FirmwareVersion(current)!)?.tagName
+                                      over: FirmwareVersion(current)!, includeBetas: includeBetas)?.tagName
     }
 
-    func testFinalUserIsNotOfferedBetas() {
-        XCTAssertNil(offered(["v1.1.6-beta4", "v1.1.5"], over: "1.1.5"))
-        XCTAssertEqual(offered(["v1.1.7-beta1", "v1.1.6", "v1.1.5"], over: "1.1.5"), "v1.1.6")
+    func testIncludingBetasOffersTheNewestOfEither() {
+        XCTAssertEqual(offered(["v1.1.6-beta4", "v1.1.5"], over: "1.1.5"), "v1.1.6-beta4")
+        XCTAssertEqual(offered(["v1.1.7-beta1", "v1.1.6", "v1.1.5"], over: "1.1.5"), "v1.1.7-beta1")
+        XCTAssertEqual(offered(["v1.1.7-beta1", "v1.1.6"], over: "1.1.6"), "v1.1.7-beta1")
+    }
+
+    func testWithoutBetasOnlyFinalsAreOffered() {
+        XCTAssertNil(offered(["v1.1.6-beta4", "v1.1.5"], over: "1.1.5", includeBetas: false))
+        XCTAssertEqual(offered(["v1.1.7-beta1", "v1.1.6", "v1.1.5"], over: "1.1.5", includeBetas: false), "v1.1.6")
+        // Someone already on a beta who turns betas off waits for the final.
+        XCTAssertNil(offered(["v1.1.7-beta2", "v1.1.7-beta1"], over: "1.1.7-beta1", includeBetas: false))
+        XCTAssertEqual(offered(["v1.1.7", "v1.1.7-beta2"], over: "1.1.7-beta1", includeBetas: false), "v1.1.7")
+    }
+
+    /// On until the user turns it off, including before the default is
+    /// registered at launch.
+    func testBetasAreIncludedByDefault() {
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: AppUpdateChecker.includeBetasKey)
+        defer { defaults.set(saved, forKey: AppUpdateChecker.includeBetasKey) }
+        defaults.removeObject(forKey: AppUpdateChecker.includeBetasKey)
+        XCTAssertTrue(AppUpdateChecker.includesBetas)
+        defaults.set(false, forKey: AppUpdateChecker.includeBetasKey)
+        XCTAssertFalse(AppUpdateChecker.includesBetas)
     }
 
     func testBetaUserIsOfferedNewerBetasAndTheFinal() {
@@ -36,7 +58,8 @@ final class AppUpdateCheckerTests: XCTestCase {
 
     func testDraftsAndUnparseableTagsAreIgnored() {
         let releases = [release("v1.1.7", draft: true), release("nightly"), release("v1.1.6")]
-        XCTAssertEqual(AppUpdateChecker.newestUpdate(in: releases, over: FirmwareVersion(1, 1, 5))?.tagName, "v1.1.6")
+        XCTAssertEqual(AppUpdateChecker.newestUpdate(in: releases, over: FirmwareVersion(1, 1, 5),
+                                                     includeBetas: true)?.tagName, "v1.1.6")
     }
 
     func testDecodesGitHubReleaseJSON() throws {

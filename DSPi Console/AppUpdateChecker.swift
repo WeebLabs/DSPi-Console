@@ -11,6 +11,8 @@ final class AppUpdateChecker: ObservableObject {
 
     static let releasesURL = URL(string: "https://api.github.com/repos/WeebLabs/DSPi-Console/releases?per_page=30")!
     static let automaticKey = "checkForUpdatesAutomatically"
+    /// Offer beta releases as well as finals.  On unless the user turns it off.
+    static let includeBetasKey = "updateIncludeBetas"
     /// Developer override for the release list, for exercising the installer
     /// against a local feed.  Safe to honour: an install still needs a zip
     /// signed with the release key.
@@ -77,6 +79,9 @@ final class AppUpdateChecker: ObservableObject {
     @Published private(set) var lastChecked: Date?
     /// The newest release above the running version, from the last check.
     @Published private(set) var available: Release?
+    /// The release list the last check fetched, so a change to the beta
+    /// setting can be judged again without going back to the network.
+    private var lastReleases: [Release]?
     @Published private(set) var installState: InstallState = .idle
 
     private var timer: Timer?
@@ -94,18 +99,32 @@ final class AppUpdateChecker: ObservableObject {
     /// scheme, so `FirmwareVersion.expected` is also the app's own version.
     var currentVersion: FirmwareVersion? { FirmwareVersion.expected }
 
-    /// Picks the newest release worth offering over `current`.  Someone on a
-    /// final release is only offered finals; someone already on a beta is
-    /// offered newer betas too.  Judged from the tag, because the beta
-    /// releases are not flagged as pre-releases on GitHub.
-    nonisolated static func newestUpdate(in releases: [Release], over current: FirmwareVersion) -> Release? {
+    /// Whether betas are offered (Settings > Software Update).  Read with its
+    /// default, so it holds before `startAutomaticChecks` registers it.
+    nonisolated static var includesBetas: Bool {
+        UserDefaults.standard.object(forKey: includeBetasKey) as? Bool ?? true
+    }
+
+    /// Picks the newest release worth offering over `current`.  With
+    /// `includeBetas` off only finals are offered, to someone already on a
+    /// beta as well.  Judged from the tag, because the beta releases are not
+    /// flagged as pre-releases on GitHub.
+    nonisolated static func newestUpdate(in releases: [Release], over current: FirmwareVersion,
+                                         includeBetas: Bool) -> Release? {
         releases
             .filter { !$0.draft }
             .compactMap { release in release.version.map { (release, $0) } }
-            .filter { current.beta != 0 || $0.1.beta == 0 }
+            .filter { includeBetas || $0.1.beta == 0 }
             .filter { $0.1 > current }
             .max { $0.1 < $1.1 }?
             .0
+    }
+
+    /// The beta setting changed: judge the last fetched list again, so the
+    /// offer matches it at once.  Nothing to do before the first check.
+    func includeBetasChanged() {
+        guard let releases = lastReleases, let current = currentVersion else { return }
+        available = Self.newestUpdate(in: releases, over: current, includeBetas: Self.includesBetas)
     }
 
     /// Whether `release` can be installed in place right now.
@@ -125,7 +144,7 @@ final class AppUpdateChecker: ObservableObject {
 
     /// Starts the launch check and the daily repeat, if the user allows them.
     func startAutomaticChecks() {
-        UserDefaults.standard.register(defaults: [Self.automaticKey: true])
+        UserDefaults.standard.register(defaults: [Self.automaticKey: true, Self.includeBetasKey: true])
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { _ in
             Task { @MainActor in await AppUpdateChecker.shared.checkAutomatically() }
@@ -191,7 +210,8 @@ final class AppUpdateChecker: ObservableObject {
         }
         let releases = try JSONDecoder().decode([Release].self, from: data)
 
-        available = Self.newestUpdate(in: releases, over: current)
+        lastReleases = releases
+        available = Self.newestUpdate(in: releases, over: current, includeBetas: Self.includesBetas)
         lastChecked = Date()
         UserDefaults.standard.set(lastChecked, forKey: Self.lastCheckedKey)
         return available

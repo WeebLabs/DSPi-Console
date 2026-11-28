@@ -984,6 +984,7 @@ struct GeneralSettingsTab: View {
 struct SoftwareUpdateSettingsTab: View {
     @ObservedObject private var updates = AppUpdateChecker.shared
     @AppStorage(AppUpdateChecker.automaticKey) private var checkAutomatically = true
+    @AppStorage(AppUpdateChecker.includeBetasKey) private var includeBetas = true
 
     private var replaceable: Bool { AppUpdateInstaller.canReplace(Bundle.main.bundleURL) }
 
@@ -1069,9 +1070,11 @@ struct SoftwareUpdateSettingsTab: View {
 
             Section {
                 Toggle("Check for updates automatically", isOn: $checkAutomatically)
+                Toggle("Include beta releases", isOn: $includeBetas)
+                    .onChange(of: includeBetas) { _ in updates.includeBetasChanged() }
             } footer: {
                 Text(replaceable
-                     ? "DSPi Console checks GitHub for new releases at launch and once a day. Each release includes matching DSPi firmware, which the app offers to install when your device is connected."
+                     ? "DSPi Console checks GitHub for new releases at launch and once a day. Each release includes matching DSPi firmware, which the app offers to install when your device is connected. Betas bring new features first and may have rough edges."
                      : "DSPi Console can't update itself from where it is running. Move it to the Applications folder with Finder to install updates from here; until then, updates open the release page.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
