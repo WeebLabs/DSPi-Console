@@ -16,8 +16,9 @@ import Foundation
 import CryptoKit
 import Security
 
-/// How the hub authenticates a new connection (spec 6.1).  Hubs must default
-/// to `.pin`; `.none` makes every session an admin and is bench-only.
+/// How the hub authenticates a new connection (spec 6.1).  A new hub starts
+/// at `.none`, where every session is an admin; `.pin` is offered in the
+/// Networking settings, off until the user turns it on.
 enum LinkAuthMode: String, Codable {
     case none
     case pin
@@ -103,9 +104,12 @@ final class LinkAuthStore {
         } else {
             // No file, unreadable, or corrupt JSON: start fresh rather than
             // refusing to run.  The first mutation overwrites the bad file.
+            // Open access, as spec 1.2 made the default. A saved mode is kept:
+            // a store from before then cannot tell its old `.pin` default
+            // from a user's choice, and opening it up silently is unsafe.
             state = PersistedState(hubID: UUID(),
                                    hubName: Self.defaultHubName(),
-                                   authMode: .pin,
+                                   authMode: .none,
                                    clients: [],
                                    nextCID: 1)
             save()

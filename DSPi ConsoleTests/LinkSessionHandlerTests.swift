@@ -18,6 +18,7 @@ final class LinkSessionHandlerTests: XCTestCase {
     private func makeStack() -> (LinkHub, LinkAuthStore, LinkPolicy) {
         let usb = USBDevice(startMonitoring: false)
         let auth = LinkAuthStore(storeURL: tmpAuthURL)
+        auth.authMode = .pin   // pairing is what these tests exercise; a new hub starts open
         let policy = LinkPolicy.bundled ?? LinkPolicy.empty
         let hub = LinkHub(usb: usb, policy: policy, auth: auth)
         return (hub, auth, policy)

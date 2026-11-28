@@ -33,6 +33,7 @@ final class LinkClientTests: XCTestCase {
         storeURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("lct-\(UUID().uuidString).json")
         auth = LinkAuthStore(storeURL: storeURL)
+        auth.authMode = .pin   // these tests pair; a new hub starts open
         let policy = LinkPolicy.bundled ?? LinkPolicy.empty
         hub = LinkHub(usb: usb, policy: policy, auth: auth)
 

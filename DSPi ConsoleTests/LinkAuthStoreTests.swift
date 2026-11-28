@@ -73,8 +73,8 @@ final class LinkAuthStoreTests: XCTestCase {
 
     func testDefaultsAreSpecCompliant() {
         let store = makeStore()
-        // Spec 6.1: hubs must default to `pin`.
-        XCTAssertEqual(store.authMode, .pin)
+        // Spec 6.1 (since 1.2): hubs default to `none`.
+        XCTAssertEqual(store.authMode, .none)
         XCTAssertTrue(store.hubName.hasSuffix("DSPi Console"))
         XCTAssertNil(store.activePIN)
         XCTAssertTrue(store.clients.isEmpty)
@@ -83,11 +83,11 @@ final class LinkAuthStoreTests: XCTestCase {
     func testHubNameAndModePersist() {
         let first = makeStore()
         first.hubName = "Studio Mac"
-        first.authMode = .none
+        first.authMode = .pin
 
         let second = makeStore()
         XCTAssertEqual(second.hubName, "Studio Mac")
-        XCTAssertEqual(second.authMode, .none)
+        XCTAssertEqual(second.authMode, .pin, "a saved mode is kept, not reset to the default")
     }
 
     /// A store file that is not valid JSON must not take the hub down; it is
@@ -97,7 +97,7 @@ final class LinkAuthStoreTests: XCTestCase {
 
         let store = makeStore()
         XCTAssertTrue(store.clients.isEmpty)
-        XCTAssertEqual(store.authMode, .pin)
+        XCTAssertEqual(store.authMode, .none)
         // And it is usable, not merely non-crashing.
         let pairing = try pairSucceeding(store)
         XCTAssertEqual(store.clients.count, 1)

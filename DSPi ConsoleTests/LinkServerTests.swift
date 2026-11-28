@@ -17,6 +17,7 @@ final class LinkServerTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("lst-\(UUID().uuidString).json")
         let auth = LinkAuthStore(storeURL: url)
+        auth.authMode = .pin   // pairing is what these tests exercise; a new hub starts open
         let policy = LinkPolicy.bundled ?? LinkPolicy.empty
         let hub = LinkHub(usb: usb, policy: policy, auth: auth)
         return (hub, auth, policy)
