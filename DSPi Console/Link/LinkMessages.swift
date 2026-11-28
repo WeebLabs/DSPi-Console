@@ -96,6 +96,21 @@ extension JSONValue {
 
 enum LinkHubKind: String, Codable {
     case console, bridge
+    /// A kind this build does not know.  Decoded rather than refused, so one
+    /// new value cannot fail the whole hello (spec 1.3, 10.3).
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = LinkHubKind(rawValue: raw) ?? .unknown
+    }
+}
+
+/// Where a `pin` hub's PIN comes from (spec 6.2): a pairing window that shows
+/// a fresh one, or a PIN fixed when the hub was set up.  An absent or unknown
+/// value reads as `window`.
+enum LinkPinSource: String, Codable, Equatable {
+    case window, fixed
 }
 
 enum LinkDeviceState: String, Codable, Equatable {
@@ -293,6 +308,25 @@ struct LinkDeviceInfo: Codable, Equatable {
         case lockedBy = "locked_by"
         case protocolVersion = "protocol"
     }
+
+    /// `state` and `link` are vocabularies a later hub may extend; an unknown
+    /// value decodes as absent instead of failing the device (spec 1.3).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        handle = try c.decode(Int.self, forKey: .handle)
+        serial = try c.decode(String.self, forKey: .serial)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        platform = try c.decodeIfPresent(Int.self, forKey: .platform)
+        fw = try c.decodeIfPresent(String.self, forKey: .fw)
+        fwBeta = try c.decodeIfPresent(Int.self, forKey: .fwBeta)
+        outputs = try c.decodeIfPresent(Int.self, forKey: .outputs)
+        inputs = try c.decodeIfPresent(Int.self, forKey: .inputs)
+        wireVersion = try c.decodeIfPresent(Int.self, forKey: .wireVersion)
+        state = (try? c.decodeIfPresent(LinkDeviceState.self, forKey: .state)) ?? nil
+        link = (try? c.decodeIfPresent(LinkDeviceLinkKind.self, forKey: .link)) ?? nil
+        lockedBy = try c.decodeIfPresent(Int.self, forKey: .lockedBy)
+        protocolVersion = try c.decodeIfPresent(LinkDeviceProtocol.self, forKey: .protocolVersion)
+    }
 }
 
 /// One entry of a `poll.subscribe` request: the GET to run and how often.
@@ -402,18 +436,37 @@ struct LinkHelloHub: Codable, Equatable {
     var auth: LinkAuthMode
     var caps: [String]
     var limits: LinkLimits?
+    /// Present only in `pin` mode (spec 6.2, 7.2); nil reads as `window`.
+    var pinSource: LinkPinSource?
 
     init(proto: LinkProtoVersion = LinkProtoVersion(), hub: LinkHubInfo,
-         auth: LinkAuthMode, caps: [String] = [], limits: LinkLimits? = nil) {
+         auth: LinkAuthMode, caps: [String] = [], limits: LinkLimits? = nil,
+         pinSource: LinkPinSource? = nil) {
         self.proto = proto
         self.hub = hub
         self.auth = auth
         self.caps = caps
         self.limits = limits
+        self.pinSource = pinSource
     }
 
     enum CodingKeys: String, CodingKey {
         case proto, hub, auth, caps, limits
+        case pinSource = "pin_source"
+    }
+
+    /// Lenient where a later hub may say something new.  An auth mode this
+    /// build does not know is taken as `pin`: any new mode asks for some
+    /// credential, and the pairing prompt is the client's way to get one.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        proto = try c.decode(LinkProtoVersion.self, forKey: .proto)
+        hub = try c.decode(LinkHubInfo.self, forKey: .hub)
+        auth = LinkAuthMode(rawValue: try c.decode(String.self, forKey: .auth)) ?? .pin
+        caps = (try? c.decodeIfPresent([String].self, forKey: .caps)) ?? []
+        limits = (try? c.decodeIfPresent(LinkLimits.self, forKey: .limits)) ?? nil
+        let rawSource = (try? c.decodeIfPresent(String.self, forKey: .pinSource)) ?? nil
+        pinSource = rawSource.flatMap(LinkPinSource.init(rawValue:))
     }
 
     func supports(_ capability: LinkCapability) -> Bool {
@@ -801,6 +854,16 @@ struct LinkAuthOkBody: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case session, role, token, policy
     }
+
+    /// A role this build does not know is taken as the least privileged one
+    /// rather than failing the auth reply (spec 1.3).
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session = try c.decode(Int.self, forKey: .session)
+        role = LinkRole(rawValue: try c.decode(String.self, forKey: .role)) ?? .viewer
+        token = try c.decodeIfPresent(String.self, forKey: .token)
+        policy = (try? c.decodeIfPresent(LinkPolicyDescriptor.self, forKey: .policy)) ?? nil
+    }
 }
 
 struct LinkDeviceListBody: Codable, Equatable {
@@ -810,6 +873,21 @@ struct LinkDeviceListBody: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case devices
+    }
+
+    /// A device this build cannot read is skipped, so the rest still list.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var list = try c.nestedUnkeyedContainer(forKey: .devices)
+        var out: [LinkDeviceInfo] = []
+        while !list.isAtEnd {
+            if let device = try? list.decode(LinkDeviceInfo.self) {
+                out.append(device)
+            } else if (try? list.decode(JSONValue.self)) == nil {
+                break   // nothing consumed the element; stop rather than spin
+            }
+        }
+        devices = out
     }
 }
 

@@ -424,6 +424,77 @@ final class LinkMessageTests: XCTestCase {
         XCTAssertEqual(LinkDeviceLinkKind.uart.rawValue, "uart")
         XCTAssertEqual(LinkCapability.fwInstall.rawValue, "fw_install")
         XCTAssertEqual(LinkFwPhase.rebooting.rawValue, "rebooting")
+        XCTAssertEqual(LinkPinSource.window.rawValue, "window")
+        XCTAssertEqual(LinkPinSource.fixed.rawValue, "fixed")
+    }
+
+    // MARK: - Leniency (spec 1.3, 10.3)
+
+    /// One value a later hub adds must not cost the client the whole hello.
+    func testHelloWithUnknownVocabularyStillDecodes() throws {
+        let json = #"""
+        {"t":"hello","proto":{"major":1,"minor":4},
+         "hub":{"id":"h1","name":"Future","kind":"cloud","version":"9"},
+         "auth":"oauth","pin_source":"qr","caps":["cmd","teleport"],
+         "limits":{"max_inflight":4}}
+        """#
+        guard case .helloHub(let hello) = try decode(json) else { return XCTFail("not a hub hello") }
+        XCTAssertEqual(hello.hub.kind, .unknown)
+        XCTAssertEqual(hello.auth, .pin, "an unknown mode asks for a credential")
+        XCTAssertNil(hello.pinSource, "an unknown source reads as absent, so as window")
+        XCTAssertEqual(hello.caps, ["cmd", "teleport"])
+        XCTAssertEqual(hello.limits?.maxInflight, 4)
+    }
+
+    func testHelloPinSourceDecodesAndEncodes() throws {
+        let json = #"{"t":"hello","proto":{"major":1,"minor":3},"hub":{"id":"h","name":"Bridge","kind":"bridge"},"auth":"pin","pin_source":"fixed","caps":[]}"#
+        guard case .helloHub(let hello) = try decode(json) else { return XCTFail("not a hub hello") }
+        XCTAssertEqual(hello.pinSource, .fixed)
+        XCTAssertEqual(hello.hub.kind, .bridge)
+        try roundTrip(.helloHub(hello))
+
+        // A hub that says nothing about its PIN sends no key at all.
+        let plain = LinkMessage.helloHub(LinkHelloHub(hub: LinkHubInfo(id: "h", name: "Mac", kind: .console),
+                                                      auth: .none))
+        XCTAssertFalse(try wireKeys(plain).contains("pin_source"))
+        let hub = try XCTUnwrap(try object(String(decoding: plain.encoded(), as: UTF8.self))["hub"] as? [String: Any])
+        XCTAssertEqual(hub["kind"] as? String, "console")
+    }
+
+    func testDeviceListSkipsWhatItCannotReadAndKeepsTheRest() throws {
+        let json = #"""
+        {"t":"ok","id":5,"devices":[
+          {"handle":0,"serial":"AAAA","state":"sleeping","link":"spi","protocol":{"major":1,"minor":0}},
+          {"handle":"one","serial":7},
+          {"handle":2,"serial":"CCCC","state":"online","link":"usb"}
+        ]}
+        """#
+        guard case .ok(let ok) = try decode(json) else { return XCTFail("not an ok") }
+        let body = try ok.decodeBody(LinkDeviceListBody.self)
+        XCTAssertEqual(body.devices.map { $0.serial }, ["AAAA", "CCCC"])
+        XCTAssertNil(body.devices[0].state, "an unknown state reads as absent")
+        XCTAssertNil(body.devices[0].link)
+        XCTAssertEqual(body.devices[0].protocolVersion, LinkDeviceProtocol(major: 1, minor: 0))
+        XCTAssertEqual(body.devices[1].state, .online)
+        XCTAssertEqual(body.devices[1].link, .usb)
+    }
+
+    func testDeviceEventWithUnknownStateStillDecodes() throws {
+        let json = #"{"t":"device.changed","device":{"handle":1,"serial":"BBBB","state":"rebooting","locked_by":null}}"#
+        guard case .deviceChanged(let event) = try decode(json) else { return XCTFail("not a device event") }
+        XCTAssertEqual(event.device.serial, "BBBB")
+        XCTAssertNil(event.device.state)
+        XCTAssertNil(event.device.lockedBy)
+    }
+
+    func testAuthReplyWithUnknownRoleIsTheLeastPrivileged() throws {
+        let ok = try XCTUnwrap({ () throws -> LinkOk? in
+            if case .ok(let ok) = try decode(#"{"t":"ok","id":1,"session":4,"role":"owner"}"#) { return ok }
+            return nil
+        }())
+        let body = try ok.decodeBody(LinkAuthOkBody.self)
+        XCTAssertEqual(body.session, 4)
+        XCTAssertEqual(body.role, .viewer)
     }
 
     // MARK: - JSONValue
