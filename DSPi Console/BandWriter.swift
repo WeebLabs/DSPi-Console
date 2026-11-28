@@ -175,8 +175,10 @@ final class BandWriter {
 
     private func send(_ address: UInt16, _ write: Pending) -> LinkStatus {
         switch write {
-        case .record(let r): return transport.setAndWait(VC.FILTER.BAND, value: address, data: r)
-        case .bypass(let b): return transport.setAndWait(VC.FILTER.BAND_BYPASS, value: address, data: Data([b ? 1 : 0]))
+        // retry: false, since drain resends the newest value itself.
+        case .record(let r): return transport.setAndWait(VC.FILTER.BAND, value: address, data: r, retry: false)
+        case .bypass(let b): return transport.setAndWait(VC.FILTER.BAND_BYPASS, value: address,
+                                                         data: Data([b ? 1 : 0]), retry: false)
         }
     }
 }

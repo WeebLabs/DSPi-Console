@@ -240,16 +240,21 @@ final class LinkFrameTests: XCTestCase {
         }
     }
 
-    func testUnknownStatusAndDirectionThrow() {
-        // 0x08..0x7F belong to the firmware (spec 1.3, 8.1): one this build
-        // does not name is still a refusal, never a broken frame.
-        XCTAssertEqual(try LinkFrame.decode(bytes("81 00 01 00 7A 00 00 00")),
-                       .cmdResponse(LinkCmdResponse(tag: 1, status: .error)))
+    func testUnknownStatusIsARefusalAndUnknownDirectionThrows() {
+        // A code this build does not name, the firmware's (0x08..0x7F) or a
+        // newer Link code, is a final refusal (spec 1.3, 8.1), never a broken
+        // frame that leaves the command to time out. The byte is kept.
+        let firmware = try? LinkFrame.decode(bytes("81 00 01 00 7A 00 00 00"))
+        XCTAssertEqual(firmware, .cmdResponse(LinkCmdResponse(tag: 1, status: .error, rawStatus: 0x7A)))
+        let link = try? LinkFrame.decode(bytes("81 00 01 00 9A 00 00 00"))
+        XCTAssertEqual(link, .cmdResponse(LinkCmdResponse(tag: 1, status: .error, rawStatus: 0x9A)))
+        if case .cmdResponse(let r)? = link {
+            XCTAssertTrue(r.hasUnrecognizedStatus)
+            XCTAssertEqual(LinkFrame.cmdResponse(r).encode(), bytes("81 00 01 00 9A 00 00 00"),
+                           "re-encoded verbatim")
+        }
         XCTAssertEqual(try LinkFrame.decode(bytes("81 00 01 00 17 00 00 00")),
                        .cmdResponse(LinkCmdResponse(tag: 1, status: .vcBusy)))
-        XCTAssertThrowsError(try LinkFrame.decode(bytes("81 00 01 00 9A 00 00 00"))) { error in
-            XCTAssertEqual(error as? LinkFrameError, .unknownStatus(0x9A))
-        }
         XCTAssertThrowsError(try LinkFrame.decode(bytes("01 00 01 00 00 09 42 00 00 00 02 00 00 00"))) { error in
             XCTAssertEqual(error as? LinkFrameError, .unknownDirection(0x09))
         }

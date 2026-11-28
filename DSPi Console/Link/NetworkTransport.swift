@@ -408,6 +408,7 @@ final class NetworkTransport: DeviceTransport {
                                  wValue: value, wIndex: index, payload: data)
         client.command(req) { response in
             if response.status == .locked { DeviceLock.notice.post() }
+            Self.showUnrecognized(response, request: req)
         }
     }
 
@@ -420,8 +421,14 @@ final class NetworkTransport: DeviceTransport {
         client.command(req) { response in
             if response.status == .locked { DeviceLock.notice.post() }
             completion(response.status)
+            // After the completion, whose own refusal notice (reason unknown)
+            // this replaces with the code itself.
+            Self.showUnrecognized(response, request: req)
         }
     }
+
+    /// A TIMEOUT through a hub may be a slow hop, so a read gets one retry.
+    var retriesTimedOutReads: Bool { true }
 
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16)
         -> Result<Data, LinkStatus> {
@@ -445,11 +452,24 @@ final class NetworkTransport: DeviceTransport {
         waitFor { done in
             self.client.command(req) { response in
                 out = response.status == .ok ? .success(response.payload) : .failure(response.status)
+                Self.showUnrecognized(response, request: req)
                 done()
             }
         }
         if case .failure(.locked) = out { DeviceLock.notice.post() }
         return out
+    }
+
+    /// Spec 8.1: a status code this build does not name is a final refusal
+    /// that the client shows in hex. `status` already reads it as `.error`.
+    private static func showUnrecognized(_ response: LinkCmdResponse, request: LinkCmdRequest) {
+        guard response.hasUnrecognizedStatus else { return }
+        let code = String(format: "0x%02X", response.rawStatus)
+        let command = VendorCommand((request.wIndex & 0xFF00) | UInt16(request.bRequest))
+        print("[LINK] \(command) wValue \(request.wValue) refused with unknown status \(code)")
+        DeviceRefusal.notice.show("Device refused a request: status \(code)",
+                                  detail: "\(command) (wValue \(request.wValue)): status \(code), not known to this Console",
+                                  seconds: 5)
     }
 
     // MARK: - Lock

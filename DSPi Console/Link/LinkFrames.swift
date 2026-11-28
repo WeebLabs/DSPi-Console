@@ -37,7 +37,6 @@ enum LinkFrameError: Error, Equatable {
     /// drops these, so it is separate from a genuine decode failure.
     case unknownType(UInt8)
     case truncated
-    case unknownStatus(UInt8)
     case unknownDirection(UInt8)
 }
 
@@ -87,12 +86,20 @@ struct LinkCmdResponse: Equatable {
     var tag: UInt16
     var status: LinkStatus
     var payload: Data
+    /// The status byte as it travelled. It differs from `status.rawValue`
+    /// only for a code this build does not name, which `status` reads as
+    /// `.error` and a client shows in hex (spec 8.1).
+    var rawStatus: UInt8
 
-    init(tag: UInt16, status: LinkStatus, payload: Data = Data()) {
+    init(tag: UInt16, status: LinkStatus, payload: Data = Data(), rawStatus: UInt8? = nil) {
         self.tag = tag
         self.status = status
         self.payload = payload
+        self.rawStatus = rawStatus ?? status.rawValue
     }
+
+    /// The hub sent a status code this build does not know.
+    var hasUnrecognizedStatus: Bool { rawStatus != status.rawValue }
 }
 
 struct LinkNotifyFrame: Equatable {
@@ -192,13 +199,10 @@ enum LinkFrame: Equatable {
 
         case .cmdResponse:
             let rawStatus = try r.u8()
-            guard let status = LinkStatus(decoding: rawStatus) else {
-                throw LinkFrameError.unknownStatus(rawStatus)
-            }
             _ = try r.u8()              // reserved
             let length = try r.u16()
-            return .cmdResponse(LinkCmdResponse(tag: tag, status: status,
-                                                payload: try r.bytes(Int(length))))
+            return .cmdResponse(LinkCmdResponse(tag: tag, status: LinkStatus(decoding: rawStatus),
+                                                payload: try r.bytes(Int(length)), rawStatus: rawStatus))
 
         case .notify:
             let handle = try r.u8()
@@ -221,10 +225,7 @@ enum LinkFrame: Equatable {
         case .fwDataAck:
             let offset = try r.u32()
             let rawStatus = try r.u8()
-            guard let status = LinkStatus(decoding: rawStatus) else {
-                throw LinkFrameError.unknownStatus(rawStatus)
-            }
-            return .fwDataAck(LinkFwDataAck(tag: tag, offset: offset, status: status))
+            return .fwDataAck(LinkFwDataAck(tag: tag, offset: offset, status: LinkStatus(decoding: rawStatus)))
 
         case .resync:
             let handle = try r.u8()
@@ -255,7 +256,7 @@ enum LinkFrame: Equatable {
 
         case .cmdResponse(let f):
             out.appendLE(f.tag)
-            out.append(f.status.rawValue)
+            out.append(f.rawStatus)
             out.append(0)               // reserved
             out.appendLE(UInt16(truncatingIfNeeded: f.payload.count))
             out.append(f.payload)

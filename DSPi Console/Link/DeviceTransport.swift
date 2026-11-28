@@ -60,10 +60,12 @@ enum LinkStatus: UInt8, Error, Equatable {
         }
     }
 
-    /// True for the statuses a caller should simply retry after a short wait.
+    /// The statuses a command is resent on, unchanged, after a short wait
+    /// (spec 8.1): the device or hub did not run it. TIMEOUT is not one, as
+    /// the command may have run; see `DeviceTransport.get` and `set`.
     var isRetryable: Bool {
         switch self {
-        case .busy, .bulkLocked, .crcError, .timeout, .rateLimited, .vcBusy: return true
+        case .busy, .bulkLocked, .crcError, .rateLimited, .vcBusy: return true
         default: return false
         }
     }
@@ -71,14 +73,13 @@ enum LinkStatus: UInt8, Error, Equatable {
     /// A paged-protocol result code from the device.
     var isVendorResult: Bool { (0x10...0x1A).contains(rawValue) }
 
-    /// A status from a Link frame.  0x08..0x7F belong to the firmware and are
-    /// forwarded verbatim (spec 1.3, section 8.1); one this build does not
-    /// name is still a refusal, so it reads as `.error` (refused, reason
-    /// unknown) rather than failing the frame.  nil only outside that range.
-    init?(decoding raw: UInt8) {
-        if let known = LinkStatus(rawValue: raw) { self = known; return }
-        guard (0x08...0x7F).contains(raw) else { return nil }
-        self = .error
+    /// A status from a Link frame.  A code this build does not name, the
+    /// firmware's (0x08..0x7F, forwarded verbatim) or a newer Link code, is
+    /// a final refusal (spec 1.3, 8.1), so it reads as `.error` (refused,
+    /// reason unknown) rather than failing the frame and leaving the command
+    /// to time out.  The frame keeps the byte for showing in hex.
+    init(decoding raw: UInt8) {
+        self = LinkStatus(rawValue: raw) ?? .error
     }
 }
 
@@ -221,6 +222,41 @@ protocol DeviceTransport: AnyObject {
     /// never blocks.
     func acquireDeviceLock(reason: String, timeout: TimeInterval) -> Bool
     func releaseDeviceLock()
+
+    /// Retry a read that timed out (spec 8.1). True for a Link transport,
+    /// where a TIMEOUT may be a slow hop; a USB timeout means the board is
+    /// not answering, and retrying would only double the wait.
+    var retriesTimedOutReads: Bool { get }
+}
+
+/// Spec 8.1 retry timing.
+enum CommandRetry {
+    /// Waits before each resend of a command answered with a retryable status.
+    static let delays: [TimeInterval] = [0.03, 0.06, 0.12]
+    /// Wait before the one retry of a timed-out read.
+    static let timedOutReadDelay: TimeInterval = 0.15
+}
+
+/// Numbers every write per transport, command and address, so a resend can
+/// tell whether a newer write to the same control has gone out since: the
+/// old value must not land after it.
+final class WriteSequence {
+    static let shared = WriteSequence()
+    struct Key: Hashable { let transport: ObjectIdentifier; let command: UInt16; let value: UInt16 }
+    private var latest: [Key: UInt64] = [:]
+    private let lock = NSLock()
+
+    func begin(_ key: Key) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        let next = (latest[key] ?? 0) &+ 1
+        latest[key] = next
+        return next
+    }
+
+    func isLatest(_ key: Key, _ sequence: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return latest[key] == sequence
+    }
 }
 
 /// A write the device turned down.
@@ -229,10 +265,16 @@ struct VendorRefusal: Equatable {
     let value: UInt16
     let status: LinkStatus
 
-    /// Worth telling the user: the device itself said no.  Not a lost link, a
-    /// lock (which has its own notice), the phase-3 refusal of paged requests
-    /// to remote hubs, or VC_ERR_BUSY, which is a retry matter.
-    var isReportable: Bool { status == .error || (status.isVendorResult && status != .vcBusy) }
+    /// Worth telling the user: every final refusal (spec 8.1), retryable
+    /// codes included once their retries ran out, since the write is lost.
+    /// Not a lost link, which the connection state shows, or a lock, which
+    /// has its own notice.
+    var isReportable: Bool {
+        switch status {
+        case .ok, .noDevice, .locked: return false
+        default: return true
+        }
+    }
 
     /// Plain words for the reason.
     var reason: String {
@@ -246,7 +288,14 @@ struct VendorRefusal: Equatable {
         case .vcBlocked: return "not allowed over this connection"
         case .vcPinInvalid: return "that pin cannot be used for this"
         case .vcPinInUse: return "that pin is already in use"
-        case .vcBusy: return "the device was busy"
+        case .vcBusy, .busy, .bulkLocked: return "the device stayed busy"
+        case .rateLimited: return "the hub was overloaded"
+        case .denied: return "not permitted for this console"
+        case .unsupported: return "not supported by this hub"
+        case .tooLarge, .oversize: return "too large for this connection"
+        case .blocked: return "not allowed over this connection"
+        case .timeout: return "no answer in time; it may not have been applied"
+        case .crcError, .frameError, .badFrame: return "damaged in transit"
         default: return "reason unknown"
         }
     }
@@ -262,12 +311,7 @@ final class DeviceRefusalNotice: ObservableObject {
 
     func post(_ refusal: VendorRefusal) {
         guard refusal.status != .ok else { return }
-        guard refusal.isReportable else {
-            if refusal.status == .vcBusy {
-                print("[VENDOR] \(refusal.command) wValue \(refusal.value) dropped: device busy")
-            }
-            return
-        }
+        guard refusal.isReportable else { return }
         print("[VENDOR] \(refusal.command) wValue \(refusal.value) refused: \(refusal.reason)")
         DispatchQueue.main.async {
             self.setMessage("Device refused a change: \(refusal.reason)",
@@ -361,7 +405,21 @@ extension DeviceTransport {
         // A command this build lacks: answer as the board would, without
         // spending a transfer on it.
         if implements(command, set: false) == false { return .failure(.vcUnknown) }
-        return getControlResult(request: command.number, value: value, index: command.usbIndex, length: length)
+        let read = { self.getControlResult(request: command.number, value: value,
+                                           index: command.usbIndex, length: length) }
+        var result = read()
+        // Spec 8.1: resend on a status that says it did not run; retry a
+        // timed-out read once, as a read changes nothing.
+        for delay in CommandRetry.delays {
+            guard case .failure(let status) = result, status.isRetryable else { break }
+            Thread.sleep(forTimeInterval: delay)
+            result = read()
+        }
+        if retriesTimedOutReads, case .failure(.timeout) = result {
+            Thread.sleep(forTimeInterval: CommandRetry.timedOutReadDelay)
+            result = read()
+        }
+        return result
     }
 
     /// GET a paged command, nil on any failure.
@@ -376,38 +434,60 @@ extension DeviceTransport {
     /// `DeviceRefusal.notice`, which tells the user and lets the view model
     /// re-read what the device really holds.  Use `set` to handle it yourself.
     func send(_ command: VendorCommand, value: UInt16 = 0, data: Data = Data()) {
-        if let refusal = Self.localRefusal(command, isGet: false, payload: data) {
-            DeviceRefusal.notice.post(VendorRefusal(command: command, value: value, status: refusal))
-            return
-        }
-        sendControlResult(request: command.number, value: value, index: command.usbIndex,
-                          data: data) { status in
+        set(command, value: value, data: data) { status in
             DeviceRefusal.notice.post(VendorRefusal(command: command, value: value, status: status))
         }
     }
 
     /// SET of a paged command that reports the outcome.  `completion` runs on
-    /// an arbitrary queue.
-    func set(_ command: VendorCommand, value: UInt16 = 0, data: Data = Data(),
+    /// an arbitrary queue.  A write answered with a retryable status is resent
+    /// unchanged (spec 8.1) unless a newer write to the same command and
+    /// address has gone out since, which then carries the intent and this one
+    /// completes `.ok`.  `retry: false` is for a caller that resends itself
+    /// (`BandWriter`, which resends the newest value instead).
+    func set(_ command: VendorCommand, value: UInt16 = 0, data: Data = Data(), retry: Bool = true,
              completion: @escaping (LinkStatus) -> Void) {
         if let refusal = Self.localRefusal(command, isGet: false, payload: data) {
             completion(refusal)
             return
         }
+        guard retry else {
+            sendControlResult(request: command.number, value: value, index: command.usbIndex,
+                              data: data, completion: completion)
+            return
+        }
+        let key = WriteSequence.Key(transport: ObjectIdentifier(self), command: command.id, value: value)
+        attemptSet(command, value: value, data: data, key: key,
+                   sequence: WriteSequence.shared.begin(key), attempt: 0, completion: completion)
+    }
+
+    private func attemptSet(_ command: VendorCommand, value: UInt16, data: Data, key: WriteSequence.Key,
+                            sequence: UInt64, attempt: Int, completion: @escaping (LinkStatus) -> Void) {
         sendControlResult(request: command.number, value: value, index: command.usbIndex,
-                          data: data, completion: completion)
+                          data: data) { [weak self] status in
+            guard status.isRetryable, attempt < CommandRetry.delays.count else {
+                completion(status)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + CommandRetry.delays[attempt]) {
+                guard let self else { completion(.noDevice); return }
+                guard WriteSequence.shared.isLatest(key, sequence) else { completion(.ok); return }
+                self.attemptSet(command, value: value, data: data, key: key, sequence: sequence,
+                                attempt: attempt + 1, completion: completion)
+            }
+        }
     }
 
     /// Blocking form of `set`, for flows that need the verdict before going
     /// on (flash saves, preset flows, pin changes).  Blocks like a GET does, so
     /// prefer calling it off the main thread.
-    func setAndWait(_ command: VendorCommand, value: UInt16 = 0, data: Data = Data(),
+    func setAndWait(_ command: VendorCommand, value: UInt16 = 0, data: Data = Data(), retry: Bool = true,
                     timeout: TimeInterval = 10) -> LinkStatus {
         let box = StatusBox()
         if Thread.isMainThread {
             // A transport may complete on the main queue (NetworkTransport
             // does), so a semaphore here would wait out the timeout instead.
-            set(command, value: value, data: data) { box.set($0) }
+            set(command, value: value, data: data, retry: retry) { box.set($0) }
             let deadline = Date().addingTimeInterval(timeout)
             while box.get() == nil, Date() < deadline {
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
@@ -415,7 +495,7 @@ extension DeviceTransport {
             return box.get() ?? .timeout
         }
         let sem = DispatchSemaphore(value: 0)
-        set(command, value: value, data: data) { box.set($0); sem.signal() }
+        set(command, value: value, data: data, retry: retry) { box.set($0); sem.signal() }
         guard sem.wait(timeout: .now() + timeout) == .success else { return .timeout }
         return box.get() ?? .timeout
     }
@@ -434,6 +514,8 @@ extension DeviceTransport {
     /// Only a local USB board can be updated from its legacy state (decision 2
     /// of the paged-protocol port plan); remote transports and fakes refuse.
     func enterLegacyBootloader() -> LinkStatus { .unsupported }
+
+    var retriesTimedOutReads: Bool { false }
 
     func implements(_ command: VendorCommand, set: Bool) -> Bool? { nil }
 
