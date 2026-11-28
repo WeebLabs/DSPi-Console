@@ -17,6 +17,7 @@ final class LinkClientFake: LinkClientProtocol {
     var state: LinkClientState { stateSubject.value }
     var statePublisher: AnyPublisher<LinkClientState, Never> { stateSubject.eraseToAnyPublisher() }
     var hubInfo: LinkHubInfo?
+    var hubProto: LinkProtoVersion? = LinkProtoVersion()
     var capabilities: [String] = ["cmd", "notify", "poll"]
     var limits: LinkLimits?
     var sessionID: LinkSessionID = 0

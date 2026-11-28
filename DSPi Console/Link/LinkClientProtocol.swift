@@ -42,6 +42,8 @@ protocol LinkClientProtocol: AnyObject {
 
     /// From the hub's hello, once received.
     var hubInfo: LinkHubInfo? { get }
+    /// The spec version the hub's hello announced; nil before hello.
+    var hubProto: LinkProtoVersion? { get }
     var capabilities: [String] { get }
     var limits: LinkLimits? { get }
 

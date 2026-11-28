@@ -78,6 +78,7 @@ final class LinkClient: LinkClientProtocol {
     private var inventory: [LinkDeviceInfo] = []
 
     private var _hubInfo: LinkHubInfo?
+    private var _hubProto: LinkProtoVersion?
     private var _capabilities: [String] = []
     private var _limits: LinkLimits?
     private var _sessionID: LinkSessionID = 0
@@ -107,6 +108,8 @@ final class LinkClient: LinkClientProtocol {
     // MARK: - Protocol properties
 
     var hubInfo: LinkHubInfo? { sync { _hubInfo } }
+    /// The spec version the hub's hello announced; nil before hello.
+    var hubProto: LinkProtoVersion? { sync { _hubProto } }
     var capabilities: [String] { sync { _capabilities } }
     var limits: LinkLimits? { sync { _limits } }
     var sessionID: LinkSessionID { sync { _sessionID } }
@@ -426,6 +429,7 @@ final class LinkClient: LinkClientProtocol {
     private func handleHubHello(_ hello: LinkHelloHub) {
         sync {
             _hubInfo = hello.hub
+            _hubProto = hello.proto
             _capabilities = hello.caps
             _limits = hello.limits
         }
@@ -648,6 +652,7 @@ final class LinkClient: LinkClientProtocol {
         task?.cancel()
         task = nil
         _hubInfo = nil
+        _hubProto = nil
         _capabilities = []
         _limits = nil
         _sessionID = 0

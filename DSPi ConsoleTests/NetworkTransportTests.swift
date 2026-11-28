@@ -412,4 +412,56 @@ final class NetworkTransportTests: XCTestCase {
                                   remoteName: nil))
         XCTAssertEqual(client.connectCalls.count, 2, "selecting again asks for a new connection")
     }
+
+    // MARK: Boards the Console cannot drive
+
+    /// A board without `protocol` is never announced as connected, so the
+    /// view model does not read it, fail, drop the socket and reconnect into
+    /// the same failure. The user is told why instead.
+    func testABoardWithoutProtocolIsNotConnectedAndSaysWhy() {
+        let (t, client, _) = make()
+        t.bind(serial: "OLD1")
+        client.setDevices([LinkDeviceInfo(handle: 0, serial: "OLD1", name: "Old", state: .online)])
+        client.setState(.ready)
+        XCTAssertFalse(t.isConnected)
+        XCTAssertEqual(t.errorMessage?.contains("older than 1.1.7"), true, t.errorMessage ?? "nil")
+
+        client.setDevices([LinkDeviceInfo(handle: 0, serial: "OLD1", name: "Old", state: .online,
+                                          protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
+        XCTAssertTrue(t.isConnected, "updated elsewhere, it connects")
+        XCTAssertNil(t.errorMessage, "and the notice goes away")
+    }
+
+    /// A hub older than spec 1.3 lists no `protocol` for any board; the
+    /// notice names the hub rather than blaming the board.
+    func testAnOldHubIsNamedAsTheReason() {
+        let (t, client, _) = make()
+        client.hubProto = LinkProtoVersion(major: 1, minor: 2)
+        t.bind(serial: "AAAA")
+        client.setDevices([LinkDeviceInfo(handle: 0, serial: "AAAA", name: "A", state: .online)])
+        client.setState(.ready)
+        XCTAssertFalse(t.isConnected)
+        XCTAssertEqual(t.errorMessage?.hasPrefix("Studio runs an older DSPi Link"), true, t.errorMessage ?? "nil")
+    }
+
+    func testANewerProtocolMajorAsksForANewerConsole() {
+        let (t, client, _) = make()
+        t.bind(serial: "NEW2")
+        client.setDevices([LinkDeviceInfo(handle: 0, serial: "NEW2", name: "N", state: .online,
+                                          protocolVersion: LinkDeviceProtocol(major: 2, minor: 0))])
+        client.setState(.ready)
+        XCTAssertFalse(t.isConnected)
+        XCTAssertEqual(t.errorMessage?.contains("Update DSPi Console"), true, t.errorMessage ?? "nil")
+    }
+
+    /// The protocol notice does not wipe an unrelated error already shown.
+    func testProtocolNoticeLeavesOtherErrorsAlone() {
+        let (t, client, _) = make()
+        t.bind(serial: "AAAA")
+        client.setDevices([info("AAAA", handle: 0)])
+        client.setState(.failed("connection lost"))
+        XCTAssertEqual(t.errorMessage, "connection lost")
+        client.setDevices([info("AAAA", handle: 0)])
+        XCTAssertEqual(t.errorMessage, "connection lost")
+    }
 }

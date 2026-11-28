@@ -37,6 +37,8 @@ final class NetworkTransport: DeviceTransport {
     private let devicesSubject = CurrentValueSubject<[DSPiDevice], Never>([])
     private let selectedSubject = CurrentValueSubject<DSPiDevice?, Never>(nil)
     private let errorSubject = CurrentValueSubject<String?, Never>(nil)
+    /// The `unusableReason` currently shown, so it can be cleared again.
+    private var protocolNotice: String?
 
     /// Bumps on every connection that reaches ready, so work queued for one
     /// connection is not delivered over the next.
@@ -203,6 +205,7 @@ final class NetworkTransport: DeviceTransport {
             reconnectAttempt = 0
             generationLock.lock(); generationValue &+= 1; generationLock.unlock()
             errorSubject.send(nil)
+            protocolNotice = nil   // cleared above; publishConnected re-shows it
         case .awaitingAuth(let needsPairing) where needsPairing:
             if let pin = pendingPIN {
                 pendingPIN = nil
@@ -300,10 +303,46 @@ final class NetworkTransport: DeviceTransport {
         publishConnected()
     }
 
+    /// Only a board this Console can drive counts as connected. Announcing a
+    /// legacy or unknown-protocol board made the view model's first read fail
+    /// locally and drop the socket, which reconnected into the same failure
+    /// every few seconds; such a board now stays not-connected with a reason.
     private func publishConnected() {
         let online = boundHandle != nil && client.devices.first { UInt8(truncatingIfNeeded: $0.handle) == boundHandle }?.state != .offline
-        let value = client.state == .ready && online
+        let reachable = client.state == .ready && online
+        let reason = reachable
+            ? Self.unusableReason(protocolSubject.value, hubMinor: client.hubProto?.minor, hubName: hubName)
+            : nil
+        let value = reachable && reason == nil
         if connectedSubject.value != value { connectedSubject.send(value) }
+        // Shown and cleared without disturbing another error, such as a
+        // pairing failure, that is already on screen.
+        if reason != protocolNotice {
+            if let reason {
+                errorSubject.send(reason)
+            } else if errorSubject.value == protocolNotice {
+                errorSubject.send(nil)
+            }
+            protocolNotice = reason
+        }
+    }
+
+    /// Why a reachable board cannot be driven, or nil when it can. A board
+    /// without `protocol` is either legacy firmware or behind a hub older than
+    /// spec 1.3, which does not say (spec 7.4, 13.1); the hub's own version
+    /// tells the two apart.
+    static func unusableReason(_ state: DeviceProtocolState, hubMinor: Int?, hubName: String) -> String? {
+        switch state {
+        case .paged:
+            return nil
+        case .unsupported(let major):
+            return "This board speaks a newer DSPi protocol (version \(major)). Update DSPi Console to use it."
+        case .legacy, .unknown:
+            if let minor = hubMinor, minor < 3 {
+                return "\(hubName) runs an older DSPi Link that cannot reach boards on firmware 1.1.7. Update the software on that hub."
+            }
+            return "This board runs firmware older than 1.1.7. Update it over USB with DSPi Console on the computer it is plugged into."
+        }
     }
 
     static func device(from info: LinkDeviceInfo, hubID: String, hubName: String) -> DSPiDevice {
@@ -326,8 +365,7 @@ final class NetworkTransport: DeviceTransport {
     var selectedDevicePublisher: AnyPublisher<DSPiDevice?, Never> { selectedSubject.eraseToAnyPublisher() }
     var errorMessage: String? { errorSubject.value }
     var errorMessagePublisher: AnyPublisher<String?, Never> { errorSubject.eraseToAnyPublisher() }
-    /// A remote hub does not report its board's protocol yet; the Link
-    /// protocol gains that field in phase 7 of the paged-protocol port.
+    /// From the device object's `protocol` field (spec 1.3, 7.4).
     var deviceProtocol: DeviceProtocolState { protocolSubject.value }
     var deviceProtocolPublisher: AnyPublisher<DeviceProtocolState, Never> { protocolSubject.eraseToAnyPublisher() }
 

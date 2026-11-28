@@ -162,7 +162,8 @@ final class CompositeTransportTests: XCTestCase {
         XCTAssertEqual(fake.connectCalls.first?.0.absoluteString, "ws://10.0.0.2:11915/dspi/v1")
         XCTAssertTrue(composite.isRemoteActive)
 
-        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online)])
+        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online,
+                                        protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
         fake.sessionID = 9
         fake.setState(.ready)
         XCTAssertTrue(composite.isConnected)
@@ -279,7 +280,8 @@ final class CompositeTransportTests: XCTestCase {
         composite.pruneGrace = 0
         composite.updateHubs([hub("hub-1", serials: ["REMOTE0000REMOTE"])])
         composite.selectDevice(composite.availableDevices.first { $0.isRemote }!)
-        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online)])
+        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online,
+                                        protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
         fake.setState(.ready)
 
         composite.updateHubs([])
@@ -329,7 +331,8 @@ final class CompositeTransportTests: XCTestCase {
         let studio = hub("hub-1", serials: ["REMOTE0000REMOTE"])
         composite.updateHubs([studio])
         composite.selectDevice(composite.availableDevices.first { $0.isRemote }!)
-        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online)])
+        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online,
+                                        protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
         fake.setState(.ready)
         XCTAssertTrue(composite.isConnected)
 
@@ -358,7 +361,8 @@ final class CompositeTransportTests: XCTestCase {
                                            clientName: "T") { fake }
         composite.updateHubs([hub("hub-1", serials: ["REMOTE0000REMOTE"])])
         composite.selectDevice(composite.availableDevices.first { $0.isRemote }!)
-        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online)])
+        fake.setDevices([LinkDeviceInfo(handle: 4, serial: "REMOTE0000REMOTE", name: "Kitchen", state: .online,
+                                        protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
         fake.setState(.ready)
 
         // What LinkClient does on every reconnect attempt.
@@ -388,7 +392,8 @@ final class CompositeTransportTests: XCTestCase {
         // Remote: after switching, only the remote hub's frames arrive.
         composite.updateHubs([self.hub("hub-1", serials: ["REMOTE0000REMOTE"])])
         composite.selectDevice(composite.availableDevices.first { $0.isRemote }!)
-        fake.setDevices([LinkDeviceInfo(handle: 1, serial: "REMOTE0000REMOTE", name: nil, state: .online)])
+        fake.setDevices([LinkDeviceInfo(handle: 1, serial: "REMOTE0000REMOTE", name: nil, state: .online,
+                                        protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
         fake.onNotify?(LinkNotifyFrame(tag: 1, handle: 1, origin: 42, packet: makeParamChangedPacket(source: 1)))
         XCTAssertEqual(seen.last, 42)
         token.cancel()
@@ -434,7 +439,8 @@ final class CompositeTransportTests: XCTestCase {
                               pinHub("b", name: "Private", serials: ["BBBB0000BBBB0000"])])
 
         composite.selectDevice(composite.availableDevices.first { $0.serial == "AAAA0000AAAA0000" }!)
-        open.setDevices([LinkDeviceInfo(handle: 1, serial: "AAAA0000AAAA0000", name: "Kitchen DSPi", state: .online)])
+        open.setDevices([LinkDeviceInfo(handle: 1, serial: "AAAA0000AAAA0000", name: "Kitchen DSPi", state: .online,
+                                        protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
         open.setState(.ready)
         XCTAssertTrue(composite.isConnected)
 
@@ -458,7 +464,8 @@ final class CompositeTransportTests: XCTestCase {
         composite.updateHubs([pinHub("p", name: "Private", serials: ["REMOTE0000REMOTE"])])
 
         composite.selectDevice(composite.availableDevices.first { $0.isRemote }!)
-        fake.setDevices([LinkDeviceInfo(handle: 2, serial: "REMOTE0000REMOTE", name: nil, state: .online)])
+        fake.setDevices([LinkDeviceInfo(handle: 2, serial: "REMOTE0000REMOTE", name: nil, state: .online,
+                                        protocolVersion: LinkDeviceProtocol(major: 1, minor: 0))])
         fake.setState(.awaitingAuth(needsPairing: true))     // pairs; the fake goes ready
         XCTAssertTrue(composite.isConnected)
         XCTAssertTrue(composite.isRemoteActive)
