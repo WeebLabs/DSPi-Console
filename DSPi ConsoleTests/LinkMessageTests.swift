@@ -446,6 +446,15 @@ final class LinkMessageTests: XCTestCase {
         XCTAssertEqual(hello.limits?.maxInflight, 4)
     }
 
+    /// One odd `caps` entry must not cost the rest: losing `lock` would make
+    /// the client skip locking.
+    func testANonStringCapabilityDoesNotDropTheOthers() throws {
+        let json = #"{"t":"hello","proto":{"major":1,"minor":3},"hub":{"id":"h","name":"Mac","kind":"console"},"auth":"none","caps":["cmd",5,{"x":1},"lock",null,"poll"]}"#
+        guard case .helloHub(let hello) = try decode(json) else { return XCTFail("not a hub hello") }
+        XCTAssertEqual(hello.caps, ["cmd", "lock", "poll"])
+        XCTAssertTrue(hello.supports(.lock))
+    }
+
     func testHelloPinSourceDecodesAndEncodes() throws {
         let json = #"{"t":"hello","proto":{"major":1,"minor":3},"hub":{"id":"h","name":"Bridge","kind":"bridge"},"auth":"pin","pin_source":"fixed","caps":[]}"#
         guard case .helloHub(let hello) = try decode(json) else { return XCTFail("not a hub hello") }

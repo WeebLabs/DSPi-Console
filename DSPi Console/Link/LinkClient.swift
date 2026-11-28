@@ -26,6 +26,8 @@ final class LinkClient: LinkClientProtocol {
     private static let openAccessPIN = "000000"
 
     private static let requestTimeout: TimeInterval = 10
+    /// How long a sent command waits for its answer; a test shortens it.
+    var commandTimeout: TimeInterval = LinkClient.requestTimeout
     /// Bulk transfers get longer: the hub itself waits 5 s for the device and
     /// the blob is thousands of bytes on the wire behind that.
     private static let bulkTimeout: TimeInterval = 15
@@ -114,14 +116,21 @@ final class LinkClient: LinkClientProtocol {
     private struct PendingCommand {
         let tag: UInt16
         let completion: (LinkCmdResponse) -> Void
+        /// Scheduled when the command is sent, not while it waits for a slot.
         let timeout: DispatchWorkItem
+    }
+    /// A command waiting for an in-flight slot.
+    private struct QueuedCommand {
+        let request: LinkCmdRequest   // carries its tag
+        let frame: Data
+        let wait: TimeInterval
     }
     private var pendingJSON: [Int: PendingJSON] = [:]
     /// Every command awaiting its answer, sent or still queued.
     private var pendingCommands: [UInt16: PendingCommand] = [:]
     /// Commands held back until the hub has a free in-flight slot, in the
     /// order they were issued (spec 7.2 `max_inflight`, 8.2 ordering).
-    private var unsentCommands: [(tag: UInt16, frame: Data)] = []
+    private var unsentCommands: [QueuedCommand] = []
 
     // MARK: - Protocol properties
 
@@ -237,19 +246,48 @@ final class LinkClient: LinkClientProtocol {
             let work = DispatchWorkItem { [weak self] in
                 self?.timeOutCommand(tag: tag, generation: generation)
             }
+            var completion = completion
+            if !isBulk, let superseded = takeSupersededLocked(by: outbound) {
+                let own = completion
+                completion = { response in
+                    superseded(response)
+                    own(response)
+                }
+            }
             pendingCommands[tag] = PendingCommand(tag: tag, completion: completion, timeout: work)
-            queue.asyncAfter(deadline: .now() + (isBulk ? Self.bulkTimeout : Self.requestTimeout),
-                             execute: work)
 
             // Queued behind anything already waiting, so the hub still sees
             // the commands in the order they were issued.
-            unsentCommands.append((tag, LinkFrame.cmdRequest(outbound).encode()))
+            unsentCommands.append(QueuedCommand(request: outbound, frame: LinkFrame.cmdRequest(outbound).encode(),
+                                                wait: isBulk ? Self.bulkTimeout : commandTimeout))
             pumpCommandsLocked()
             return nil
         }
 
         if let refusal = refusal {
             main { completion(LinkCmdResponse(tag: request.tag, status: refusal)) }
+        }
+    }
+
+    /// A write still waiting for a slot is dropped when a newer write to the
+    /// same command and address arrives, as `DeviceTransport.set` drops a
+    /// retry a newer write has overtaken: during a drag only the latest value
+    /// matters, and sending each would lag the control.  The dropped write's
+    /// completion then answers with the newer one's status.  Writes with no
+    /// payload are actions, each of which counts, so they are never dropped.
+    /// Lock held.
+    private func takeSupersededLocked(by request: LinkCmdRequest) -> ((LinkCmdResponse) -> Void)? {
+        guard request.direction == .set, !request.payload.isEmpty,
+              let index = unsentCommands.firstIndex(where: {
+                  $0.request.direction == .set && $0.request.handle == request.handle
+                      && $0.request.commandID == request.commandID && $0.request.wValue == request.wValue
+                      && !$0.request.payload.isEmpty
+              }) else { return nil }
+        let old = unsentCommands.remove(at: index)
+        guard let pending = pendingCommands.removeValue(forKey: old.request.tag) else { return nil }
+        return { response in
+            pending.completion(LinkCmdResponse(tag: pending.tag, status: response.status,
+                                               rawStatus: response.rawStatus))
         }
     }
 
@@ -264,16 +302,25 @@ final class LinkClient: LinkClientProtocol {
 
     /// Send queued commands while the hub has in-flight slots free (spec 7.2
     /// `max_inflight`): the excess waits here rather than going out to be
-    /// refused RATE_LIMITED.  Sent under the lock so two callers cannot
-    /// reorder each other's frames.  Lock held.
+    /// refused RATE_LIMITED.  The frames are handed to the client's serial
+    /// queue in order, from under the lock, so two callers cannot reorder
+    /// them; the socket itself is written outside the lock.  A command's
+    /// timeout starts as it leaves, so time spent waiting for a slot does not
+    /// count against it.  Lock held.
     private func pumpCommandsLocked() {
         guard phase == .ready, let task = task else { return }
         let cap = max(1, _limits?.maxInflight ?? Int.max)
         let generation = self.generation
         while !unsentCommands.isEmpty, pendingCommands.count - unsentCommands.count < cap {
             let next = unsentCommands.removeFirst()
-            task.send(.data(next.frame)) { [weak self] error in
-                if error != nil { self?.socketFailed(generation: generation, error: error) }
+            if let pending = pendingCommands[next.request.tag] {
+                queue.asyncAfter(deadline: .now() + next.wait, execute: pending.timeout)
+            }
+            queue.async { [weak self] in
+                guard let self = self, self.sync({ self.generation == generation }) else { return }
+                task.send(.data(next.frame)) { [weak self] error in
+                    if error != nil { self?.socketFailed(generation: generation, error: error) }
+                }
             }
         }
     }
@@ -379,24 +426,25 @@ final class LinkClient: LinkClientProtocol {
         main { pending.completion(.failure(.timeout)) }
     }
 
-    /// A command still queued when its time runs out never reached the hub;
-    /// it is answered RATE_LIMITED (it never got an in-flight slot), which the
-    /// command layer retries, rather than TIMEOUT, which would say it may
-    /// have run.  A sent one gives up its slot so the queue keeps moving.
+    /// Only a sent command times out; it gives up its slot so the queue keeps
+    /// moving.
     private func timeOutCommand(tag: UInt16, generation: Int) {
-        let answer: (PendingCommand, LinkStatus)? = sync {
+        let pending: PendingCommand? = sync {
             guard generation == self.generation,
-                  let pending = pendingCommands.removeValue(forKey: tag) else { return nil }
-            var status = LinkStatus.timeout
-            if let index = unsentCommands.firstIndex(where: { $0.tag == tag }) {
-                unsentCommands.remove(at: index)
-                status = .rateLimited
-            }
-            pumpCommandsLocked()
-            return (pending, status)
+                  let pending = takePendingCommandLocked(tag) else { return nil }
+            return pending
         }
-        guard let (pending, status) = answer else { return }
-        main { pending.completion(LinkCmdResponse(tag: tag, status: status)) }
+        guard let pending = pending else { return }
+        main { pending.completion(LinkCmdResponse(tag: tag, status: .timeout)) }
+    }
+
+    /// Forget a command, queued or sent, and let the next one out.  Lock held.
+    private func takePendingCommandLocked(_ tag: UInt16) -> PendingCommand? {
+        guard let pending = pendingCommands.removeValue(forKey: tag) else { return nil }
+        pending.timeout.cancel()
+        unsentCommands.removeAll { $0.request.tag == tag }
+        pumpCommandsLocked()
+        return pending
     }
 
     // MARK: - Receive loop
@@ -458,12 +506,9 @@ final class LinkClient: LinkClientProtocol {
         guard let frame = try? LinkFrame.decode(data) else { return }
         switch frame {
         case .cmdResponse(let response):
-            let pending: PendingCommand? = sync {
-                guard let p = pendingCommands.removeValue(forKey: response.tag) else { return nil }
-                p.timeout.cancel()
-                pumpCommandsLocked()
-                return p
-            }
+            // An answer for a tag still queued (a confused hub) also takes it
+            // off the queue, so it is neither sent later nor counted twice.
+            let pending: PendingCommand? = sync { takePendingCommandLocked(response.tag) }
             guard let pending = pending else { return }
             main { pending.completion(response) }
 
@@ -481,7 +526,12 @@ final class LinkClient: LinkClientProtocol {
             if let handler = handler { main { handler(frame) } }
 
         case .resync(let frame):
-            let handler = sync { _onResync }
+            // A reattached device restarts its firmware `seq`; its next packet
+            // is a fresh baseline, not a gap.
+            let handler: ((LinkResyncFrame) -> Void)? = sync {
+                lastFirmwareSeq[frame.handle] = nil
+                return _onResync
+            }
             if let handler = handler { main { handler(frame) } }
 
         default:
@@ -545,12 +595,16 @@ final class LinkClient: LinkClientProtocol {
             }
 
         case .pin:
-            let token: String? = sync {
-                let t = tokenForHub?(hello.hub.id)
+            let (lookup, generation): (((String) -> String?)?, Int) = sync {
+                let lookup = tokenForHub
                 tokenForHub = nil
                 phase = .awaitingAuth
-                return t
+                return (lookup, self.generation)
             }
+            // A keychain read, which can block on a system prompt: never under
+            // the lock, which every state read and command takes.
+            let token = lookup?(hello.hub.id)
+            guard sync({ generation == self.generation }) else { return }
             guard let token = token else {
                 return publishState(.awaitingAuth(needsPairing: true))
             }
@@ -578,6 +632,11 @@ final class LinkClient: LinkClientProtocol {
             _sessionID = LinkSessionID(truncatingIfNeeded: session)
             _role = role
             phase = .ready
+            // The session the hub opened at hello may be replaced by the one
+            // auth opens, whose NOTIFY tags start again; sequence checking
+            // starts afresh from here.
+            lastNotifyTag = nil
+            lastFirmwareSeq = [:]
             return true
         }
         guard changed else { return }

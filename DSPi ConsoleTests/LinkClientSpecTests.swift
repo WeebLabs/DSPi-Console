@@ -36,7 +36,12 @@ final class ScriptedLinkHub {
 
         func close(code: UInt16) {
             let meta = NWProtocolWebSocket.Metadata(opcode: .close)
-            meta.closeCode = code >= 4000 ? .privateCode(code) : .protocolCode(.normalClosure)
+            // Network.framework names the codes it knows (1000, 1001, 1011
+            // ...) and takes 4000-4999 as private ones; it cannot send 1013.
+            guard let closeCode = try? NWProtocolWebSocket.CloseCode(rawValue: code) else {
+                preconditionFailure("Network.framework cannot send close code \(code)")
+            }
+            meta.closeCode = closeCode
             let context = NWConnection.ContentContext(identifier: "close", metadata: [meta])
             connection.send(content: nil, contentContext: context, isComplete: true,
                             completion: .contentProcessed { [connection] _ in connection.cancel() })
@@ -291,6 +296,30 @@ final class LinkClientSpecTests: XCTestCase {
                        "another hub's token is not offered")
     }
 
+    /// The token lookup can block on the keychain; the client's state stays
+    /// readable meanwhile, since the lookup runs outside its lock.
+    func testTheTokenLookupDoesNotHoldTheClientsLock() throws {
+        let hub = try makeHub(ScriptedLinkHub.helloObject(id: "hub-slow", auth: "pin"))
+        let entered = DispatchSemaphore(value: 0)
+        let gate = DispatchSemaphore(value: 0)
+        let client = makeClient()
+        client.connect(to: hub.url, clientName: "Slow", tokenForHub: { _ in
+            entered.signal()
+            _ = gate.wait(timeout: .now() + 5)
+            return nil
+        })
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        let read = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = client.capabilities
+            _ = client.hubInfo
+            read.signal()
+        }
+        XCTAssertEqual(read.wait(timeout: .now() + 1), .success, "state reads do not wait for the keychain")
+        gate.signal()
+        wait { client.state == .awaitingAuth(needsPairing: true) }
+    }
+
     // MARK: - Limits (spec 7.2)
 
     /// No more than `max_inflight` commands are outstanding; the rest wait in
@@ -370,6 +399,108 @@ final class LinkClientSpecTests: XCTestCase {
         XCTAssertFalse(LinkClient.exceedsPayloadLimit(set, nil), "no limit advertised, none applied")
     }
 
+    /// A ready, open-access session on a hub that holds every command until
+    /// the test answers it, with `max_inflight` 1.
+    private func heldCommandSession(name: String) throws
+        -> (hub: ScriptedLinkHub, client: LinkClient, held: () -> [(ScriptedLinkHub.Peer, LinkCmdRequest)]) {
+        let hub = try makeHub(ScriptedLinkHub.helloObject(auth: "none", limits: ["max_inflight": 1]))
+        hub.reply = Self.standardReply(devices: [Self.device0])
+        var held: [(ScriptedLinkHub.Peer, LinkCmdRequest)] = []
+        let lock = NSLock()
+        hub.onCommand = { peer, request in lock.lock(); held.append((peer, request)); lock.unlock() }
+        let client = makeClient()
+        client.connect(to: hub.url, clientName: name, token: nil)
+        wait { client.state == .ready }
+        return (hub, client, { lock.lock(); defer { lock.unlock() }; return held })
+    }
+
+    private func levelsRequest(_ value: UInt16) -> LinkCmdRequest {
+        LinkCmdRequest(tag: 0, handle: 0, direction: .get, bRequest: VC.MEAS.LEVELS.number,
+                       wValue: value, wIndex: VC.MEAS.LEVELS.usbIndex, wLength: 4)
+    }
+
+    private func volumeWrite(_ byte: UInt8, address: UInt16 = 0) -> LinkCmdRequest {
+        LinkCmdRequest(tag: 0, handle: 0, direction: .set, bRequest: VC.ROUTE.MASTER_VOLUME.number,
+                       wValue: address, wIndex: VC.ROUTE.MASTER_VOLUME.usbIndex, payload: Data([0, 0, 0, byte]))
+    }
+
+    /// Time waiting for a slot does not count against a command: its timeout
+    /// starts when it is sent.
+    func testAQueuedCommandsTimeoutStartsWhenItIsSent() throws {
+        let (hub, client, held) = try heldCommandSession(name: "Timer")
+        client.commandTimeout = 0.6
+        var first: LinkStatus?
+        var second: LinkStatus?
+        client.command(levelsRequest(1)) { first = $0.status }
+        client.command(levelsRequest(2)) { second = $0.status }
+        wait { first != nil }
+        XCTAssertEqual(first, .timeout, "the hub never answered the first")
+        wait { hub.commands.count == 2 }   // its slot freed, the second goes out
+        pause(0.3)
+        XCTAssertNil(second, "0.9 s since it was issued, but only 0.3 s since it was sent")
+        let (peer, request) = try XCTUnwrap(held().last)
+        peer.sendFrame(.cmdResponse(LinkCmdResponse(tag: request.tag, status: .ok, payload: Data([1, 2, 3, 4]))))
+        wait { second != nil }
+        XCTAssertEqual(second, .ok)
+    }
+
+    /// A write still waiting for a slot gives way to a newer write to the
+    /// same command and address; the older one is answered with the newer
+    /// one's status.  Writes elsewhere, and payload-less actions, all go.
+    func testANewerWriteReplacesAQueuedOneToTheSameAddress() throws {
+        let (hub, client, held) = try heldCommandSession(name: "Drag")
+        var statuses: [String: LinkStatus] = [:]
+        client.command(levelsRequest(0)) { statuses["get"] = $0.status }          // holds the slot
+        client.command(volumeWrite(1)) { statuses["v1"] = $0.status }
+        client.command(volumeWrite(2)) { statuses["v2"] = $0.status }
+        client.command(volumeWrite(3, address: 1)) { statuses["other"] = $0.status }
+        let action = LinkCmdRequest(tag: 0, handle: 0, direction: .set, bRequest: VC.STORE.PRESET_SAVE.number,
+                                    wValue: 0, wIndex: VC.STORE.PRESET_SAVE.usbIndex)
+        client.command(action) { statuses["save1"] = $0.status }
+        client.command(action) { statuses["save2"] = $0.status }
+        wait { hub.commands.count == 1 }
+
+        // Answer everything as it arrives from here on.
+        for expected in 2...5 {
+            let (peer, request) = try XCTUnwrap(held().last)
+            peer.sendFrame(.cmdResponse(LinkCmdResponse(tag: request.tag, status: .ok, payload: Data([1, 2, 3, 4]))))
+            wait { hub.commands.count == expected }
+        }
+        let (peer, request) = try XCTUnwrap(held().last)
+        peer.sendFrame(.cmdResponse(LinkCmdResponse(tag: request.tag, status: .ok)))
+        wait { statuses.count == 6 }
+        pause(0.2)
+
+        let writes = hub.commands.filter { $0.commandID == VC.ROUTE.MASTER_VOLUME.id }
+        XCTAssertEqual(writes.map { $0.payload.last }, [2, 3], "the superseded value never went out")
+        XCTAssertEqual(hub.commands.filter { $0.commandID == VC.STORE.PRESET_SAVE.id }.count, 2,
+                       "actions are never merged")
+        XCTAssertEqual(statuses["v1"], .ok, "answered with the newer write's status")
+        XCTAssertEqual(statuses.values.filter { $0 == .ok }.count, 6)
+        XCTAssertEqual(client.commandsInFlight, 0)
+    }
+
+    /// An answer for a tag that is still queued (a confused hub) takes it off
+    /// the queue: it is never sent afterwards and the count stays right.
+    func testAnAnswerForAQueuedTagRemovesItFromTheQueue() throws {
+        let (hub, client, held) = try heldCommandSession(name: "Confused")
+        var answers: [UInt16: LinkStatus] = [:]
+        client.command(levelsRequest(1)) { answers[1] = $0.status }
+        client.command(levelsRequest(2)) { answers[2] = $0.status }
+        wait { hub.commands.count == 1 }
+        let (peer, sent) = try XCTUnwrap(held().first)
+        let queuedTag = sent.tag &+ 1
+        peer.sendFrame(.cmdResponse(LinkCmdResponse(tag: queuedTag, status: .ok, payload: Data([9, 9, 9, 9]))))
+        wait { answers[2] != nil }
+        XCTAssertEqual(client.commandsInFlight, 1, "the first is still out")
+
+        peer.sendFrame(.cmdResponse(LinkCmdResponse(tag: sent.tag, status: .ok, payload: Data([1, 2, 3, 4]))))
+        wait { answers[1] != nil }
+        pause(0.2)
+        XCTAssertEqual(hub.commands.count, 1, "the answered command was never sent")
+        XCTAssertEqual(client.commandsInFlight, 0)
+    }
+
     // MARK: - Notification gaps (spec 8.3)
 
     private func notify(tag: UInt16, handle: UInt8, seq: UInt8) -> LinkFrame {
@@ -417,6 +548,52 @@ final class LinkClientSpecTests: XCTestCase {
         peer.sendFrame(notify(tag: 0, handle: 1, seq: 0))
         wait { notified.count == 9 }
         XCTAssertTrue(resyncs.isEmpty, "wrap-around is not a gap")
+    }
+
+    /// The macOS hub opens a session at hello and another on the courtesy
+    /// auth.pair, whose NOTIFY tags start again: no re-read for that.
+    func testTagsRestartingWhenTheSessionIsReadyAreNoGap() throws {
+        let hub = try makeHub(ScriptedLinkHub.helloObject(auth: "none"))
+        hub.reply = { [unowned self] peer, request in
+            switch request["t"] as? String {
+            case "auth.pair":
+                peer.sendFrame(self.notify(tag: 7, handle: 0, seq: 9))   // on the hello's session
+                return ["session": 5, "role": "admin"]
+            case "device.list": return ["devices": [Self.device0]]
+            default: return [:]
+            }
+        }
+        let client = makeClient()
+        var resyncs: [LinkResyncFrame] = []
+        var notified = 0
+        client.onResync = { resyncs.append($0) }
+        client.onNotify = { _ in notified += 1 }
+        client.connect(to: hub.url, clientName: "Restart", token: nil)
+        wait { client.state == .ready && client.devices.count == 1 && notified == 1 }
+        try XCTUnwrap(hub.peers.first).sendFrame(notify(tag: 0, handle: 0, seq: 1))
+        wait { notified == 2 }
+        XCTAssertTrue(resyncs.isEmpty, "a new session's numbering is not a gap")
+    }
+
+    /// After a RESYNC (a reattached device restarts its `seq`) the next
+    /// packet is a fresh baseline, not a second re-read.
+    func testAResyncResetsTheDevicesSequence() throws {
+        let hub = try makeHub(ScriptedLinkHub.helloObject(auth: "none"))
+        hub.reply = Self.standardReply(devices: [Self.device0])
+        let client = makeClient()
+        var resyncs: [LinkResyncFrame] = []
+        var notified = 0
+        client.onResync = { resyncs.append($0) }
+        client.onNotify = { _ in notified += 1 }
+        client.connect(to: hub.url, clientName: "Reattach", token: nil)
+        wait { client.state == .ready && client.devices.count == 1 }
+        let peer = try XCTUnwrap(hub.peers.first)
+        peer.sendFrame(notify(tag: 0, handle: 0, seq: 120))
+        peer.sendFrame(.resync(LinkResyncFrame(handle: 0, reason: 1)))
+        peer.sendFrame(notify(tag: 1, handle: 0, seq: 1))   // the rebooted board's first
+        wait { notified == 2 && !resyncs.isEmpty }
+        pause(0.1)
+        XCTAssertEqual(resyncs, [LinkResyncFrame(handle: 0, reason: 1)], "only the hub's own RESYNC")
     }
 
     /// The re-read reaches the view model as the bulk invalidation it already
@@ -470,8 +647,10 @@ final class LinkClientSpecTests: XCTestCase {
 
     // MARK: - Close codes (spec 5)
 
+    /// 1013 is left to `testCloseDispositionFollowsTheSpec`: Network.framework,
+    /// which the scripted hub is built on, cannot send it.
     func testCloseCodesAreReported() throws {
-        for code: UInt16 in [4000, 4002, 4003] {
+        for code: UInt16 in [1000, 1001, 1011, 4000, 4001, 4002, 4003] {
             let hub = try makeHub(ScriptedLinkHub.helloObject(auth: "none"))
             hub.reply = Self.standardReply()
             let client = makeClient()

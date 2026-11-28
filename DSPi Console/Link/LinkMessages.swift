@@ -463,7 +463,10 @@ struct LinkHelloHub: Codable, Equatable {
         proto = try c.decode(LinkProtoVersion.self, forKey: .proto)
         hub = try c.decode(LinkHubInfo.self, forKey: .hub)
         auth = LinkAuthMode(rawValue: try c.decode(String.self, forKey: .auth)) ?? .pin
-        caps = (try? c.decodeIfPresent([String].self, forKey: .caps)) ?? []
+        // Element by element: one odd entry must not cost the rest (`lock`
+        // among them, without which the client would skip locking).
+        let rawCaps = (try? c.decodeIfPresent([JSONValue].self, forKey: .caps)) ?? nil
+        caps = (rawCaps ?? []).compactMap { $0.stringValue }
         limits = (try? c.decodeIfPresent(LinkLimits.self, forKey: .limits)) ?? nil
         let rawSource = (try? c.decodeIfPresent(String.self, forKey: .pinSource)) ?? nil
         pinSource = rawSource.flatMap(LinkPinSource.init(rawValue:))
