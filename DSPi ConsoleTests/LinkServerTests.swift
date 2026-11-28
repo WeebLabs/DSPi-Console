@@ -233,11 +233,26 @@ final class RawWebSocketClient {
         try write(frame)
     }
 
-    /// Read frames, answering nothing (pings included), until a close frame
-    /// arrives; returns its code, or nil if the socket ended or `timeout`
-    /// passed first.
-    func readUntilClose(timeout: TimeInterval) -> UInt16? {
-        let deadline = Date().addingTimeInterval(timeout)
+    /// One masked binary frame, ready to write.
+    static func binaryFrame(_ payload: Data) -> Data {
+        var frame = Data([0x82])
+        if payload.count < 126 {
+            frame.append(0x80 | UInt8(payload.count))
+        } else {
+            frame.append(0x80 | 126)
+            frame.append(UInt8(payload.count >> 8)); frame.append(UInt8(payload.count & 0xFF))
+        }
+        let key: [UInt8] = [0x12, 0x34, 0x56, 0x78]
+        frame.append(contentsOf: key)
+        for (i, b) in payload.enumerated() { frame.append(b ^ key[i % 4]) }
+        return frame
+    }
+
+    /// Write already-built frames as they are, so several can share a segment.
+    func sendRaw(_ data: Data) throws { try write(data) }
+
+    /// The next frame, pings included; nil when the socket ends or times out.
+    func readFrame() -> (opcode: UInt8, payload: Data)? {
         func read(_ n: Int) -> Data? {
             var out = Data()
             var buf = [UInt8](repeating: 0, count: n)
@@ -248,13 +263,22 @@ final class RawWebSocketClient {
             }
             return out
         }
-        while Date() < deadline, let h = read(2) {
-            let opcode = h[0] & 0x0F
-            var length = Int(h[1] & 0x7F)
-            if length == 126 { guard let l = read(2) else { return nil }; length = Int(l[0]) << 8 | Int(l[1]) }
-            else if length == 127 { guard let l = read(8) else { return nil }; length = l.reduce(0) { $0 << 8 | Int($1) } }
-            guard let body = length > 0 ? read(length) : Data() else { return nil }
-            if opcode == 0x8 {
+        guard let h = read(2) else { return nil }
+        var length = Int(h[1] & 0x7F)
+        if length == 126 { guard let l = read(2) else { return nil }; length = Int(l[0]) << 8 | Int(l[1]) }
+        else if length == 127 { guard let l = read(8) else { return nil }; length = l.reduce(0) { $0 << 8 | Int($1) } }
+        guard let body = length > 0 ? read(length) : Data() else { return nil }
+        return (h[0] & 0x0F, body)
+    }
+
+    /// Read frames, answering nothing (pings included), until a close frame
+    /// arrives; returns its code, or nil if the socket ended or `timeout`
+    /// passed first.
+    func readUntilClose(timeout: TimeInterval) -> UInt16? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline, let frame = readFrame() {
+            if frame.opcode == 0x8 {
+                let body = frame.payload
                 return body.count >= 2 ? UInt16(body[0]) << 8 | UInt16(body[1]) : 1005
             }
         }
@@ -262,8 +286,12 @@ final class RawWebSocketClient {
     }
 
     private func write(_ data: Data) throws {
-        let sent = data.withUnsafeBytes { send(fd, $0.baseAddress, data.count, 0) }
-        guard sent == data.count else { throw XCTSkip("send() failed") }
+        var offset = 0
+        while offset < data.count {
+            let sent = data.withUnsafeBytes { send(fd, $0.baseAddress! + offset, data.count - offset, 0) }
+            guard sent > 0 else { throw XCTSkip("send() failed") }
+            offset += sent
+        }
     }
 }
 
@@ -456,6 +484,66 @@ extension LinkServerTests {
 // MARK: - Shutdown and info (spec 3.2, 5)
 
 extension LinkServerTests {
+    /// Spec 8.2 on the wire: a reply a router queue hands the loop must not
+    /// be overtaken by a refusal the loop decides inline while that reply's
+    /// write is still queued.  Device reads and paced client writes are
+    /// interleaved so completions keep landing while the loop is reading.
+    func testRepliesLeaveTheSocketInTheOrderTheCommandsArrived() throws {
+        let (server, hub, port) = try startOpenServer { _ in }
+        defer { server.stop() }
+        let device = LinkFakeDevice()
+        device.responder = { req in
+            usleep(300)
+            return LinkCmdResponse(tag: req.tag, status: .ok,
+                                   payload: req.direction == .get ? Data([1]) : Data())
+        }
+        hub.attachDevice(device)
+        defer { hub.detachDevice() }
+        let client = try RawWebSocketClient(port: port)
+        try client.upgrade(port: port)
+        try client.sendText(try helloData())
+        XCTAssertEqual(client.readFrame()?.opcode, 0x1, "the hub's hello")
+
+        let rounds = 1500
+        func get(_ tag: UInt16, wLength: UInt16) -> Data {
+            RawWebSocketClient.binaryFrame(LinkFrame.cmdRequest(LinkCmdRequest(
+                tag: tag, handle: hub.currentHandle, direction: .get, bRequest: VC.MEAS.LEVELS.number,
+                wValue: 0, wIndex: VC.MEAS.LEVELS.usbIndex, wLength: wLength)).encode())
+        }
+        let writer = DispatchQueue(label: "order-writer")
+        writer.async {
+            for i in 0..<rounds {
+                // A device read, then, about when it completes, a TOO_LARGE
+                // the loop refuses inline.
+                try? client.sendRaw(get(UInt16(2 * i), wLength: 41))
+                usleep(UInt32.random(in: 150...500))
+                try? client.sendRaw(get(UInt16(2 * i + 1), wLength: 9000))
+            }
+        }
+        var tags: [UInt16] = []
+        while tags.count < 2 * rounds, let frame = client.readFrame() {
+            guard frame.opcode == 0x2, case .cmdResponse(let r)? = try? LinkFrame.decode(frame.payload) else { continue }
+            tags.append(r.tag)
+        }
+        XCTAssertEqual(tags.count, 2 * rounds)
+        let firstOutOfOrder = tags.enumerated().first { $0.offset != Int($0.element) }
+        XCTAssertNil(firstOutOfOrder, "replies left out of order")
+    }
+
+    /// Once a close is written nothing follows it: replies still flushing
+    /// after a 1013 or 4002, and any second close, are dropped.
+    func testNothingFollowsAClose() {
+        var gate = LinkCloseGate()
+        XCTAssertTrue(gate.admit(.text(Data("{}".utf8))))
+        XCTAssertTrue(gate.admit(.binary(Data([0x81]))))
+        XCTAssertFalse(gate.isClosing)
+        XCTAssertTrue(gate.admit(.close(1013)))
+        XCTAssertTrue(gate.isClosing)
+        XCTAssertFalse(gate.admit(.binary(Data([0x81]))))
+        XCTAssertFalse(gate.admit(.text(Data("{}".utf8))))
+        XCTAssertFalse(gate.admit(.close(4002)))
+    }
+
     /// Spec 5: a hub that is shutting down closes each connection with 4003,
     /// so clients reconnect with backoff.
     func testStopClosesEveryConnectionWith4003() throws {

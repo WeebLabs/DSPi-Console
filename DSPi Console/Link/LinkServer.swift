@@ -471,9 +471,14 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
         let onLoop: (@escaping () -> Void) -> Void = { block in
             if eventLoop.inEventLoop { block() } else { eventLoop.execute(block) }
         }
+        // Outbound always goes through the loop's task queue, never inline:
+        // a reply a router queue handed over is still queued there, and NIO
+        // reads the socket before running tasks, so an inline write decided
+        // while reading would overtake it (spec 8.2).  The handler emits in
+        // order, so FIFO execution keeps that order on the wire.
         self.session = LinkSessionHandler(hub: hub, auth: auth, policy: policy, peer: peer,
                                           perform: onLoop) { [weak self] outbound in
-            onLoop { self?.send(outbound) }
+            eventLoop.execute { self?.send(outbound) }
         }
 
         // Keepalive: ping every 10 s and close with 1001 a peer that has sent
@@ -555,7 +560,7 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
     /// Close without waiting on the close frame's write: a peer that is not
     /// reading would never let it complete.
     private func abort(code: UInt16) {
-        guard let channel = channel else { return }
+        guard let channel = channel, closeGate.admit(.close(code)) else { return }
         var buf = channel.allocator.buffer(capacity: 2)
         buf.writeInteger(code, endianness: .big)
         channel.writeAndFlush(WebSocketFrame(fin: true, opcode: .connectionClose, data: buf), promise: nil)
@@ -570,6 +575,7 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
         switch frame.opcode {
         case .connectionClose:
             // Echo a normal close and let the channel go.
+            guard closeGate.admit(.close(1000)) else { return }
             var payload = context.channel.allocator.buffer(capacity: 2)
             payload.writeInteger(UInt16(1000), endianness: .big)
             let close = WebSocketFrame(fin: true, opcode: .connectionClose, data: payload)
@@ -637,8 +643,12 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
 
     // MARK: Outbound
 
+    /// Drops whatever follows a close (held replies still flushing after a
+    /// 1013 or 4002), so the close frame is the last thing on the wire.
+    private var closeGate = LinkCloseGate()
+
     private func send(_ outbound: LinkOutbound) {
-        guard let channel = channel else { return }
+        guard let channel = channel, closeGate.admit(outbound) else { return }
         switch outbound {
         case .text(let data):
             var buf = channel.allocator.buffer(capacity: data.count)
@@ -661,6 +671,18 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
         guard let channel = channel else { return }
         let frame = WebSocketFrame(fin: true, opcode: .ping, data: channel.allocator.buffer(capacity: 0))
         channel.writeAndFlush(frame, promise: nil)
+    }
+}
+
+/// Once a close frame has gone out, nothing more may: the first close is
+/// admitted and every later message, close included, is refused.  Loop only.
+struct LinkCloseGate {
+    private(set) var isClosing = false
+
+    mutating func admit(_ outbound: LinkOutbound) -> Bool {
+        guard !isClosing else { return false }
+        if case .close = outbound { isClosing = true }
+        return true
     }
 }
 
