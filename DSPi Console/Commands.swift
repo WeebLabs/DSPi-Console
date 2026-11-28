@@ -4013,9 +4013,16 @@ extension DSPViewModel {
     /// another session holds the lock; nothing is sent then.
     @discardableResult
     func savePreset(slot: Int) -> UInt8 {
-        transport.withDeviceLock(reason: "Saving preset", timeout: 5) {
+        transport.withDeviceLock(reason: Self.presetSaveLockReason(slot: slot, activeSlot: activePresetSlot),
+                                 timeout: 5) {
             savePresetUnlocked(slot: slot)
         } ?? PRESET_STATUS_LOCKED
+    }
+
+    /// Firmware 1.1.7 has no separate flash save: a save to the active slot
+    /// is it, and other consoles see it under its own name (spec 7.7).
+    static func presetSaveLockReason(slot: Int, activeSlot: Int) -> String {
+        slot == activeSlot ? "Saving to flash" : "Saving preset"
     }
 
     /// The save itself, for callers that already hold the lock.  Taking it

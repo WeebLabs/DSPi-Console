@@ -355,12 +355,18 @@ final class StatusBox {
 /// Shared wording and limits for the device lock.
 enum DeviceLock {
     static let lockedMessage = "Another console is applying changes"
+    /// A viewer session asked for the lock: the hub refuses it `denied`
+    /// (spec 7.7), and nobody else is to blame.
+    static let deniedMessage = "This console has view-only access to this device and cannot make changes"
     /// Hubs cap a lock at 60 s (spec 7.7).
     static let maxTimeout: TimeInterval = 60
 
     /// Most recent LOCKED rejection of an ordinary command, for the status
     /// row.  Posted by the transports, so no command needs its own error path.
     static let notice = DeviceLockNotice()
+
+    /// Why the last lock or command was refused, for a flow's own alert.
+    static var refusalMessage: String { notice.lastRefusal }
 }
 
 /// Briefly shows that a command was refused because another session holds
@@ -368,10 +374,17 @@ enum DeviceLock {
 final class DeviceLockNotice: ObservableObject {
     @Published private(set) var message: String?
     private var clearWork: DispatchWorkItem?
+    private let lock = NSLock()
+    private var _lastRefusal = DeviceLock.lockedMessage
 
-    func post() {
+    /// Set when posted, on the poster's thread, so a flow that failed to get
+    /// the lock can word its alert from it straight away.
+    var lastRefusal: String { lock.lock(); defer { lock.unlock() }; return _lastRefusal }
+
+    func post(_ text: String = DeviceLock.lockedMessage) {
+        lock.lock(); _lastRefusal = text; lock.unlock()
         DispatchQueue.main.async {
-            self.message = DeviceLock.lockedMessage
+            self.message = text
             self.clearWork?.cancel()
             let work = DispatchWorkItem { [weak self] in self?.message = nil }
             self.clearWork = work

@@ -434,6 +434,21 @@ final class LinkLockUsageTests: XCTestCase {
         XCTAssertEqual(client.lockReleases, [3])
     }
 
+    /// A save to the active slot is the flash save of spec 7.7, which other
+    /// consoles see as "Saving to flash"; any other slot is a preset save.
+    func testPresetSaveNamesAFlashSaveByItsOwnReason() {
+        XCTAssertEqual(DSPViewModel.presetSaveLockReason(slot: 3, activeSlot: 3), "Saving to flash")
+        XCTAssertEqual(DSPViewModel.presetSaveLockReason(slot: 2, activeSlot: 3), "Saving preset")
+
+        let (t, client) = boundNetwork(capabilities: ["cmd", "lock"])
+        client.responder = { LinkCmdResponse(tag: $0.tag, status: .ok, payload: $0.direction == .get ? Data([0]) : Data()) }
+        let vm = DSPViewModel(transport: t)
+        vm.activePresetSlot = 1
+        _ = offMain { vm.savePreset(slot: 1) }
+        _ = offMain { vm.savePreset(slot: 4) }
+        XCTAssertEqual(client.lockAcquires.map { $0.reason }, ["Saving to flash", "Saving preset"])
+    }
+
     func testNetworkTransportRefusedLockFailsTheFlow() {
         let (t, client) = boundNetwork(capabilities: ["cmd", "lock"])
         client.lockResult = .failure(.rejected(code: LinkErrorCode.locked, message: nil))

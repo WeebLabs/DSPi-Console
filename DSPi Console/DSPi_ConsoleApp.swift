@@ -10362,7 +10362,7 @@ struct FileMenuActions {
                                   progress: { progress.update($0) }) { report in
             progress.end()
             if report.lockedOut {
-                showError("The configuration was not applied: \(DeviceLock.lockedMessage).")
+                showError("The configuration was not applied: \(DeviceLock.refusalMessage).")
             } else {
                 showImportResult(report)
             }
@@ -10501,7 +10501,7 @@ struct FileMenuActions {
                 case .success:
                     showSuccess("Output configuration saved. It will be applied on next boot.")
                 case .failure(.locked):
-                    showError("Failed to save output configuration: \(DeviceLock.lockedMessage).")
+                    showError("Failed to save output configuration: \(DeviceLock.refusalMessage).")
                 case .failure:
                     showError("Failed to save output configuration. The device did not acknowledge the request.")
                 }

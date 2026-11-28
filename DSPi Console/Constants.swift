@@ -1514,7 +1514,7 @@ let PRESET_STATUS_LOCKED: UInt8         = 0xFE
 /// Text for a failed preset operation's alert: the lock gets the shared
 /// wording, anything else its status code.
 func presetFailureText(_ status: UInt8) -> String {
-    status == PRESET_STATUS_LOCKED ? DeviceLock.lockedMessage : "error \(status)"
+    status == PRESET_STATUS_LOCKED ? DeviceLock.refusalMessage : "error \(status)"
 }
 
 // Flash result codes
