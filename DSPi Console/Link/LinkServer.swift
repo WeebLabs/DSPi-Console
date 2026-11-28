@@ -11,6 +11,7 @@
 //
 
 import Foundation
+import SystemConfiguration
 import NIOCore
 import NIOPosix
 import NIOHTTP1
@@ -160,9 +161,49 @@ final class LinkServer {
         guard requested.contains(where: { $0.caseInsensitiveCompare("dspi-link-1") == .orderedSame }) else {
             return channel.eventLoop.makeSucceededFuture(nil)
         }
+        // A page in a browser on this network must not drive the hub through
+        // that browser (spec 4), so only the hub's own web UI may upgrade.
+        let origins = head.headers["origin"]
+        guard isAllowedOrigin(origins.isEmpty ? nil : origins.joined(separator: ","),
+                              hubPort: channel.localAddress?.port,
+                              isOwnHost: isOwnHost) else {
+            return channel.eventLoop.makeSucceededFuture(nil)
+        }
         var headers = HTTPHeaders()
         headers.add(name: "Sec-WebSocket-Protocol", value: "dspi-link-1")
         return channel.eventLoop.makeSucceededFuture(headers)
+    }
+
+    // MARK: - Origin
+
+    /// Spec 4: a browser sends `Origin` with every upgrade and a native app
+    /// sends none. An upgrade is allowed with no `Origin`, or with one naming
+    /// this hub (one of its own host names or addresses, on the hub's port),
+    /// which is where its web UI is served from. Anything else, including
+    /// `null` and a list, is refused. The origin is never compared with the
+    /// request's `Host`, which a hostile page controls through DNS rebinding.
+    static func isAllowedOrigin(_ origin: String?, hubPort: Int?,
+                                isOwnHost: (String) -> Bool) -> Bool {
+        guard let origin else { return true }
+        guard let url = URLComponents(string: origin.trimmingCharacters(in: .whitespaces)),
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              var host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+        if host.hasSuffix(".") { host.removeLast() }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        guard let hubPort, port == hubPort else { return false }
+        return isOwnHost(host)
+    }
+
+    /// True when `host` (lowercased, no brackets) names this Mac: `localhost`,
+    /// its Bonjour `.local` name, or an address of one of its interfaces,
+    /// loopback included. Read fresh per upgrade, like the peer gate.
+    static func isOwnHost(_ host: String) -> Bool {
+        if host == "localhost" { return true }
+        if let name = SCDynamicStoreCopyLocalHostName(nil) as String?,
+           host == name.lowercased() + ".local" { return true }
+        guard let bytes = ipBytes(host) else { return false }
+        return localSubnets().contains { $0.address == bytes }
     }
 
     // MARK: - Peer locality

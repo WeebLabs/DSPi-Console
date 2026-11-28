@@ -195,9 +195,18 @@ final class RawWebSocketClient {
     /// HTTP upgrade to dspi-link-1; reads only the response head, so no
     /// WebSocket bytes are consumed.
     func upgrade(port: Int) throws {
+        guard try upgradeResponse(port: port).hasPrefix("HTTP/1.1 101") else {
+            throw XCTSkip("upgrade refused")
+        }
+    }
+
+    /// Sends the upgrade request, with an `Origin` header when given, and
+    /// returns the response head.
+    func upgradeResponse(port: Int, origin: String? = nil) throws -> String {
         let request = "GET /dspi/v1 HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nUpgrade: websocket\r\n"
             + "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-            + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: dspi-link-1\r\n\r\n"
+            + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: dspi-link-1\r\n"
+            + (origin.map { "Origin: \($0)\r\n" } ?? "") + "\r\n"
         try write(Data(request.utf8))
         var head = Data()
         while head.suffix(4) != Data("\r\n\r\n".utf8) {
@@ -205,9 +214,7 @@ final class RawWebSocketClient {
             guard recv(fd, &byte, 1, 0) == 1 else { throw XCTSkip("upgrade read failed") }
             head.append(byte)
         }
-        guard String(decoding: head, as: UTF8.self).hasPrefix("HTTP/1.1 101") else {
-            throw XCTSkip("upgrade refused")
-        }
+        return String(decoding: head, as: UTF8.self)
     }
 
     /// One masked text frame (clients must mask, RFC 6455 5.3).
@@ -396,5 +403,50 @@ extension LinkServerTests {
         XCTAssertTrue(waitUntil(5) { hub.sessionCount == 1 })
         Thread.sleep(forTimeInterval: 1.5)
         XCTAssertEqual(hub.sessionCount, 1, "pongs keep the session alive")
+    }
+}
+
+// MARK: - Origin (spec 4)
+
+extension LinkServerTests {
+    /// No Origin (a native app) or the hub's own origin upgrades; any other
+    /// site, `null`, a list, a wrong port or scheme does not.
+    func testOriginGateAllowsOnlyTheHubItself() {
+        let own: (String) -> Bool = { ["localhost", "studio.local", "192.168.1.20", "fe80::1"].contains($0) }
+        func allowed(_ o: String?) -> Bool { LinkServer.isAllowedOrigin(o, hubPort: 11915, isOwnHost: own) }
+        XCTAssertTrue(allowed(nil), "native apps send no Origin")
+        XCTAssertTrue(allowed("http://studio.local:11915"))
+        XCTAssertTrue(allowed("http://Studio.local.:11915"), "case and a trailing dot do not matter")
+        XCTAssertTrue(allowed("http://192.168.1.20:11915"))
+        XCTAssertTrue(allowed("http://[fe80::1]:11915"))
+        XCTAssertFalse(allowed("http://evil.example:11915"))
+        XCTAssertFalse(allowed("http://evil.example"))
+        XCTAssertFalse(allowed("http://studio.local"), "another port is another origin")
+        XCTAssertFalse(allowed("http://studio.local:8080"))
+        XCTAssertFalse(allowed("file://studio.local:11915"))
+        XCTAssertFalse(allowed("null"))
+        XCTAssertFalse(allowed("http://studio.local:11915, http://evil.example"))
+        XCTAssertFalse(LinkServer.isAllowedOrigin("http://studio.local:11915", hubPort: nil, isOwnHost: own))
+    }
+
+    /// The real host check knows loopback and this Mac's own addresses.
+    func testOwnHostKnowsLoopbackAndNotOthers() {
+        XCTAssertTrue(LinkServer.isOwnHost("localhost"))
+        XCTAssertTrue(LinkServer.isOwnHost("127.0.0.1"))
+        XCTAssertFalse(LinkServer.isOwnHost("evil.example"))
+        XCTAssertFalse(LinkServer.isOwnHost("203.0.113.7"))
+    }
+
+    /// End to end: a page elsewhere cannot upgrade through a browser on the
+    /// LAN, while the hub's own web UI and a native client can.
+    func testForeignOriginUpgradeIsRefused() throws {
+        let (server, _, port) = try startOpenServer { _ in }
+        defer { server.stop() }
+        let foreign = try RawWebSocketClient(port: port).upgradeResponse(port: port, origin: "http://evil.example")
+        XCTAssertFalse(foreign.hasPrefix("HTTP/1.1 101"), foreign)
+        let own = try RawWebSocketClient(port: port).upgradeResponse(port: port, origin: "http://127.0.0.1:\(port)")
+        XCTAssertTrue(own.hasPrefix("HTTP/1.1 101"), own)
+        let native = try RawWebSocketClient(port: port).upgradeResponse(port: port)
+        XCTAssertTrue(native.hasPrefix("HTTP/1.1 101"), native)
     }
 }
