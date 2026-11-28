@@ -452,3 +452,41 @@ extension LinkServerTests {
         XCTAssertTrue(native.hasPrefix("HTTP/1.1 101"), native)
     }
 }
+
+// MARK: - Shutdown and info (spec 3.2, 5)
+
+extension LinkServerTests {
+    /// Spec 5: a hub that is shutting down closes each connection with 4003,
+    /// so clients reconnect with backoff.
+    func testStopClosesEveryConnectionWith4003() throws {
+        let (server, hub, port) = try startOpenServer { _ in }
+        let client = try RawWebSocketClient(port: port)
+        try client.upgrade(port: port)
+        try client.sendText(try helloData())
+        XCTAssertTrue(waitUntil(5) { hub.sessionCount == 1 })
+        server.stop()
+        XCTAssertEqual(client.readUntilClose(timeout: 5), 4003)
+        XCTAssertTrue(waitUntil(5) { hub.sessionCount == 0 }, "the session is released")
+    }
+
+    /// Spec 3.2: `devices` lists the devices shared now, not one that has
+    /// gone offline and is only waiting out its grace.
+    func testInfoListsOnlySharedDevices() throws {
+        let (server, hub, port) = try startOpenServer { _ in }
+        defer { server.stop() }
+        hub.attachDevice(LinkFakeDevice(serial: "AAAA000000000001"))
+        hub.detachDevice()
+        hub.attachDevice(LinkFakeDevice(serial: "BBBB000000000001"))
+        defer { hub.detachDevice() }
+
+        let done = expectation(description: "info")
+        var json: [String: Any]?
+        URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(port)/dspi/v1/info")!) { data, _, _ in
+            json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 5)
+        let devices = try XCTUnwrap(json?["devices"] as? [[String: Any]])
+        XCTAssertEqual(devices.compactMap { $0["serial"] as? String }, ["BBBB000000000001"])
+    }
+}

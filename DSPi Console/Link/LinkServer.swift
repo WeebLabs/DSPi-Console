@@ -74,6 +74,7 @@ final class LinkServer {
 
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let hub = self.hub, auth = self.auth, policy = self.policy, tuning = self.tuning
+        let connections = self.connections
 
         // A factory, since options accumulate on a bootstrap and the IPv4
         // fallback must not inherit the IPv6-only option.
@@ -95,7 +96,8 @@ final class LinkServer {
                     },
                     upgradePipelineHandler: { channel, _ in
                         channel.pipeline.addHandler(
-                            LinkWebSocketHandler(hub: hub, auth: auth, policy: policy, tuning: tuning))
+                            LinkWebSocketHandler(hub: hub, auth: auth, policy: policy, tuning: tuning,
+                                                 connections: connections))
                     })
                 let upgradeConfig: NIOHTTPServerUpgradeConfiguration = (
                     upgraders: [upgrader],
@@ -142,8 +144,23 @@ final class LinkServer {
         lock.unlock()
 
         try? ch?.close().wait()
+        // Spec 5: every WebSocket hears 4003 (hub shutting down) before the
+        // loop goes, so clients reconnect with backoff rather than at once.
+        // Written and closed without waiting on the write, as abort() does:
+        // a peer that has stopped reading would never let it complete.
+        let closing = connections.removeAll().map { conn -> EventLoopFuture<Void> in
+            var buf = conn.allocator.buffer(capacity: 2)
+            buf.writeInteger(UInt16(4003), endianness: .big)
+            conn.writeAndFlush(WebSocketFrame(fin: true, opcode: .connectionClose, data: buf), promise: nil)
+            conn.close(promise: nil)
+            return conn.closeFuture
+        }
+        for future in closing { try? future.wait() }
         try? grp?.syncShutdownGracefully()
     }
+
+    /// Upgraded connections, so stop() can close each with 4003.
+    private let connections = LinkConnectionSet()
 
     // MARK: - Upgrade decision
 
@@ -363,7 +380,7 @@ private final class LinkHTTPHandler: ChannelInboundHandler, RemovableChannelHand
     /// The discovery document of spec 3.2.
     private func infoJSON() -> Data {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
-        let devices = hub.registry.devices.map { ["serial": $0.info.serial, "name": $0.name] }
+        let devices = hub.sharedDevices.map { ["serial": $0.info.serial, "name": $0.name] }
         let info: [String: Any] = [
             "proto": ["major": LinkProtoVersion().major, "minor": LinkProtoVersion().minor],
             "hub": ["id": auth.hubID.uuidString.lowercased(),
@@ -433,17 +450,22 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
 
     private static let authDeadline: TimeAmount = .seconds(30)
 
-    init(hub: LinkHub, auth: LinkAuthStore, policy: LinkPolicy, tuning: LinkServerTuning) {
+    private let connections: LinkConnectionSet
+
+    init(hub: LinkHub, auth: LinkAuthStore, policy: LinkPolicy, tuning: LinkServerTuning,
+         connections: LinkConnectionSet) {
         self.hub = hub
         self.auth = auth
         self.policy = policy
         self.tuning = tuning
+        self.connections = connections
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
         let channel = context.channel
         let eventLoop = context.eventLoop
         self.channel = channel
+        connections.insert(channel)
         let peer = channel.remoteAddress?.ipAddress ?? "?"
 
         let onLoop: (@escaping () -> Void) -> Void = { block in
@@ -491,6 +513,7 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
         stallTimer = nil
         session?.connectionClosed()
         session = nil
+        if let channel { connections.remove(channel) }
         channel = nil
     }
 
@@ -638,6 +661,28 @@ private final class LinkWebSocketHandler: ChannelInboundHandler {
         guard let channel = channel else { return }
         let frame = WebSocketFrame(fin: true, opcode: .ping, data: channel.allocator.buffer(capacity: 0))
         channel.writeAndFlush(frame, promise: nil)
+    }
+}
+
+/// The open WebSocket channels.  Event loops add and remove them; stop()
+/// takes them all from another thread, hence the lock.
+private final class LinkConnectionSet {
+    private var channels: [ObjectIdentifier: NIOCore.Channel] = [:]
+    private let lock = NSLock()
+
+    func insert(_ channel: NIOCore.Channel) {
+        lock.lock(); channels[ObjectIdentifier(channel)] = channel; lock.unlock()
+    }
+
+    func remove(_ channel: NIOCore.Channel) {
+        lock.lock(); channels[ObjectIdentifier(channel)] = nil; lock.unlock()
+    }
+
+    func removeAll() -> [NIOCore.Channel] {
+        lock.lock(); defer { lock.unlock() }
+        let all = Array(channels.values)
+        channels.removeAll()
+        return all
     }
 }
 
