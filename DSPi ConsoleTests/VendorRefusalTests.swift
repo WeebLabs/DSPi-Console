@@ -57,12 +57,17 @@ final class VendorRefusalTests: XCTestCase {
 
     private func pump() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
 
-    func testOnlyTheDevicesOwnRefusalsAreReported() {
+    /// Every final refusal is shown (DSPi-Link spec 8.1), busy codes once
+    /// their retries ran out; a lost link and a lock have their own notices.
+    func testEveryFinalRefusalIsReported() {
         func r(_ s: LinkStatus) -> VendorRefusal { VendorRefusal(command: VC.ROUTE.OUTPUT_ENABLE, value: 0, status: s) }
         XCTAssertTrue(r(.vcState).isReportable)
         XCTAssertTrue(r(.vcValue).isReportable)
         XCTAssertTrue(r(.error).isReportable, "a STALL whose reason is unknown")
-        for s in [LinkStatus.ok, .vcBusy, .noDevice, .timeout, .locked, .unsupported, .denied] {
+        for s in [LinkStatus.vcBusy, .timeout, .unsupported, .denied] {
+            XCTAssertTrue(r(s).isReportable, "\(s)")
+        }
+        for s in [LinkStatus.ok, .noDevice, .locked] {
             XCTAssertFalse(r(s).isReportable, "\(s)")
         }
     }
@@ -78,7 +83,7 @@ final class VendorRefusalTests: XCTestCase {
 
     func testSendStaysQuietWhenNothingWasRefused() {
         let fake = FakeTransport()
-        for s in [LinkStatus.ok, .vcBusy, .noDevice, .unsupported] {
+        for s in [LinkStatus.ok, .noDevice] {
             fake.answer = s
             fake.send(VC.ROUTE.MASTER_VOLUME, data: Data(count: 4))
         }
