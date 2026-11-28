@@ -415,9 +415,81 @@ extension LinkHubTests {
         XCTAssertTrue(hub.deviceStats().isEmpty, "no device, no device stats")
     }
 
+    /// notify_dropped restarts at each attach, like the other counters.
+    func testNotifyDroppedCountsOnlyThisAttachment() throws {
+        let usb = USBDevice(startMonitoring: false)
+        let auth = LinkAuthStore(storeURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("link-hub-test-\(UUID().uuidString).json"))
+        let hub = LinkHub(usb: usb, policy: LinkPolicy.bundled ?? LinkPolicy.empty, auth: auth,
+                          notifyQueueDepth: 1)
+        hub.attachDevice(LinkFakeDevice())
+        let s = hub.openSession(role: .control)
+        let release = DispatchSemaphore(value: 0), entered = DispatchSemaphore(value: 0)
+        s.onNotify = { _ in entered.signal(); release.wait() }
+        let note = LinkNotification(packet: makeParamChangedPacket(source: 5), origin: 0, receivedAt: Date())
+        hub.ingest(note)
+        entered.wait()                              // the first frame is being delivered
+        for _ in 0..<4 { hub.ingest(note) }         // a one-frame queue drops three
+        XCTAssertEqual(try XCTUnwrap(hub.deviceStats().first).notifyDropped, 3)
+        s.onNotify = nil
+        for _ in 0..<2 { release.signal() }
+
+        hub.detachDevice()
+        hub.attachDevice(LinkFakeDevice())
+        XCTAssertEqual(try XCTUnwrap(hub.deviceStats().first).notifyDropped, 0, "a fresh attachment")
+        hub.detachDevice()
+    }
+
+    // MARK: Detach races
+
+    /// A lock taken while the device detaches must never leave `locked_by`
+    /// on the offline entry.
+    func testLockRacingADetachLeavesNoHolderOffline() {
+        let hub = makeHub()
+        let s = hub.openSession(role: .control)
+        for _ in 0..<200 {
+            hub.attachDevice(LinkFakeDevice())
+            let handle = hub.currentHandle
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = hub.acquireLock(session: s.id, handle: handle, timeout: 5)
+                done.signal()
+            }
+            hub.detachDevice()
+            done.wait()
+            XCTAssertNil(hub.registry.device(handle: handle)?.lockedBy, "an offline device names no holder")
+        }
+    }
+
+    /// A subscribe racing a detach answers no_device, never ok with 0 Hz from
+    /// the stopped scheduler.
+    func testPollSubscribeRacingADetachIsNeverAZeroGrant() {
+        let hub = makeHub()
+        let s = hub.openSession(role: .control)
+        for _ in 0..<200 {
+            hub.attachDevice(LinkFakeDevice())
+            let handle = hub.currentHandle
+            let result = LinkLockedBox<[(slot: Int, grantedHz: Double)]?>()
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                result.add(hub.subscribePolls(session: s.id, handle: handle,
+                                              requests: [(slot: 0, spec: self.levels(handle: handle), hz: 10)]))
+                done.signal()
+            }
+            hub.detachDevice()
+            done.wait()
+            if let granted = result.all.first ?? nil {
+                XCTAssertGreaterThan(granted.first?.grantedHz ?? 0, 0, "ok carries a real grant")
+            }
+        }
+    }
+
     // MARK: Auth mode (spec 6.1, 7.12)
 
-    func testRequiringPairingClosesOpenAccessSessionsOnly() {
+    /// Spec 7.12: a switch to pairing revokes every token and closes every
+    /// network session with 4002, paired ones included; the local UI stays.
+    /// The release runs off the calling (main) thread.
+    func testRequiringPairingClosesEveryNetworkSession() {
         let hub = makeHub()
         hub.auth.authMode = .none
         let local = hub.openSession(role: .admin, id: LinkHub.localSessionID)
@@ -426,17 +498,48 @@ extension LinkHubTests {
         guard case .success(let paired) = hub.auth.pair(pin: pin, clientName: "Phone", requestedRole: .control,
                                                         from: "192.168.1.5") else { return XCTFail("pair") }
         let client = hub.openSession(role: .admin, clientID: paired.client.id)
-        var openClosed = false, clientClosed = false
-        open.onClosedByHub = { openClosed = true }
-        client.onClosedByHub = { clientClosed = true }
+        let closed = LinkLockedBox<String>()
+        open.onClosedByHub = { closed.add("open") }
+        client.onClosedByHub = { closed.add("paired") }
+        local.onClosedByHub = { closed.add("local") }
+        let released = expectation(description: "released")
+        hub.onModeChangeClosed = { released.fulfill() }
 
         hub.auth.authMode = .pin
 
-        XCTAssertTrue(openClosed, "a tokenless admin session is closed (4002)")
-        XCTAssertFalse(clientClosed, "a paired client keeps its session")
-        XCTAssertEqual(client.role, .control, "back to its stored role")
+        XCTAssertEqual(hub.sessionCount, 1, "they leave the table at once; only the local UI remains")
+        XCTAssertTrue(hub.auth.clients.isEmpty, "every token is revoked")
+        wait(for: [released], timeout: 3)
+        XCTAssertEqual(Set(closed.all), ["open", "paired"], "each network session hears 4002")
         XCTAssertEqual(local.role, .admin)
-        XCTAssertEqual(hub.sessionCount, 2, "the local UI and the paired client remain")
+    }
+
+    /// A session opened under the gate on the old mode is caught by a switch
+    /// announced while it was opening (spec 7.12 against a racing hello).
+    func testASessionOpenedAsTheModeSwitchesIsStillClosed() {
+        let hub = makeHub()
+        hub.auth.authMode = .none
+        let entered = DispatchSemaphore(value: 0), proceed = DispatchSemaphore(value: 0)
+        let opened = LinkLockedBox<LinkHubSession>()
+        let closed = expectation(description: "closed by the switch")
+        DispatchQueue.global().async {
+            hub.withAuthModeGate { mode in
+                XCTAssertEqual(mode, LinkAuthMode.none)
+                entered.signal()
+                proceed.wait()                       // the switch is written meanwhile
+                let s = hub.openSession(role: .admin)
+                s.onClosedByHub = { closed.fulfill() }
+                opened.add(s)
+            }
+        }
+        entered.wait()
+        let switched = expectation(description: "switched")
+        DispatchQueue.global().async { hub.auth.authMode = .pin; switched.fulfill() }
+        Thread.sleep(forTimeInterval: 0.1)           // the switch now waits on the gate
+        proceed.signal()
+        wait(for: [switched, closed], timeout: 3)
+        XCTAssertEqual(hub.sessionCount, 0)
+        XCTAssertEqual(opened.all.count, 1)
     }
 
     func testOpenAccessMakesEverySessionAdmin() {

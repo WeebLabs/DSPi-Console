@@ -594,11 +594,13 @@ final class LinkSessionHandlerTests: XCTestCase {
     func testHubStatsReportsSessionsUptimeAndDevices() throws {
         let (hub, auth, policy) = makeStack()
         hub.attachDevice(LinkFakeDevice())
+        let local = hub.openSession(role: .admin, id: LinkHub.localSessionID)
         let sink = Sink()
         let h = authedAdmin(hub, auth, policy, sink)
         h.receiveText(text(.hubStats(LinkHubStatsRequest(id: 9))))
         let body = try XCTUnwrap(sink.lastOk()?.decodeBody(LinkHubStatsBody.self))
-        XCTAssertEqual(body.sessions, 1)
+        XCTAssertEqual(body.sessions, 1, "network sessions only; the local UI is not one")
+        withExtendedLifetime(local) {}
         XCTAssertNotNil(body.uptimeS)
         XCTAssertEqual(body.devices?.map { $0.handle }, [Int(hub.currentHandle)])
         XCTAssertNotNil(body.devices?.first?.cmds)
@@ -688,7 +690,10 @@ final class LinkSessionHandlerTests: XCTestCase {
         let h = handler(hub, auth, policy, sink)
         h.receiveText(text(.helloClient(LinkHelloClient(client: LinkClientInfo(name: "Kiosk")))))
         XCTAssertTrue(h.isAuthenticated)
+        let released = expectation(description: "released")
+        hub.onModeChangeClosed = { released.fulfill() }
         auth.authMode = .pin
+        wait(for: [released], timeout: 3)
         XCTAssertEqual(sink.closes, [4002])
         XCTAssertFalse(h.isAuthenticated)
         XCTAssertEqual(hub.sessionCount, 0)

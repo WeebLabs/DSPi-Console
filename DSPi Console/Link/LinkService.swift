@@ -65,7 +65,9 @@ final class LinkService: ObservableObject {
         }
     }
     @Published var authMode: LinkAuthMode {
-        didSet { auth.authMode = authMode; refreshAdvertisement() }
+        // A mode change revokes every paired client (spec 6.2), so the list
+        // empties with it.
+        didSet { auth.authMode = authMode; clients = auth.clients; refreshAdvertisement() }
     }
     @Published private(set) var clients: [PairedClient] = []
     @Published private(set) var activePIN: String?
@@ -214,7 +216,8 @@ final class LinkService: ObservableObject {
 
     // MARK: - Status
 
-    var sessionCount: Int { hub.sessionCount }
+    /// Connected network clients; the local UI is a hub session but not one.
+    var sessionCount: Int { hub.remoteSessionCount }
 
     /// The address a client on the LAN would type, best-effort.
     var listenAddress: String? {

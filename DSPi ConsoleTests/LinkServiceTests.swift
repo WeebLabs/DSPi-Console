@@ -67,6 +67,20 @@ final class LinkServiceTests: XCTestCase {
         XCTAssertEqual(service.clients.first?.name, "Phone")
     }
 
+    /// Spec 6.2: switching the auth mode revokes every paired client, and the
+    /// settings list follows at once.
+    func testAuthModeChangeEmptiesTheClientList() {
+        let (service, auth) = makeService(port: 0)
+        service.authMode = .pin
+        let pin = auth.beginPairing()
+        _ = auth.pair(pin: pin, clientName: "Laptop", requestedRole: .admin, from: "10.0.0.5")
+        service.refreshClients()
+        XCTAssertEqual(service.clients.count, 1)
+        service.authMode = .none
+        XCTAssertTrue(service.clients.isEmpty)
+        XCTAssertTrue(auth.clients.isEmpty)
+    }
+
     func testRevokeRemovesClient() throws {
         let (service, auth) = makeService(port: 0)
         let pin = auth.beginPairing()

@@ -83,6 +83,9 @@ final class LinkHub {
     /// replacement board plugged in while the old one is still inside its
     /// offline grace gets the next handle, and routing must follow it.
     private var attachedHandle: UInt8 = 0
+    /// The relay's drop count when this device attached, so `hub.stats`
+    /// reports drops for this attachment as it does its other counters.
+    private var droppedAtAttach = 0
     private let deviceLock = NSLock()
 
     /// True once a device is attached and its router exists.  This, not the USB
@@ -133,10 +136,21 @@ final class LinkHub {
     /// Serials of the devices currently shared, for the advertisement.
     var sharedDeviceSerials: [String] { sharedDevices.map { $0.info.serial } }
 
-    /// Number of open sessions, for hub stats and the settings status line.
+    /// Number of open sessions, the local UI's included.
     var sessionCount: Int {
         sessionLock.lock(); defer { sessionLock.unlock() }
         return sessions.count
+    }
+
+    /// Sessions of network clients only, for `hub.stats` and the status line
+    /// (spec 2: a session is one authenticated WebSocket connection).
+    var remoteSessionCount: Int {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return sessions.keys.filter { Self.isRemote($0) }.count
+    }
+
+    private static func isRemote(_ id: LinkSessionID) -> Bool {
+        id != localSessionID && id != internalSessionID
     }
 
     /// Paired clients with a live session, for `auth.list` `online`.
@@ -306,11 +320,13 @@ final class LinkHub {
         scheduler.onPollError = { [weak self] session, slot, handle, status in
             self?.deliverPollError(session: session, slot: slot, handle: handle, status: status)
         }
+        let dropped = relay.droppedCount
         deviceLock.lock()
         self.device = device
         self.router = router
         self.scheduler = scheduler
         self.attachedHandle = registered.handle
+        self.droppedAtAttach = dropped
         deviceLock.unlock()
 
         attachedSubject.send(true)
@@ -570,6 +586,11 @@ final class LinkHub {
         sessionLock.lock()
         let closing = sessions.removeValue(forKey: id)
         sessionLock.unlock()
+        release(closing, id: id)
+    }
+
+    /// Everything a closed session held, once it is out of `sessions`.
+    private func release(_ closing: LinkHubSession?, id: LinkSessionID) {
         // Callbacks are owned by the session and can capture it (or the
         // transport that owns it); clearing them here is what lets a closed
         // session deallocate.
@@ -586,7 +607,7 @@ final class LinkHub {
         deviceLock.unlock()
         if let router {
             router.sessionDidClose(id)
-            registry.setLockHolder(handle: handle, session: router.currentLockHolder)
+            publishLockHolder(of: router, handle: handle)
         }
     }
 
@@ -607,22 +628,50 @@ final class LinkHub {
         }
     }
 
-    /// The local auth mode changed.  Requiring pairing closes every open-access
-    /// session (no client id, so no token) with 4002 and returns paired ones to
-    /// their stored role; open access makes every session admin (spec 7.12).
+    /// Serialises reading the auth mode and opening or elevating a session
+    /// against `authModeChanged`.  The mode is written before the change is
+    /// announced, so a session opened under the gate on the old mode is
+    /// already registered when the change's snapshot is taken, and a session
+    /// opened after it sees the new mode.  Never held across device I/O.
+    private let authModeGate = NSLock()
+
+    func withAuthModeGate<T>(_ body: (LinkAuthMode) -> T) -> T {
+        authModeGate.lock(); defer { authModeGate.unlock() }
+        return body(auth.authMode)
+    }
+
+    /// Fired after a session closed by a mode change has been released.
+    /// Tests use it, since that release runs off the calling thread.
+    var onModeChangeClosed: (() -> Void)?
+
+    /// The local auth mode changed (spec 7.12; every token is already
+    /// revoked by the store).  Open access keeps every session and makes it
+    /// admin.  Requiring pairing closes every network session with 4002 so
+    /// each client pairs again; the local UI stays.  The sessions leave the
+    /// table at once, so nothing more routes for them, but are released off
+    /// this thread: unsubscribing their polls can wait on a device read.
     func authModeChanged(to mode: LinkAuthMode) {
-        sessionLock.lock()
-        let remote = sessions.values.filter { $0.id != Self.localSessionID && $0.id != Self.internalSessionID }
-        sessionLock.unlock()
-        switch mode {
-        case .none:
-            for s in remote { s.role = .admin }
-        case .pin:
-            let roles = Dictionary(auth.clients.map { ($0.id, $0.role) }, uniquingKeysWith: { a, _ in a })
-            for s in remote {
-                if let cid = s.clientID, let role = roles[cid] { s.role = role }
+        let victims: [LinkHubSession] = withAuthModeGate { _ in
+            sessionLock.lock(); defer { sessionLock.unlock() }
+            let remote = sessions.values.filter { Self.isRemote($0.id) }
+            switch mode {
+            case .none:
+                for s in remote { s.role = .admin }
+                return []
+            case .pin:
+                for s in remote { sessions[s.id] = nil }
+                return Array(remote)
             }
-            closeByHub(remote.filter { $0.clientID == nil })
+        }
+        guard !victims.isEmpty else { return }
+        let closing = victims.map { ($0, $0.onClosedByHub) }   // release clears it
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            for (s, tellTransport) in closing {
+                self.release(s, id: s.id)
+                tellTransport?()
+            }
+            self.onModeChangeClosed?()
         }
     }
 
@@ -711,7 +760,11 @@ final class LinkHub {
               let handle = handle ?? requests.first?.spec.handle ?? attachedDeviceHandle,
               requests.allSatisfy({ $0.spec.handle == handle }),
               let scheduler = scheduler(for: handle) else { return nil }
-        return scheduler.subscribe(session: session, role: s.role, requests: requests)
+        let granted = scheduler.subscribe(session: session, role: s.role, requests: requests)
+        // A detach between the lookup and the call stopped this scheduler,
+        // which grants 0 Hz; that is the device going away, so no_device.
+        guard self.scheduler(for: handle) === scheduler else { return nil }
+        return granted
     }
 
     func unsubscribePolls(session: LinkSessionID, slots: [Int]) {
@@ -725,13 +778,15 @@ final class LinkHub {
         if isLegacy(handle: handle) { return .unsupported }
         guard let router = router(for: handle) else { return .noDevice }
         guard router.acquireLock(session: session, timeout: timeout) else { return .locked }
-        registry.setLockHolder(handle: handle, session: session)
+        publishLockHolder(of: router, handle: handle)
+        // Detached in the meantime: the lock went with the router.
+        guard self.router(for: handle) === router else { return .noDevice }
         // The router lets a lock lapse silently; check back after the
         // deadline so device.changed stops naming a holder that has gone.
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout + 0.05) {
             [weak self, weak router] in
-            guard let self, let router, self.currentRouter === router else { return }
-            self.registry.setLockHolder(handle: handle, session: router.currentLockHolder)
+            guard let self, let router else { return }
+            self.publishLockHolder(of: router, handle: handle)
         }
         return .ok
     }
@@ -742,8 +797,21 @@ final class LinkHub {
         if isLegacy(handle: handle) { return .unsupported }
         guard let router = router(for: handle) else { return .noDevice }
         router.releaseLock(session: session)
-        registry.setLockHolder(handle: handle, session: router.currentLockHolder)
+        publishLockHolder(of: router, handle: handle)
         return .ok
+    }
+
+    /// Mirror `router`'s lock holder into the registry's `locked_by`.  A detach
+    /// that lands between the router call and this write has already marked
+    /// the entry offline with no holder; the write would put one back, so if
+    /// `router` is no longer the device at `handle`, write what the current
+    /// one (if any) has instead.
+    private func publishLockHolder(of router: CommandRouter, handle: UInt8) {
+        registry.setLockHolder(handle: handle, session: router.currentLockHolder)
+        let current = self.router(for: handle)
+        if current !== router {
+            registry.setLockHolder(handle: handle, session: current?.currentLockHolder)
+        }
     }
 
     /// The local UI's lock, always on the attached device.
@@ -764,13 +832,13 @@ final class LinkHub {
     /// They start again at each attach.
     func deviceStats() -> [LinkHubDeviceStats] {
         deviceLock.lock()
-        let router = self.router, handle = attachedHandle
+        let router = self.router, handle = attachedHandle, baseline = droppedAtAttach
         deviceLock.unlock()
         guard let router else { return [] }
         let s = router.stats
         return [LinkHubDeviceStats(handle: Int(handle), cmds: s.commands, errors: s.errors,
                                    avgRttMs: s.executed > 0 ? s.totalExecTime / Double(s.executed) * 1000 : 0,
-                                   notifyDropped: relay.droppedCount)]
+                                   notifyDropped: relay.droppedCount - baseline)]
     }
 
     // MARK: - Fan-out helpers

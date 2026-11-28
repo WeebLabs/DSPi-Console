@@ -170,18 +170,19 @@ final class LinkHubIntegrationTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         hub.attachDevice(LinkFakeDevice())
         let transport = HubTransport(hub: hub, usb: usb)
-        var seen: LinkNotification?
+        // The fanout may call back off the main thread, so the box is locked.
+        let seen = LinkLockedBox<LinkNotification>()
         let token = transport.addNotificationObserver { n in
-            if n.eventID == 0x03 { seen = n }
+            if n.eventID == 0x03 { seen.add(n) }
         }
         let note = LinkNotification(packet: makeParamChangedPacket(source: 5), origin: 0, receivedAt: Date())
         let deadline = Date().addingTimeInterval(5)
-        while seen == nil && Date() < deadline {
+        while seen.all.isEmpty && Date() < deadline {
             for _ in 0..<200 { hub.ingest(note) }
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
-        XCTAssertNotNil(seen, "a dropped episode ends in one RESYNC, seen as BULK_INVALIDATED")
-        XCTAssertEqual(seen?.origin, 0)
+        XCTAssertFalse(seen.all.isEmpty, "a dropped episode ends in one RESYNC, seen as BULK_INVALIDATED")
+        XCTAssertEqual(seen.all.first?.origin, 0)
         token.cancel()
     }
 

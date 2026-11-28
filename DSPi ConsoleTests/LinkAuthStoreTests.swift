@@ -400,4 +400,23 @@ final class LinkAuthStoreTests: XCTestCase {
         store.authMode = .none
         XCTAssertEqual(seen, [.pin, .none])
     }
+
+    /// Spec 6.2, 7.12: every mode change revokes every token, quietly: the
+    /// hub acts on the mode change, not on per-client revocations.
+    func testAuthModeChangeRevokesEveryToken() throws {
+        let store = makeStore()
+        store.authMode = .pin
+        let first = try pairSucceeding(store, name: "A")
+        try pairSucceeding(store, name: "B", address: "192.168.1.11")
+        var revoked: [Int] = []
+        store.onClientRevoked = { revoked.append($0) }
+
+        store.authMode = .pin                       // no change, nothing revoked
+        XCTAssertEqual(store.clients.count, 2)
+        store.authMode = .none
+        XCTAssertTrue(store.clients.isEmpty)
+        XCTAssertEqual(error(store.authenticate(token: first.token, from: "192.168.1.10")), .unknownToken)
+        XCTAssertTrue(revoked.isEmpty, "no per-client callback")
+        XCTAssertTrue(makeStore().clients.isEmpty, "and it is persisted")
+    }
 }

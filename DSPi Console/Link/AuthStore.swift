@@ -167,14 +167,18 @@ final class LinkAuthStore {
             lock.lock()
             let changed = state.authMode != newValue
             state.authMode = newValue
+            // Spec 6.2, 7.12: every change revokes every token.  Silently, not
+            // through onClientRevoked: what happens to live sessions depends
+            // on the new mode, and onAuthModeChanged decides it.
+            if changed { state.clients.removeAll() }
             saveLocked()
             lock.unlock()
             if changed { onAuthModeChanged?(newValue) }
         }
     }
 
-    /// Fired after the mode changes, outside the lock, so the hub can bring
-    /// its live sessions into line with the new mode.
+    /// Fired after the mode changes (and every token is revoked), outside the
+    /// lock, so the hub can bring its live sessions into line with it.
     var onAuthModeChanged: ((LinkAuthMode) -> Void)?
 
     // MARK: - Pairing window

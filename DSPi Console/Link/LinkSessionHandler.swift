@@ -129,10 +129,13 @@ final class LinkSessionHandler {
     private var closedForFlooding = false
 
     /// Unanswered commands a connection may have before it is closed with
-    /// 1013.  An honest client keeps max_inflight (8) outstanding; past that
-    /// every extra one is answered RATE_LIMITED, but those answers queue
-    /// behind the slow one, so a client that ignores them grows this.
-    static let maxHeldReplies = 256
+    /// 1013.  It counts replies already decided (RATE_LIMITED and the like)
+    /// that wait behind a slow command, not only router work, so it is set
+    /// far above max_inflight: a client without an in-flight limiter (older
+    /// Consoles) streaming an import through a 5 s bulk timeout must survive.
+    /// Each held reply is a few bytes, so 4096 bounds memory to well under
+    /// 1 MB while still stopping a client that never waits.
+    static let maxHeldReplies = 4096
 
     /// Take the next reply slot, or nil once the client has outrun the hub.
     private func reserveReply() -> UInt64? {
@@ -196,9 +199,12 @@ final class LinkSessionHandler {
         send(.helloHub(reply))
         // Open access: every connection is an admin session and the auth step
         // is skipped (spec 5, 6.1).  A client that wants its session id may
-        // still send auth.pair and gets the usual ok.
-        if auth.authMode == .none, session == nil {
-            openSession(cid: nil, role: .admin, reply: nil, token: nil)
+        // still send auth.pair and gets the usual ok.  Under the gate, so a
+        // switch to pairing cannot miss the tokenless session opened here.
+        hub.withAuthModeGate { mode in
+            if mode == .none, session == nil {
+                openSession(cid: nil, role: .admin, reply: nil, token: nil)
+            }
         }
     }
 
@@ -223,8 +229,26 @@ final class LinkSessionHandler {
 
     // MARK: - Auth
 
+    // Both auth paths read the mode and open or elevate the session under the
+    // hub's auth-mode gate: a mode switch on the main thread then either sees
+    // the result or is seen by it, never neither (spec 7.12).
+
     private func handleAuthToken(_ m: LinkAuthToken) {
-        if auth.authMode == .none { return confirmOpenAccess(reply: m.id) }
+        hub.withAuthModeGate { mode in authenticate(m, mode: mode) }
+        closeReplacedSession()
+    }
+
+    /// The session a re-authentication replaced, closed once the gate is free.
+    private var replacedSession: LinkHubSession?
+
+    private func closeReplacedSession() {
+        guard let old = replacedSession else { return }
+        replacedSession = nil
+        hub.closeSession(old.id)
+    }
+
+    private func authenticate(_ m: LinkAuthToken, mode: LinkAuthMode) {
+        if mode == .none { return confirmOpenAccess(reply: m.id) }
         switch auth.authenticate(token: m.token, from: peer) {
         case .success(let client):
             // The same client again keeps its session, polls and lock included.
@@ -238,7 +262,12 @@ final class LinkSessionHandler {
     }
 
     private func handleAuthPair(_ m: LinkAuthPair) {
-        if auth.authMode == .none { return confirmOpenAccess(reply: m.id) }
+        hub.withAuthModeGate { mode in pair(m, mode: mode) }
+        closeReplacedSession()
+    }
+
+    private func pair(_ m: LinkAuthPair, mode: LinkAuthMode) {
+        if mode == .none { return confirmOpenAccess(reply: m.id) }
         switch auth.pair(pin: m.pin, clientName: m.name,
                          requestedRole: m.role ?? .control, from: peer) {
         case .success(let result):
@@ -262,11 +291,12 @@ final class LinkSessionHandler {
 
     /// Open the hub session this connection will drive.  A second successful
     /// authentication as another client closes the first session, so its
-    /// subscriptions, locks and callbacks do not outlive it.  `reply` is the
-    /// request id to answer with an ok, or nil when the session opens silently
-    /// (open access on hello).
+    /// subscriptions, locks and callbacks do not outlive it; that close waits
+    /// for `closeReplacedSession`, outside the auth-mode gate, since releasing
+    /// polls can wait on a device read.  `reply` is the request id to answer
+    /// with an ok, or nil when the session opens silently (open access on hello).
     private func openSession(cid: Int?, role: LinkRole, reply: Int?, token: String?) {
-        if let old = session { hub.closeSession(old.id) }
+        if let old = session { replacedSession = old }
         let s = hub.openSession(role: role, clientID: cid)
         self.session = s
         wireSessionCallbacks(s)
@@ -472,7 +502,7 @@ final class LinkSessionHandler {
 
     private func handleHubStats(_ m: LinkHubStatsRequest) {
         guard role == .admin else { return emit(err(m.id, LinkErrorCode.denied)) }
-        sendOk(id: m.id, body: LinkHubStatsBody(sessions: hub.sessionCount, uptimeS: Int(hub.uptime),
+        sendOk(id: m.id, body: LinkHubStatsBody(sessions: hub.remoteSessionCount, uptimeS: Int(hub.uptime),
                                                 devices: hub.deviceStats()))
     }
 
