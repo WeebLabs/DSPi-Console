@@ -47,6 +47,17 @@ final class LinkHubSession {
     var onPollError: ((LinkPollError) -> Void)?
     var onDeviceEvent: ((DeviceRegistryEvent) -> Void)?
 
+    /// POLL frame `tag`: a per-session sequence wrapping at 16 bits, like the
+    /// NOTIFY tag (spec 8.4).
+    private var pollTag: UInt16 = 0
+    private let pollTagLock = NSLock()
+    func nextPollTag() -> UInt16 {
+        pollTagLock.lock(); defer { pollTagLock.unlock() }
+        let tag = pollTag
+        pollTag &+= 1
+        return tag
+    }
+
     init(id: LinkSessionID, role: LinkRole, clientID: Int? = nil) {
         self.id = id
         self.storedRole = role
@@ -61,7 +72,7 @@ final class LinkHub {
 
     private let usb: USBDevice
     private let snapshot = SnapshotCache()
-    private let relay = NotifyRelay()
+    private let relay: NotifyRelay
 
     /// The attached device and its machinery.  Written only through
     /// attachDevice/detachDevice under `deviceLock`; read from any thread.
@@ -92,6 +103,9 @@ final class LinkHub {
     private var notifyCancellable: AnyCancellable?
     private var cancellables = Set<AnyCancellable>()
 
+    /// For `hub.stats` uptime_s.
+    private let startedAt = Date()
+
     /// Handle of the attached device, or 0 when none is attached.  Clients
     /// and the local transport address commands to this.
     var currentHandle: UInt8 {
@@ -109,8 +123,15 @@ final class LinkHub {
     /// DNS-SD TXT record (device count / serials) without polling.
     var onRegistryChange: (() -> Void)?
 
+    /// The devices currently shared (spec 3.1 `n` and `d`, the info endpoint's
+    /// `devices`): online ones only.  A device inside its offline grace is not
+    /// reachable, and a listed legacy board takes no command.
+    var sharedDevices: [RegisteredDevice] {
+        registry.devices.filter { $0.state != .offline && !isLegacy(handle: $0.handle) }
+    }
+
     /// Serials of the devices currently shared, for the advertisement.
-    var sharedDeviceSerials: [String] { registry.devices.map { $0.info.serial } }
+    var sharedDeviceSerials: [String] { sharedDevices.map { $0.info.serial } }
 
     /// Number of open sessions, for hub stats and the settings status line.
     var sessionCount: Int {
@@ -118,12 +139,21 @@ final class LinkHub {
         return sessions.count
     }
 
+    /// Paired clients with a live session, for `auth.list` `online`.
+    var onlineClientIDs: Set<Int> {
+        sessionLock.lock(); defer { sessionLock.unlock() }
+        return Set(sessions.values.compactMap { $0.clientID })
+    }
+
+    /// `notifyQueueDepth` is each session's notification backlog before the
+    /// oldest frames drop; tests shrink it to force a drop.
     init(usb: USBDevice, policy: LinkPolicy, auth: LinkAuthStore,
-         registry: DeviceRegistry = DeviceRegistry()) {
+         registry: DeviceRegistry = DeviceRegistry(), notifyQueueDepth: Int = 256) {
         self.usb = usb
         self.policy = policy
         self.auth = auth
         self.registry = registry
+        self.relay = NotifyRelay(capacity: notifyQueueDepth)
 
         registry.onEvent = { [weak self] event in self?.broadcastDeviceEvent(event) }
 
@@ -131,6 +161,7 @@ final class LinkHub {
         // once.  The router reads the session's role on every command.
         auth.onClientRevoked = { [weak self] cid in self?.closeSessions(forClient: cid) }
         auth.onClientRoleChanged = { [weak self] cid, role in self?.setRole(forClient: cid, role) }
+        auth.onAuthModeChanged = { [weak self] mode in self?.authModeChanged(to: mode) }
 
         notifyCancellable = usb.addNotificationObserver { [weak self] note in
             self?.ingest(note)
@@ -184,6 +215,10 @@ final class LinkHub {
     /// all, the same patience fetchAll(afterConnect:) has for a board that is
     /// still booting after re-enumeration.  Internal so tests can shorten it.
     var identityRetryDelays: [TimeInterval] = [0, 0.1, 0.2, 0.4, 0.8, 1.0]
+
+    /// Pauses before each retry of a failed warm snapshot read.  Internal so
+    /// tests can shorten it.
+    var snapshotRetryDelays: [TimeInterval] = [0.5, 1, 2, 4, 8]
 
     /// The USB connection changed.  `generation` identifies the open; a switch
     /// between boards is a new generation with no `false` in between.  Internal
@@ -254,9 +289,11 @@ final class LinkHub {
     /// tests can attach a fake device without USB.
     func attachDevice(_ device: HubDevice) {
         // A switch replaces the device: the old one goes offline (its handle
-        // survives the grace window) and every session gets a resync.
+        // survives the grace window).
         if self.device != nil { detachDevice() }
 
+        // Known before this attach: it is coming back, so clients re-read it.
+        let returning = registry.device(serial: device.info.serial) != nil
         let registered = registry.deviceOnline(device.info)
         let router = CommandRouter(handle: registered.handle, device: device, policy: policy)
         let scheduler = PollScheduler(device: device, policy: policy)
@@ -278,6 +315,13 @@ final class LinkHub {
 
         attachedSubject.send(true)
         warmSnapshot()
+        // Spec 8.6 reason 1, sent when the device is back.  The local UI is
+        // left out: it re-reads everything on the attach itself.
+        if returning {
+            relay.resyncAll(handle: registered.handle,
+                            reason: LinkResyncFrame.Reason.deviceReattached.rawValue,
+                            excluding: [Self.localSessionID])
+        }
         // An accepted write retires the stored entry at once, so adoption runs
         // at most once even if the confirming notify is lost.
         if let name = registry.adoptionName(for: device.info) {
@@ -288,13 +332,13 @@ final class LinkHub {
         }
     }
 
-    /// Detach the current device.  A no-op when nothing is attached, so a
-    /// stray disconnect does not send every session a resync for nothing.
+    /// Detach the current device.  A no-op when nothing is attached.  Sends
+    /// no RESYNC: the client learns of the loss from device.changed and
+    /// re-reads when the device returns.
     func detachDevice() {
         deviceLock.lock()
         guard device != nil else { deviceLock.unlock(); return }
         let serial = device?.info.serial
-        let handle = attachedHandle
         scheduler?.stop()
         scheduler = nil
         // Queued commands answer NO_DEVICE; a local GET blocked on one of them
@@ -308,7 +352,6 @@ final class LinkHub {
         if let serial = serial { registry.deviceOffline(serial: serial) }
         snapshot.invalidate()
         attachedSubject.send(false)
-        relay.resyncAll(handle: handle, reason: 1)
     }
 
     private var currentRouter: CommandRouter? {
@@ -321,11 +364,35 @@ final class LinkHub {
         return scheduler
     }
 
+    /// The router of the device at `handle`, or nil when that handle is not
+    /// the attached device (unknown, offline, or a listed legacy board).
+    private func router(for handle: UInt8) -> CommandRouter? {
+        deviceLock.lock(); defer { deviceLock.unlock() }
+        return device != nil && attachedHandle == handle ? router : nil
+    }
+
+    private func scheduler(for handle: UInt8) -> PollScheduler? {
+        deviceLock.lock(); defer { deviceLock.unlock() }
+        return device != nil && attachedHandle == handle ? scheduler : nil
+    }
+
+    /// The attached device's handle, or nil when none is attached.
+    private var attachedDeviceHandle: UInt8? {
+        deviceLock.lock(); defer { deviceLock.unlock() }
+        return device != nil ? attachedHandle : nil
+    }
+
     // MARK: - Notifications
 
     /// Take one notification from the device: attribute it, patch the cache,
     /// fan it out.  Internal so tests can feed packets without USB.
     func ingest(_ note: LinkNotification) {
+        // Only the attached device's packets have a handle to carry.  One that
+        // arrives while a board is still being probed, or from a legacy board
+        // the hub never attaches, would be published under a handle that is
+        // 0 or belongs to another (offline) device, so it is dropped.
+        guard let handle = attachedDeviceHandle else { return }
+
         // The USB reader marks a packet as host-written; only the hub knows
         // which session that host write belonged to.
         let origin: LinkSessionID = note.isHostSourced
@@ -343,7 +410,7 @@ final class LinkHub {
         } else {
             snapshot.applyParamChange(packet: note.packet)
         }
-        relay.publish(handle: currentHandle, notification: attributed)
+        relay.publish(handle: handle, notification: attributed)
     }
 
     private func noteBoardName(_ packet: Data) {
@@ -400,20 +467,39 @@ final class LinkHub {
 
     // MARK: - Snapshot
 
+    private static func bulkRead(handle: UInt8) -> LinkCmdRequest {
+        LinkCmdRequest(tag: 0, handle: handle, direction: .get,
+                       bRequest: VC.STORE.ALL_PARAMS.number, wValue: 0,
+                       wIndex: VC.STORE.ALL_PARAMS.usbIndex,
+                       wLength: BULK_PARAMS_SIZE)
+    }
+
     /// Read the bulk blob through the router as the hub's internal session, so
     /// it takes its turn in the device's order and respects locks like any
-    /// other command, and store it in the cache.
-    private func warmSnapshot() {
-        guard let router = currentRouter else { return }
-        let req = LinkCmdRequest(tag: 0, handle: currentHandle, direction: .get,
-                                 bRequest: VC.STORE.ALL_PARAMS.number, wValue: 0,
-                                 wIndex: VC.STORE.ALL_PARAMS.usbIndex,
-                                 wLength: BULK_PARAMS_SIZE)
+    /// other command, and store it in the cache.  A failed read (busy, locked,
+    /// a timeout) is retried with backoff while the same device stays attached.
+    private func warmSnapshot(attempt: Int = 0) {
+        deviceLock.lock()
+        let router = self.router, handle = attachedHandle
+        deviceLock.unlock()
+        guard let router else { return }
+        let epoch = snapshot.epoch
         let internalSession = RouterSession(id: Self.internalSessionID, role: .admin,
                                             exemptFromInflightCap: true)
-        router.submit(req, session: internalSession) { [weak self] result in
-            guard result.response.status == .ok, !result.response.payload.isEmpty else { return }
-            self?.snapshot.setBulk(result.response.payload)
+        router.submit(Self.bulkRead(handle: handle), session: internalSession) { [weak self, weak router] result in
+            guard let self else { return }
+            let response = result.response
+            if response.status == .ok, !response.payload.isEmpty {
+                self.snapshot.setBulk(response.payload, ifEpoch: epoch)
+                return
+            }
+            // NO_DEVICE means the board is gone; its successor warms itself.
+            guard response.status != .noDevice, attempt < self.snapshotRetryDelays.count else { return }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + self.snapshotRetryDelays[attempt]) {
+                [weak self, weak router] in
+                guard let self, let router, self.currentRouter === router, !self.snapshot.hasBulk else { return }
+                self.warmSnapshot(attempt: attempt + 1)
+            }
         }
     }
 
@@ -426,6 +512,30 @@ final class LinkHub {
     }
 
     func currentSnapshot() -> DeviceSnapshot? { snapshot.snapshot() }
+
+    /// `device.snapshot` (spec 7.5) for `handle`.  A warm cache answers at
+    /// once.  A cold one (a BULK_INVALIDATED whose re-read has not landed, or a
+    /// warm read that failed) is read on demand, as the requesting session so
+    /// its role and the device's lock apply as to any command.  The completion
+    /// runs on an arbitrary queue.
+    func snapshot(handle: UInt8, for sessionID: LinkSessionID,
+                  completion: @escaping (Result<DeviceSnapshot, LinkStatus>) -> Void) {
+        if isLegacy(handle: handle) { return completion(.failure(.unsupported)) }
+        guard let session = session(sessionID), let router = router(for: handle) else {
+            return completion(.failure(.noDevice))
+        }
+        if let cached = snapshot.snapshot() { return completion(.success(cached)) }
+        let epoch = snapshot.epoch
+        router.submit(Self.bulkRead(handle: handle), session: routerSession(session)) { [weak self] result in
+            let response = result.response
+            guard response.status == .ok, let first = response.payload.first else {
+                return completion(.failure(response.status == .ok ? .error : response.status))
+            }
+            self?.snapshot.setBulk(response.payload, ifEpoch: epoch)
+            completion(.success(DeviceSnapshot(wireVersion: Int(first), bulk: response.payload,
+                                               status: nil, updatedAt: Date())))
+        }
+    }
 
     // MARK: - Sessions
 
@@ -471,8 +581,13 @@ final class LinkHub {
         closing?.onClosedByHub = nil
         relay.removeSession(id)
         currentScheduler?.unsubscribeAll(session: id)
-        currentRouter?.sessionDidClose(id)
-        registry.setLockHolder(handle: currentHandle, session: currentRouter?.currentLockHolder)
+        deviceLock.lock()
+        let router = self.router, handle = attachedHandle
+        deviceLock.unlock()
+        if let router {
+            router.sessionDidClose(id)
+            registry.setLockHolder(handle: handle, session: router.currentLockHolder)
+        }
     }
 
     /// Close every session that authenticated as this client, telling each
@@ -481,10 +596,33 @@ final class LinkHub {
         sessionLock.lock()
         let victims = sessions.values.filter { $0.clientID == cid }
         sessionLock.unlock()
+        closeByHub(victims)
+    }
+
+    private func closeByHub(_ victims: [LinkHubSession]) {
         for s in victims {
             let tellTransport = s.onClosedByHub   // closeSession clears it
             closeSession(s.id)
             tellTransport?()
+        }
+    }
+
+    /// The local auth mode changed.  Requiring pairing closes every open-access
+    /// session (no client id, so no token) with 4002 and returns paired ones to
+    /// their stored role; open access makes every session admin (spec 7.12).
+    func authModeChanged(to mode: LinkAuthMode) {
+        sessionLock.lock()
+        let remote = sessions.values.filter { $0.id != Self.localSessionID && $0.id != Self.internalSessionID }
+        sessionLock.unlock()
+        switch mode {
+        case .none:
+            for s in remote { s.role = .admin }
+        case .pin:
+            let roles = Dictionary(auth.clients.map { ($0.id, $0.role) }, uniquingKeysWith: { a, _ in a })
+            for s in remote {
+                if let cid = s.clientID, let role = roles[cid] { s.role = role }
+            }
+            closeByHub(remote.filter { $0.clientID == nil })
         }
     }
 
@@ -501,6 +639,11 @@ final class LinkHub {
         return sessions[id]
     }
 
+    private func routerSession(_ session: LinkHubSession) -> RouterSession {
+        RouterSession(id: session.id, role: session.role,
+                      exemptFromInflightCap: session.id == Self.localSessionID)
+    }
+
     // MARK: - Command submission
 
     /// Submit one command on behalf of a session.  The completion runs on an
@@ -513,14 +656,10 @@ final class LinkHub {
         if isLegacy(handle: request.handle) {
             return completion(LinkCmdResponse(tag: request.tag, status: .unsupported))
         }
-        guard let session = session(sessionID),
-              request.handle == currentHandle,
-              let router = currentRouter else {
+        guard let session = session(sessionID), let router = router(for: request.handle) else {
             return completion(LinkCmdResponse(tag: request.tag, status: .noDevice))
         }
-        let routerSession = RouterSession(id: session.id, role: session.role,
-                                          exemptFromInflightCap: session.id == Self.localSessionID)
-        router.submit(request, session: routerSession) { result in
+        router.submit(request, session: routerSession(session)) { result in
             completion(result.response)
         }
     }
@@ -545,6 +684,9 @@ final class LinkHub {
         legacyHandleStore = registered.handle
         legacySerial = info.serial
         legacyLock.unlock()
+        // The registry event above fired before the handle was known to be
+        // legacy; tell the advertiser again now that it is left out.
+        onRegistryChange?()
     }
 
     /// Main queue.
@@ -559,12 +701,16 @@ final class LinkHub {
 
     // MARK: - Polls and locks
 
-    func subscribePolls(session: LinkSessionID,
+    /// Subscribe a session's polls on one device (`handle`, or the handle the
+    /// polls name).  nil when the session is unknown or the handle is not the
+    /// attached device's, which the client hears as `no_device` (spec 7.6).
+    func subscribePolls(session: LinkSessionID, handle: UInt8? = nil,
                         requests: [(slot: Int, spec: PollScheduler.PollSpec, hz: Double)])
-        -> [(slot: Int, grantedHz: Double)] {
-        guard let s = self.session(session), let scheduler = currentScheduler else {
-            return requests.map { ($0.slot, 0) }
-        }
+        -> [(slot: Int, grantedHz: Double)]? {
+        guard let s = self.session(session),
+              let handle = handle ?? requests.first?.spec.handle ?? attachedDeviceHandle,
+              requests.allSatisfy({ $0.spec.handle == handle }),
+              let scheduler = scheduler(for: handle) else { return nil }
         return scheduler.subscribe(session: session, role: s.role, requests: requests)
     }
 
@@ -572,24 +718,66 @@ final class LinkHub {
         currentScheduler?.unsubscribe(session: session, slots: slots)
     }
 
+    /// `lock.acquire` on `handle`: OK, LOCKED while another session holds it,
+    /// NO_DEVICE when the handle is not the attached device, UNSUPPORTED for a
+    /// listed legacy board.
+    func acquireLock(session: LinkSessionID, handle: UInt8, timeout: TimeInterval) -> LinkStatus {
+        if isLegacy(handle: handle) { return .unsupported }
+        guard let router = router(for: handle) else { return .noDevice }
+        guard router.acquireLock(session: session, timeout: timeout) else { return .locked }
+        registry.setLockHolder(handle: handle, session: session)
+        // The router lets a lock lapse silently; check back after the
+        // deadline so device.changed stops naming a holder that has gone.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout + 0.05) {
+            [weak self, weak router] in
+            guard let self, let router, self.currentRouter === router else { return }
+            self.registry.setLockHolder(handle: handle, session: router.currentLockHolder)
+        }
+        return .ok
+    }
+
+    /// `lock.release` on `handle`; a no-op unless this session holds it.
+    @discardableResult
+    func releaseLock(session: LinkSessionID, handle: UInt8) -> LinkStatus {
+        if isLegacy(handle: handle) { return .unsupported }
+        guard let router = router(for: handle) else { return .noDevice }
+        router.releaseLock(session: session)
+        registry.setLockHolder(handle: handle, session: router.currentLockHolder)
+        return .ok
+    }
+
+    /// The local UI's lock, always on the attached device.
     @discardableResult
     func acquireLock(session: LinkSessionID, timeout: TimeInterval) -> Bool {
-        guard let router = currentRouter else { return false }
-        let ok = router.acquireLock(session: session, timeout: timeout)
-        if ok { registry.setLockHolder(handle: currentHandle, session: session) }
-        return ok
+        acquireLock(session: session, handle: currentHandle, timeout: timeout) == .ok
     }
 
     func releaseLock(session: LinkSessionID) {
-        currentRouter?.releaseLock(session: session)
-        registry.setLockHolder(handle: currentHandle, session: currentRouter?.currentLockHolder)
+        releaseLock(session: session, handle: currentHandle)
+    }
+
+    // MARK: - Stats
+
+    var uptime: TimeInterval { Date().timeIntervalSince(startedAt) }
+
+    /// `hub.stats` per-device counters (spec 7.9) for the attached device.
+    /// They start again at each attach.
+    func deviceStats() -> [LinkHubDeviceStats] {
+        deviceLock.lock()
+        let router = self.router, handle = attachedHandle
+        deviceLock.unlock()
+        guard let router else { return [] }
+        let s = router.stats
+        return [LinkHubDeviceStats(handle: Int(handle), cmds: s.commands, errors: s.errors,
+                                   avgRttMs: s.executed > 0 ? s.totalExecTime / Double(s.executed) * 1000 : 0,
+                                   notifyDropped: relay.droppedCount)]
     }
 
     // MARK: - Fan-out helpers
 
     private func deliverPoll(session: LinkSessionID, slot: Int, handle: UInt8, payload: Data) {
         guard let s = self.session(session) else { return }
-        s.onPoll?(LinkPollFrame(tag: 0, handle: handle, slot: UInt8(slot), payload: payload))
+        s.onPoll?(LinkPollFrame(tag: s.nextPollTag(), handle: handle, slot: UInt8(slot), payload: payload))
     }
 
     private func deliverPollError(session: LinkSessionID, slot: Int, handle: UInt8, status: LinkStatus) {

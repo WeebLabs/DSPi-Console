@@ -82,10 +82,18 @@ final class LinkServiceTests: XCTestCase {
     private final class FakeAdvertiser: LinkAdvertising {
         var registeredNames: [String] = []
         var txtAuth: [String] = []
+        var deviceCounts: [Int] = []
+        var serials: [[String]] = []
         func start(name: String, port: Int, ad: LinkAdvertisement) { registeredNames.append(name) }
-        func updateTXT(_ ad: LinkAdvertisement) { txtAuth.append(ad.auth) }
+        func updateTXT(_ ad: LinkAdvertisement) {
+            txtAuth.append(ad.auth)
+            deviceCounts.append(ad.deviceCount)
+            serials.append(ad.serials)
+        }
         func stop() {}
     }
+
+    private var lastHub: LinkHub?
 
     private func makeAdvertisedService() -> (LinkService, LinkAuthStore, FakeAdvertiser) {
         let usb = USBDevice(startMonitoring: false)
@@ -100,7 +108,25 @@ final class LinkServiceTests: XCTestCase {
                                   discovery: advertiser)
         service.port = 0
         service.start()
+        lastHub = hub
         return (service, auth, advertiser)
+    }
+
+    /// Spec 3.1: `n` and `d` count the devices shared now; one that dropped
+    /// and is waiting out its grace is not shared.
+    func testAdvertisementCountsOnlyOnlineDevices() throws {
+        let (service, _, advertiser) = makeAdvertisedService()
+        defer { service.stop() }
+        let hub = try XCTUnwrap(lastHub)
+        hub.attachDevice(LinkFakeDevice(serial: "AAAA000000000001"))
+        let online = expectation(for: NSPredicate { _, _ in advertiser.deviceCounts.last == 1 }, evaluatedWith: nil)
+        wait(for: [online], timeout: 3)
+        XCTAssertEqual(advertiser.serials.last, ["AAAA000000000001"])
+        hub.detachDevice()
+        let offline = expectation(for: NSPredicate { _, _ in advertiser.deviceCounts.last == 0 }, evaluatedWith: nil)
+        wait(for: [offline], timeout: 3)
+        XCTAssertEqual(advertiser.serials.last, [])
+        XCTAssertEqual(hub.registry.devices.count, 1, "still listed within its grace")
     }
 
     /// hub.rename over Link sets the store from the event loop; the service

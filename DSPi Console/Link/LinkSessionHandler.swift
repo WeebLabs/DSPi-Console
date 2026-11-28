@@ -81,17 +81,23 @@ final class LinkSessionHandler {
         } catch LinkFrameError.unknownType(let type) {
             // Spec 8: an unknown request type (below 0x80) gets UNSUPPORTED
             // under its own tag, so the client is not left waiting on it.
-            if type < 0x80, data.count >= 4 {
-                let tag = UInt16(data[data.startIndex + 2]) | UInt16(data[data.startIndex + 3]) << 8
-                emitFrame(.cmdResponse(LinkCmdResponse(tag: tag, status: .unsupported)))
+            if type < 0x80, let tag = Self.tag(of: data), let slot = reserveReply() {
+                reply(slot, LinkCmdResponse(tag: tag, status: .unsupported))
             }
             return
         } catch {
-            return   // undecodable: drop (spec 10.4)
+            // A CMD whose header is readable but whose body is not gets
+            // BAD_FRAME under its tag (spec 8.1); anything else is dropped.
+            if data.first == LinkFrameType.cmdRequest.rawValue, let tag = Self.tag(of: data),
+               let slot = reserveReply() {
+                reply(slot, LinkCmdResponse(tag: tag, status: .badFrame))
+            }
+            return
         }
         switch frame {
         case .cmdRequest(let req):
-            handleCommand(req, session: session)
+            guard let slot = reserveReply() else { return }
+            handleCommand(req, session: session, slot: slot)
         case .fwData(let chunk):
             // fw.install is not implemented, so no transfer can be open.  The
             // spec has no "no transfer" status; UNSUPPORTED says the feature.
@@ -102,6 +108,56 @@ final class LinkSessionHandler {
     }
 
     private func emitFrame(_ frame: LinkFrame) { emit(.binary(frame.encode())) }
+
+    /// The header `tag` of a binary frame, when the header is all there.
+    private static func tag(of data: Data) -> UInt16? {
+        guard data.count >= 4 else { return nil }
+        return UInt16(data[data.startIndex + 2]) | UInt16(data[data.startIndex + 3]) << 8
+    }
+
+    // MARK: - Reply order
+
+    /// CMD replies leave in the order their requests arrived (spec 8.2),
+    /// whichever path answers them: a rejection decided at once must not
+    /// overtake an earlier command still queued for the device.  Completions
+    /// arrive on router queues, hence the lock; emitting under it keeps two
+    /// completing threads from reordering the flush.
+    private let replyLock = NSLock()
+    private var nextReplySlot: UInt64 = 0
+    private var nextReplyToSend: UInt64 = 0
+    private var heldReplies: [UInt64: LinkCmdResponse] = [:]
+    private var closedForFlooding = false
+
+    /// Unanswered commands a connection may have before it is closed with
+    /// 1013.  An honest client keeps max_inflight (8) outstanding; past that
+    /// every extra one is answered RATE_LIMITED, but those answers queue
+    /// behind the slow one, so a client that ignores them grows this.
+    static let maxHeldReplies = 256
+
+    /// Take the next reply slot, or nil once the client has outrun the hub.
+    private func reserveReply() -> UInt64? {
+        replyLock.lock()
+        if closedForFlooding { replyLock.unlock(); return nil }
+        if nextReplySlot - nextReplyToSend >= UInt64(Self.maxHeldReplies) {
+            closedForFlooding = true
+            replyLock.unlock()
+            emit(.close(1013))
+            return nil
+        }
+        let slot = nextReplySlot
+        nextReplySlot += 1
+        replyLock.unlock()
+        return slot
+    }
+
+    private func reply(_ slot: UInt64, _ response: LinkCmdResponse) {
+        replyLock.lock(); defer { replyLock.unlock() }
+        heldReplies[slot] = response
+        while let next = heldReplies.removeValue(forKey: nextReplyToSend) {
+            nextReplyToSend += 1
+            emit(.binary(LinkFrame.cmdResponse(next).encode()))
+        }
+    }
 
     /// The connection closed.  Release the hub session and its resources.
     func connectionClosed() {
@@ -168,8 +224,13 @@ final class LinkSessionHandler {
     // MARK: - Auth
 
     private func handleAuthToken(_ m: LinkAuthToken) {
+        if auth.authMode == .none { return confirmOpenAccess(reply: m.id) }
         switch auth.authenticate(token: m.token, from: peer) {
         case .success(let client):
+            // The same client again keeps its session, polls and lock included.
+            if let s = session, s.clientID == client.id {
+                return sendAuthOk(s, role: s.role, reply: m.id, token: nil)
+            }
             openSession(cid: client.id, role: client.role, reply: m.id, token: nil)
         case .failure(let e):
             emit(err(m.id, authErrorCode(e)))
@@ -177,10 +238,7 @@ final class LinkSessionHandler {
     }
 
     private func handleAuthPair(_ m: LinkAuthPair) {
-        // `none` mode: no PIN, every connection is admin (spec 6.1).
-        if auth.authMode == .none {
-            return openSession(cid: nil, role: .admin, reply: m.id, token: nil)
-        }
+        if auth.authMode == .none { return confirmOpenAccess(reply: m.id) }
         switch auth.pair(pin: m.pin, clientName: m.name,
                          requestedRole: m.role ?? .control, from: peer) {
         case .success(let result):
@@ -190,8 +248,20 @@ final class LinkSessionHandler {
         }
     }
 
+    /// `none` mode: every connection is admin and needs no PIN or token
+    /// (spec 6.1).  An auth message there is a courtesy for learning the
+    /// session id, so it answers with the session opened at hello, still
+    /// admin, rather than replacing it and dropping its polls and lock.
+    private func confirmOpenAccess(reply: Int) {
+        guard let s = session else {
+            return openSession(cid: nil, role: .admin, reply: reply, token: nil)
+        }
+        s.role = .admin
+        sendAuthOk(s, role: .admin, reply: reply, token: nil)
+    }
+
     /// Open the hub session this connection will drive.  A second successful
-    /// authentication on the same connection closes the first session, so its
+    /// authentication as another client closes the first session, so its
     /// subscriptions, locks and callbacks do not outlive it.  `reply` is the
     /// request id to answer with an ok, or nil when the session opens silently
     /// (open access on hello).
@@ -200,15 +270,17 @@ final class LinkSessionHandler {
         let s = hub.openSession(role: role, clientID: cid)
         self.session = s
         wireSessionCallbacks(s)
-        if let id = reply {
-            // 1.3: denied_ids carries command IDs; denied ([bRequest, dir]) is
-            // always empty, since a bRequest cannot name a paged command.
-            let descriptor = LinkPolicyDescriptor(
-                denied: [],
-                deniedIDs: policy.denied(for: role).map { [Int($0.id), Int($0.direction == .set ? 0 : 1)] })
-            let body = LinkAuthOkBody(session: Int(s.id), role: role, token: token, policy: descriptor)
-            sendOk(id: id, body: body)
-        }
+        if let id = reply { sendAuthOk(s, role: role, reply: id, token: token) }
+    }
+
+    private func sendAuthOk(_ s: LinkHubSession, role: LinkRole, reply id: Int, token: String?) {
+        // 1.3: denied_ids carries command IDs; denied ([bRequest, dir]) is
+        // always empty, since a bRequest cannot name a paged command.
+        let descriptor = LinkPolicyDescriptor(
+            denied: [],
+            deniedIDs: policy.denied(for: role).map { [Int($0.id), Int($0.direction == .set ? 0 : 1)] })
+        let body = LinkAuthOkBody(session: Int(s.id), role: role, token: token, policy: descriptor)
+        sendOk(id: id, body: body)
     }
 
     private func wireSessionCallbacks(_ s: LinkHubSession) {
@@ -231,12 +303,12 @@ final class LinkSessionHandler {
 
     // MARK: - Commands
 
-    private func handleCommand(_ req: LinkCmdRequest, session: LinkHubSession) {
+    private func handleCommand(_ req: LinkCmdRequest, session: LinkHubSession, slot: UInt64) {
         guard req.payload.count <= Self.maxPayload, req.wLength <= UInt16(Self.maxPayload) else {
-            return emit(.binary(LinkFrame.cmdResponse(LinkCmdResponse(tag: req.tag, status: .tooLarge)).encode()))
+            return reply(slot, LinkCmdResponse(tag: req.tag, status: .tooLarge))
         }
         hub.submit(req, from: session.id) { [weak self] response in
-            self?.emit(.binary(LinkFrame.cmdResponse(response).encode()))
+            self?.reply(slot, response)
         }
     }
 
@@ -248,14 +320,28 @@ final class LinkSessionHandler {
     }
 
     private func handleSnapshot(_ m: LinkDeviceSnapshotRequest) {
-        guard let snap = hub.currentSnapshot() else {
+        guard let session, let handle = Self.deviceHandle(m.handle) else {
             return emit(err(m.id, LinkErrorCode.noDevice))
         }
-        let ageMs = Int(Date().timeIntervalSince(snap.updatedAt) * 1000)
-        let body = LinkSnapshotBody(handle: m.handle, wireVersion: snap.wireVersion, ageMs: ageMs,
-                                    bulkB64: snap.bulk.base64EncodedString(),
-                                    statusB64: snap.status?.base64EncodedString())
-        sendOk(id: m.id, body: body)
+        hub.snapshot(handle: handle, for: session.id) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let snap):
+                let ageMs = max(0, Int(Date().timeIntervalSince(snap.updatedAt) * 1000))
+                let body = LinkSnapshotBody(handle: m.handle, wireVersion: snap.wireVersion, ageMs: ageMs,
+                                            bulkB64: snap.bulk.base64EncodedString(),
+                                            statusB64: snap.status?.base64EncodedString())
+                self.sendOk(id: m.id, body: body)
+            case .failure(let status):
+                self.emit(self.err(m.id, LinkHub.pollErrorCode(status)))
+            }
+        }
+    }
+
+    /// A handle from JSON as the byte binary frames carry, or nil when it is
+    /// outside that range and so names no device.
+    private static func deviceHandle(_ handle: Int) -> UInt8? {
+        (0...255).contains(handle) ? UInt8(handle) : nil
     }
 
     private func handleRename(_ m: LinkDeviceRename) {
@@ -287,20 +373,29 @@ final class LinkSessionHandler {
 
     private func handlePollSubscribe(_ m: LinkPollSubscribe) {
         guard let session = session else { return }
+        // Spec 7.6: `len` must not be 0 (a GET of nothing) and must fit a GET.
+        if let bad = m.polls.first(where: { $0.len <= 0 || $0.len > Self.maxPayload }) {
+            return emit(err(m.id, LinkErrorCode.badRequest, "slot \(bad.slot): len must be 1 to \(Self.maxPayload)"))
+        }
+        guard let handle = Self.deviceHandle(m.handle) else {
+            return emit(err(m.id, LinkErrorCode.noDevice))
+        }
         // A legacy board takes no paged command, polls included (spec 7.4).
-        guard !hub.isLegacy(handle: UInt8(truncatingIfNeeded: m.handle)) else {
+        guard !hub.isLegacy(handle: handle) else {
             return emit(err(m.id, LinkErrorCode.unsupported))
         }
         let requests = m.polls.map { p in
             (slot: p.slot,
-             spec: PollScheduler.PollSpec(handle: UInt8(truncatingIfNeeded: m.handle),
+             spec: PollScheduler.PollSpec(handle: handle,
                                           req: UInt8(truncatingIfNeeded: p.req),
                                           wValue: UInt16(truncatingIfNeeded: p.val),
                                           wIndex: UInt16(truncatingIfNeeded: p.idx),
-                                          len: UInt16(truncatingIfNeeded: p.len)),
+                                          len: UInt16(p.len)),
              hz: Double(p.hz))
         }
-        let granted = hub.subscribePolls(session: session.id, requests: requests)
+        guard let granted = hub.subscribePolls(session: session.id, handle: handle, requests: requests) else {
+            return emit(err(m.id, LinkErrorCode.noDevice))
+        }
         sendOk(id: m.id, body: LinkPollSubscribeBody(
             granted: granted.map { LinkPollGrant(slot: $0.slot, hz: Int($0.grantedHz.rounded())) }))
     }
@@ -326,26 +421,39 @@ final class LinkSessionHandler {
             return emit(err(m.id, LinkErrorCode.badRequest, "timeout_ms must not be negative"))
         }
         let granted = min(requested, Self.maxLockTimeoutMs)
-        if hub.acquireLock(session: session.id, timeout: Double(granted) / 1000.0) {
+        guard let handle = Self.deviceHandle(m.handle) else {
+            return emit(err(m.id, LinkErrorCode.noDevice))
+        }
+        let status = hub.acquireLock(session: session.id, handle: handle,
+                                     timeout: Double(granted) / 1000.0)
+        if status == .ok {
             sendOk(id: m.id, body: ["timeout_ms": .number(Double(granted))])
         } else {
-            emit(err(m.id, LinkErrorCode.locked))
+            emit(err(m.id, LinkHub.pollErrorCode(status)))
         }
     }
 
     private func handleLockRelease(_ m: LinkLockRelease) {
         guard let session = session else { return }
-        hub.releaseLock(session: session.id)
-        sendOk(id: m.id, body: [String: JSONValue]())
+        guard let handle = Self.deviceHandle(m.handle) else {
+            return emit(err(m.id, LinkErrorCode.noDevice))
+        }
+        let status = hub.releaseLock(session: session.id, handle: handle)
+        if status == .ok {
+            sendOk(id: m.id, body: [String: JSONValue]())
+        } else {
+            emit(err(m.id, LinkHub.pollErrorCode(status)))
+        }
     }
 
     // MARK: - Admin: client and hub management
 
     private func handleAuthList(_ m: LinkAuthList) {
         guard role == .admin else { return emit(err(m.id, LinkErrorCode.denied)) }
+        let online = hub.onlineClientIDs
         let clients = auth.clients.map {
             LinkAuthClient(cid: $0.id, name: $0.name, role: $0.role,
-                           created: $0.created, lastSeen: $0.lastSeen, online: nil)
+                           created: $0.created, lastSeen: $0.lastSeen, online: online.contains($0.id))
         }
         sendOk(id: m.id, body: LinkAuthListBody(clients: clients))
     }
@@ -364,7 +472,8 @@ final class LinkSessionHandler {
 
     private func handleHubStats(_ m: LinkHubStatsRequest) {
         guard role == .admin else { return emit(err(m.id, LinkErrorCode.denied)) }
-        sendOk(id: m.id, body: LinkHubStatsBody(sessions: nil, uptimeS: nil, devices: nil))
+        sendOk(id: m.id, body: LinkHubStatsBody(sessions: hub.sessionCount, uptimeS: Int(hub.uptime),
+                                                devices: hub.deviceStats()))
     }
 
     private func handleHubRename(_ m: LinkHubRename) {

@@ -158,17 +158,29 @@ final class LinkHubIntegrationTests: XCTestCase {
 
     // MARK: Defect 6: resync reaches the local UI
 
+    /// The local UI hears a RESYNC only when its relay queue dropped frames
+    /// (a reattach it sees through its own connect), so force a drop with a
+    /// one-frame queue.
     func testResyncArrivesAsBulkInvalidated() {
-        let (hub, usb) = makeHub()
+        let usb = USBDevice(startMonitoring: false)
+        let auth = LinkAuthStore(storeURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("hubint-\(UUID().uuidString).json"))
+        let hub = LinkHub(usb: usb, policy: LinkPolicy.bundled ?? LinkPolicy.empty, auth: auth,
+                          notifyQueueDepth: 1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         hub.attachDevice(LinkFakeDevice())
         let transport = HubTransport(hub: hub, usb: usb)
-        let got = expectation(description: "bulk invalidated")
         var seen: LinkNotification?
         let token = transport.addNotificationObserver { n in
-            if n.eventID == 0x03 { seen = n; got.fulfill() }
+            if n.eventID == 0x03 { seen = n }
         }
-        hub.detachDevice()   // sends RESYNC reason 1 to every session
-        wait(for: [got], timeout: 3)
+        let note = LinkNotification(packet: makeParamChangedPacket(source: 5), origin: 0, receivedAt: Date())
+        let deadline = Date().addingTimeInterval(5)
+        while seen == nil && Date() < deadline {
+            for _ in 0..<200 { hub.ingest(note) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertNotNil(seen, "a dropped episode ends in one RESYNC, seen as BULK_INVALIDATED")
         XCTAssertEqual(seen?.origin, 0)
         token.cancel()
     }

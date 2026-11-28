@@ -218,16 +218,27 @@ final class LinkSessionHandlerTests: XCTestCase {
 
     // MARK: - Locks over two handlers on one hub
 
-    func testLockFromOneSessionBlocksAnother() {
+    /// Spec 7.7: with no device there is nothing to lock, which is no_device,
+    /// not `locked`; nor is a handle other than the attached device's.
+    func testLockWithoutThatDeviceIsNoDevice() {
         let (hub, auth, policy) = makeStack()
-        // Give the hub a router by faking a connected device is not possible
-        // here, so this test asserts the no-router path answers locked=false
-        // path via the handler: without a device, lock.acquire returns locked.
         let sink = Sink()
         let h = authedAdmin(hub, auth, policy, sink)
         h.receiveText(text(.lockAcquire(LinkLockAcquire(id: 5, handle: 0, reason: "x", timeoutMs: 5000))))
-        // No device attached, so acquireLock returns false -> locked error.
-        XCTAssertEqual(sink.lastErr()?.code, "locked")
+        XCTAssertEqual(sink.lastErr()?.code, "no_device")
+        XCTAssertEqual(sink.lastErr()?.id, 5)
+
+        hub.attachDevice(LinkFakeDevice())
+        h.receiveText(text(.lockAcquire(LinkLockAcquire(id: 6, handle: 9, reason: "x", timeoutMs: 5000))))
+        XCTAssertEqual(sink.lastErr()?.code, "no_device")
+        XCTAssertEqual(sink.lastErr()?.id, 6)
+        h.receiveText(text(.lockRelease(LinkLockRelease(id: 7, handle: 9))))
+        XCTAssertEqual(sink.lastErr()?.code, "no_device")
+        XCTAssertEqual(sink.lastErr()?.id, 7)
+        h.receiveText(text(.lockAcquire(LinkLockAcquire(id: 8, handle: Int(hub.currentHandle),
+                                                        reason: "x", timeoutMs: 5000))))
+        XCTAssertEqual(sink.lastOk()?.id, 8)
+        hub.detachDevice()
     }
 
     // MARK: - Review round 2
@@ -405,5 +416,281 @@ final class LinkSessionHandlerTests: XCTestCase {
         let h = authedAdmin(hub, auth, policy, sink)
         h.receiveBinary(LinkFrame.fwData(LinkFwDataFrame(tag: 3, offset: 4096, data: Data([1, 2, 3]))).encode())
         XCTAssertEqual(lastFrame(sink), .fwDataAck(LinkFwDataAck(tag: 3, offset: 4096, status: .unsupported)))
+    }
+
+    // MARK: - BAD_FRAME (spec 8.1)
+
+    /// A CMD whose header carries a tag but whose body does not decode is
+    /// answered BAD_FRAME under that tag, not dropped.
+    func testMalformedCommandAnswersBadFrameWithItsTag() {
+        let (hub, auth, policy) = makeStack()
+        let sink = Sink()
+        let h = authedAdmin(hub, auth, policy, sink)
+        h.receiveBinary(Data([0x01, 0x00, 0x34, 0x12, 0x00]))                    // truncated body
+        XCTAssertEqual(lastFrame(sink), .cmdResponse(LinkCmdResponse(tag: 0x1234, status: .badFrame)))
+        h.receiveBinary(Data([0x01, 0x00, 0x35, 0x12, 0x00, 0x07, 0x10, 0x00,   // direction 7
+                              0x00, 0x00, 0x02, 0x09, 0x04, 0x00]))
+        XCTAssertEqual(lastFrame(sink), .cmdResponse(LinkCmdResponse(tag: 0x1235, status: .badFrame)))
+    }
+
+    // MARK: - Reply order (spec 8.2)
+
+    /// A handler whose output is safe to read while router queues write it.
+    private func lockedHandler(_ hub: LinkHub, _ auth: LinkAuthStore,
+                               _ policy: LinkPolicy) -> (LinkSessionHandler, LinkLockedBox<LinkOutbound>) {
+        let out = LinkLockedBox<LinkOutbound>()
+        let h = LinkSessionHandler(hub: hub, auth: auth, policy: policy, peer: "192.168.1.5") { out.add($0) }
+        return (h, out)
+    }
+
+    private func responses(_ out: LinkLockedBox<LinkOutbound>) -> [LinkCmdResponse] {
+        out.all.compactMap {
+            guard case .binary(let d) = $0, case .cmdResponse(let r)? = try? LinkFrame.decode(d) else { return nil }
+            return r
+        }
+    }
+
+    private func messages(_ out: LinkLockedBox<LinkOutbound>) -> [LinkMessage] {
+        out.all.compactMap { if case .text(let d) = $0 { return try? LinkMessage.decode(d) }; return nil }
+    }
+
+    /// A device whose meter read waits on `gate`, so a command can be held in
+    /// the router while others arrive behind it.
+    private func gatedDevice(_ gate: DispatchSemaphore) -> LinkFakeDevice {
+        let device = LinkFakeDevice()
+        device.responder = { req in
+            if req.commandID == VC.MEAS.LEVELS.id { gate.wait() }
+            return LinkCmdResponse(tag: req.tag, status: .ok,
+                                   payload: req.direction == .get ? Data([1]) : Data())
+        }
+        return device
+    }
+
+    private func levelsRequest(tag: UInt16, handle: UInt8, wLength: UInt16 = 41) -> Data {
+        LinkFrame.cmdRequest(LinkCmdRequest(tag: tag, handle: handle, direction: .get,
+                                            bRequest: VC.MEAS.LEVELS.number, wValue: 0,
+                                            wIndex: VC.MEAS.LEVELS.usbIndex, wLength: wLength)).encode()
+    }
+
+    /// Refusals decided at once (TOO_LARGE, NO_DEVICE, BAD_FRAME, the router's
+    /// own) wait for the session's earlier command still at the device.
+    func testRejectionsDoNotOvertakeAnEarlierQueuedCommand() {
+        let (hub, auth, policy) = makeStack()
+        let gate = DispatchSemaphore(value: 0)
+        hub.attachDevice(gatedDevice(gate))
+        auth.authMode = LinkAuthMode.none
+        let (h, out) = lockedHandler(hub, auth, policy)
+        h.receiveText(text(.helloClient(LinkHelloClient(client: LinkClientInfo(name: "Order")))))
+        let handle = hub.currentHandle
+
+        h.receiveBinary(levelsRequest(tag: 1, handle: handle))                   // held at the device
+        h.receiveBinary(levelsRequest(tag: 2, handle: handle, wLength: 9000))    // TOO_LARGE
+        h.receiveBinary(levelsRequest(tag: 3, handle: 9))                        // NO_DEVICE
+        h.receiveBinary(Data([0x01, 0x00, 0x04, 0x00, 0x00]))                   // BAD_FRAME
+        let other = hub.openSession(role: .control)
+        XCTAssertEqual(hub.acquireLock(session: other.id, handle: handle, timeout: 5), .ok)
+        h.receiveBinary(levelsRequest(tag: 5, handle: handle))                   // the router's LOCKED
+
+        Thread.sleep(forTimeInterval: 0.1)
+        XCTAssertTrue(responses(out).isEmpty, "nothing overtakes the read still at the device")
+        gate.signal()
+        XCTAssertTrue(linkWaitUntil(3) { responses(out).count == 5 })
+        XCTAssertEqual(responses(out).map { $0.tag }, [1, 2, 3, 4, 5])
+        XCTAssertEqual(responses(out).map { $0.status }, [.ok, .tooLarge, .noDevice, .badFrame, .locked])
+        hub.closeSession(other.id)
+        hub.detachDevice()
+    }
+
+    /// Spec 5: a client that keeps sending while its earlier commands are
+    /// unanswered is closed with 1013 once the hub has held too many replies.
+    func testClientThatOutrunsTheHubIsClosedWith1013() {
+        let (hub, auth, policy) = makeStack()
+        let gate = DispatchSemaphore(value: 0)
+        hub.attachDevice(gatedDevice(gate))
+        auth.authMode = LinkAuthMode.none
+        let (h, out) = lockedHandler(hub, auth, policy)
+        h.receiveText(text(.helloClient(LinkHelloClient(client: LinkClientInfo(name: "Flood")))))
+        let handle = hub.currentHandle
+
+        for tag in 0..<UInt16(LinkSessionHandler.maxHeldReplies + 20) {
+            h.receiveBinary(levelsRequest(tag: tag, handle: handle))
+        }
+        let closes = out.all.compactMap { o -> UInt16? in if case .close(let c) = o { return c }; return nil }
+        XCTAssertEqual(closes, [1013], "closed once, with 1013")
+        XCTAssertTrue(responses(out).isEmpty, "the held replies wait for the first")
+        for _ in 0..<16 { gate.signal() }
+        hub.detachDevice()
+    }
+
+    // MARK: - poll.subscribe (spec 7.6)
+
+    private func pollSubscribe(_ h: LinkSessionHandler, id: Int, handle: Int, len: Int = 41) {
+        let spec = LinkPollSpec(slot: 0, req: Int(VC.MEAS.LEVELS.number), val: 0,
+                                idx: Int(VC.MEAS.LEVELS.usbIndex), len: len, hz: 10)
+        h.receiveText(text(.pollSubscribe(LinkPollSubscribe(id: id, handle: handle, polls: [spec]))))
+    }
+
+    func testPollSubscribeChecksLengthAndHandle() {
+        let (hub, auth, policy) = makeStack()
+        let sink = Sink()
+        let h = authedAdmin(hub, auth, policy, sink)
+
+        pollSubscribe(h, id: 2, handle: 0)
+        XCTAssertEqual(sink.lastErr()?.code, "no_device", "no device attached")
+        XCTAssertEqual(sink.lastErr()?.id, 2)
+
+        hub.attachDevice(LinkFakeDevice())
+        pollSubscribe(h, id: 3, handle: Int(hub.currentHandle), len: 0)
+        XCTAssertEqual(sink.lastErr()?.code, "bad_request", "a zero-length GET is refused")
+        XCTAssertEqual(sink.lastErr()?.id, 3)
+        pollSubscribe(h, id: 4, handle: 9)
+        XCTAssertEqual(sink.lastErr()?.code, "no_device", "another handle")
+        XCTAssertEqual(sink.lastErr()?.id, 4)
+        pollSubscribe(h, id: 5, handle: Int(hub.currentHandle))
+        let body = try? sink.lastOk()?.decodeBody(LinkPollSubscribeBody.self)
+        XCTAssertEqual(sink.lastOk()?.id, 5)
+        XCTAssertEqual(body?.granted.first?.hz, 10)
+        h.connectionClosed()
+        hub.detachDevice()
+    }
+
+    // MARK: - Snapshot (spec 7.5)
+
+    func testSnapshotChecksTheHandleAndReadsAColdCache() throws {
+        let (hub, auth, policy) = makeStack()
+        hub.snapshotRetryDelays = []
+        var blob = Data(count: Int(BULK_PARAMS_SIZE)); blob[0] = UInt8(WIRE_FORMAT_VERSION)
+        let device = LinkFakeDevice()
+        let reads = LinkLockedBox<Int>()
+        device.responder = { [blob] req in
+            guard req.commandID == VC.STORE.ALL_PARAMS.id else { return LinkCmdResponse(tag: req.tag, status: .ok) }
+            reads.add(1)
+            return reads.all.count == 1 ? LinkCmdResponse(tag: req.tag, status: .vcBusy)
+                                        : LinkCmdResponse(tag: req.tag, status: .ok, payload: blob)
+        }
+        hub.attachDevice(device)
+        XCTAssertTrue(linkWaitUntil(2) { reads.all.count == 1 }, "the warm read failed")
+        auth.authMode = LinkAuthMode.none
+        let (h, out) = lockedHandler(hub, auth, policy)
+        h.receiveText(text(.helloClient(LinkHelloClient(client: LinkClientInfo(name: "Snap")))))
+
+        h.receiveText(text(.deviceSnapshot(LinkDeviceSnapshotRequest(id: 3, handle: 9))))
+        XCTAssertTrue(linkWaitUntil(2) { self.messages(out).contains { if case .err(let e) = $0 { return e.id == 3 }; return false } })
+        guard case .err(let wrong)? = messages(out).last else { return XCTFail("expected an err") }
+        XCTAssertEqual(wrong.code, "no_device")
+
+        h.receiveText(text(.deviceSnapshot(LinkDeviceSnapshotRequest(id: 4, handle: Int(hub.currentHandle)))))
+        XCTAssertTrue(linkWaitUntil(3) { self.messages(out).contains { if case .ok(let ok) = $0 { return ok.id == 4 }; return false } },
+                      "a cold cache is read, not answered no_device")
+        guard case .ok(let ok)? = messages(out).last else { return XCTFail("expected an ok") }
+        let body = try ok.decodeBody(LinkSnapshotBody.self)
+        XCTAssertEqual(body.handle, Int(hub.currentHandle))
+        XCTAssertEqual(body.wireVersion, WIRE_FORMAT_VERSION)
+        hub.detachDevice()
+    }
+
+    // MARK: - hub.stats and auth.list (spec 7.3, 7.9)
+
+    func testHubStatsReportsSessionsUptimeAndDevices() throws {
+        let (hub, auth, policy) = makeStack()
+        hub.attachDevice(LinkFakeDevice())
+        let sink = Sink()
+        let h = authedAdmin(hub, auth, policy, sink)
+        h.receiveText(text(.hubStats(LinkHubStatsRequest(id: 9))))
+        let body = try XCTUnwrap(sink.lastOk()?.decodeBody(LinkHubStatsBody.self))
+        XCTAssertEqual(body.sessions, 1)
+        XCTAssertNotNil(body.uptimeS)
+        XCTAssertEqual(body.devices?.map { $0.handle }, [Int(hub.currentHandle)])
+        XCTAssertNotNil(body.devices?.first?.cmds)
+        hub.detachDevice()
+    }
+
+    func testAuthListReportsWhichClientsAreOnline() throws {
+        let (hub, auth, policy) = makeStack()
+        let sink = Sink()
+        let h = handler(hub, auth, policy, sink)
+        let pin = auth.beginPairing()
+        h.receiveText(text(.authPair(LinkAuthPair(id: 1, pin: pin, name: "Admin", role: .admin))))
+        let connected = try XCTUnwrap(auth.clients.first?.id)
+        let pin2 = auth.beginPairing()
+        guard case .success(let away) = auth.pair(pin: pin2, clientName: "Away", requestedRole: .viewer,
+                                                  from: "192.168.1.6") else { return XCTFail("pair") }
+
+        h.receiveText(text(.authList(LinkAuthList(id: 2))))
+        let body = try XCTUnwrap(sink.lastOk()?.decodeBody(LinkAuthListBody.self))
+        let online = Dictionary(uniqueKeysWithValues: body.clients.map { ($0.cid, $0.online) })
+        XCTAssertEqual(online[connected], true)
+        XCTAssertEqual(online[away.client.id], false)
+    }
+
+    // MARK: - Re-authentication (spec 6.1)
+
+    /// Open access: a token or a courtesy auth.pair answers with the session
+    /// opened at hello, still admin, its lock intact; a paired client's
+    /// stored role does not demote it.
+    func testOpenAccessReauthKeepsTheSessionAdminAndItsLock() throws {
+        let (hub, auth, policy) = makeStack()
+        hub.attachDevice(LinkFakeDevice())
+        let pin = auth.beginPairing()
+        guard case .success(let paired) = auth.pair(pin: pin, clientName: "TV", requestedRole: .viewer,
+                                                    from: "192.168.1.5") else { return XCTFail("pair") }
+        auth.authMode = LinkAuthMode.none
+        let sink = Sink()
+        let h = handler(hub, auth, policy, sink)
+        h.receiveText(text(.helloClient(LinkHelloClient(client: LinkClientInfo(name: "TV")))))
+        lockAcquire(h, id: 2, timeoutMs: 5000)
+        XCTAssertEqual(sink.lastOk()?.id, 2)
+        let holder = try XCTUnwrap(hub.registry.device(handle: hub.currentHandle)?.lockedBy)
+
+        h.receiveText(text(.authToken(LinkAuthToken(id: 3, token: paired.token))))
+        let tokenOk = try XCTUnwrap(sink.lastOk()?.decodeBody(LinkAuthOkBody.self))
+        XCTAssertEqual(tokenOk.session, Int(holder))
+        XCTAssertEqual(tokenOk.role, .admin, "a token never demotes an open-access session")
+
+        h.receiveText(text(.authPair(LinkAuthPair(id: 4, pin: "000000", name: "TV", role: .viewer))))
+        let pairOk = try XCTUnwrap(sink.lastOk()?.decodeBody(LinkAuthOkBody.self))
+        XCTAssertEqual(pairOk.session, Int(holder))
+        XCTAssertEqual(pairOk.role, .admin)
+
+        XCTAssertEqual(hub.sessionCount, 1)
+        XCTAssertEqual(hub.registry.device(handle: hub.currentHandle)?.lockedBy, holder, "the lock survives")
+        hub.detachDevice()
+    }
+
+    /// The same paired client authenticating again keeps its session.
+    func testSameClientTokenKeepsItsSession() throws {
+        let (hub, auth, policy) = makeStack()
+        hub.attachDevice(LinkFakeDevice())
+        let pin = auth.beginPairing()
+        guard case .success(let paired) = auth.pair(pin: pin, clientName: "Phone", requestedRole: .control,
+                                                    from: "192.168.1.5") else { return XCTFail("pair") }
+        let sink = Sink()
+        let h = handler(hub, auth, policy, sink)
+        h.receiveText(text(.authToken(LinkAuthToken(id: 1, token: paired.token))))
+        let first = try XCTUnwrap(sink.lastOk()?.decodeBody(LinkAuthOkBody.self))
+        lockAcquire(h, id: 2, timeoutMs: 5000)
+        XCTAssertEqual(sink.lastOk()?.id, 2)
+
+        h.receiveText(text(.authToken(LinkAuthToken(id: 3, token: paired.token))))
+        let again = try XCTUnwrap(sink.lastOk()?.decodeBody(LinkAuthOkBody.self))
+        XCTAssertEqual(again.session, first.session)
+        XCTAssertEqual(hub.sessionCount, 1)
+        XCTAssertEqual(hub.registry.device(handle: hub.currentHandle)?.lockedBy.map { Int($0) }, first.session)
+        hub.detachDevice()
+    }
+
+    // MARK: - Auth mode switch (spec 7.12)
+
+    func testRequiringPairingClosesAnOpenAccessConnectionWith4002() {
+        let (hub, auth, policy) = makeStack()
+        auth.authMode = LinkAuthMode.none
+        let sink = Sink()
+        let h = handler(hub, auth, policy, sink)
+        h.receiveText(text(.helloClient(LinkHelloClient(client: LinkClientInfo(name: "Kiosk")))))
+        XCTAssertTrue(h.isAuthenticated)
+        auth.authMode = .pin
+        XCTAssertEqual(sink.closes, [4002])
+        XCTAssertFalse(h.isAuthenticated)
+        XCTAssertEqual(hub.sessionCount, 0)
     }
 }

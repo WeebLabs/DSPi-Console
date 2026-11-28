@@ -302,6 +302,7 @@ extension LinkServerTests {
             $0.stallDeadline = 0.3
         }
         defer { server.stop() }
+        hub.attachDevice(LinkFakeDevice())   // only an attached device's packets are relayed
         let client = try RawWebSocketClient(port: port, receiveBuffer: 4096)
         try client.upgrade(port: port)
         try client.sendText(try helloData())
