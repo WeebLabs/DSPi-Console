@@ -24,16 +24,16 @@ enum LinkFrameType: UInt8 {
     case resync      = 0x05
 }
 
-/// Direction of a tunnelled vendor command.  This is the client's statement
-/// of the USB transfer type, so write-as-read commands travel as `.get`
-/// exactly as they do over USB (spec 8.2).
+/// Direction of a tunnelled vendor command: the client's statement of the
+/// USB transfer type (spec 8.2).  Every GET is a read and every change a
+/// SET, including actions with no value, which are zero-length SETs.
 enum LinkDirection: UInt8 {
     case set = 0   // host to device, bmRequestType 0x41
     case get = 1   // device to host, bmRequestType 0xC1
 }
 
 enum LinkFrameError: Error, Equatable {
-    /// A frame type this build does not know.  Per spec 10.4 a receiver
+    /// A frame type this build does not know.  Per spec 10, rule 4, a receiver
     /// drops these, so it is separate from a genuine decode failure.
     case unknownType(UInt8)
     case truncated

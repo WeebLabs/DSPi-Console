@@ -66,8 +66,8 @@ final class HubTransport: DeviceTransport {
     var selectedDevicePublisher: AnyPublisher<DSPiDevice?, Never> { usb.selectedDevicePublisher }
     var errorMessage: String? { usb.errorMessage }
     var errorMessagePublisher: AnyPublisher<String?, Never> { usb.errorMessagePublisher }
-    /// Read from USB, not the hub, so a board the hub never attaches (a
-    /// legacy board, from phase 3) can still be seen and updated.
+    /// Read from USB, not the hub, so a board the hub never attaches (on
+    /// firmware older than 1.1.7) can still be seen and updated.
     var deviceProtocol: DeviceProtocolState { usb.deviceProtocol }
     /// Straight to USB: the hub never attaches a legacy board, so no router
     /// could carry it.
