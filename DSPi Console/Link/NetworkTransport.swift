@@ -69,6 +69,12 @@ final class NetworkTransport: DeviceTransport {
     /// A PIN typed after the hub's auth deadline closed the socket: sent on
     /// the next connection that asks, instead of prompting again.
     private var pendingPIN: String?
+    /// This connection asked for a PIN: it had no token, or the hub refused
+    /// the one offered.  Tells a 4001 about a PIN apart from any other.
+    private var askedForPIN = false
+    /// Whether this transport may raise the pairing prompt.  The composite
+    /// says no for a hub it picked on its own.  Main thread.
+    var mayPromptForPairing: () -> Bool = { true }
 
     init(client: LinkClientProtocol, hubID: String, hubName: String,
          tokens: LinkTokenStore, clientName: String) {
@@ -115,31 +121,44 @@ final class NetworkTransport: DeviceTransport {
     /// The token is chosen once the hello names the hub that answered, so
     /// one hub's token is never offered to another at the same address.
     private func dial(_ url: URL) {
+        askedForPIN = false
         client.connect(to: url, clientName: clientName,
                        tokenForHub: { [weak self] id in self?.storedToken(forHub: id) })
     }
 
-    /// A hub reached by a typed address, or without a `hid` in its TXT
-    /// record, is known by a stand-in id until its hello names it.
+    /// A hub reached by a typed address whose info endpoint never answered,
+    /// or browsed without a `hid` in its TXT record, is known by a stand-in id.
     private var hasProvisionalID: Bool { hubID.hasPrefix("manual:") || hubID.hasPrefix("service:") }
 
-    /// The id tokens are stored under (spec 6.2): the one the hello reported,
-    /// falling back to the browse id before any hello.
-    private var tokenHubID: String { client.hubInfo?.id ?? hubID }
+    /// For a stand-in id, the key recording which hub issued its token.
+    private var issuerKey: String { hubID + "#hid" }
 
-    /// Runs on the client's thread.  A token stored under a stand-in id by an
-    /// earlier build is still offered once, and moved to the real id when the
-    /// session it opens is ready.
+    /// The token to offer the hub whose hello names `id` (spec 6.2).  Tokens
+    /// live under this transport's own id, which for a browsed hub is its
+    /// `hid`; the hello must name that same hub, so a host claiming another
+    /// hub's id (they are public in TXT) is offered nothing.  A stand-in id
+    /// has no hub id to compare, so its token goes only to the hub that
+    /// issued it, or, for one an earlier build stored without that record, to
+    /// the typed address as before.  Runs on the client's thread.
     private func storedToken(forHub id: String) -> String? {
-        if let token = tokens.token(forHub: id) { return token }
-        return hasProvisionalID ? tokens.token(forHub: hubID) : nil
+        if hasProvisionalID {
+            guard let token = tokens.token(forHub: hubID) else { return nil }
+            if let issuer = tokens.token(forHub: issuerKey), issuer.lowercased() != id.lowercased() { return nil }
+            return token
+        }
+        guard id.lowercased() == hubID.lowercased() else { return nil }
+        return tokens.token(forHub: hubID)
     }
 
-    private func adoptProvisionalToken() {
-        guard hasProvisionalID, let real = client.hubInfo?.id, real.lowercased() != hubID.lowercased(),
-              let token = tokens.token(forHub: hubID) else { return }
-        if tokens.token(forHub: real) == nil { tokens.setToken(token, forHub: real) }
+    private func storeToken(_ token: String) {
+        tokens.setToken(token, forHub: hubID)
+        if hasProvisionalID, let issuer = client.hubInfo?.id { tokens.setToken(issuer, forHub: issuerKey) }
+    }
+
+    /// The one token this transport could have offered, and its record.
+    private func forgetToken() {
         tokens.removeToken(forHub: hubID)
+        if hasProvisionalID { tokens.removeToken(forHub: issuerKey) }
     }
 
     /// Run now when already on the main thread (so tests and view actions see
@@ -234,11 +253,12 @@ final class NetworkTransport: DeviceTransport {
         switch state {
         case .ready:
             reconnectAttempt = 0
+            askedForPIN = false
             generationLock.lock(); generationValue &+= 1; generationLock.unlock()
             errorSubject.send(nil)
             protocolNotice = nil   // cleared above; publishConnected re-shows it
-            adoptProvisionalToken()
         case .awaitingAuth(let needsPairing) where needsPairing:
+            askedForPIN = true
             if let pin = pendingPIN {
                 pendingPIN = nil
                 sendPIN(pin)
@@ -260,11 +280,17 @@ final class NetworkTransport: DeviceTransport {
         publishConnected()
     }
 
-    /// What the hub's close code asks for (spec 5).  Only a lost socket, a
+    /// What the hub's close code asks for (spec 5).  A lost socket, a
     /// keepalive failure or a hub restart is retried with backoff; a normal
-    /// close or a protocol error is final, a revoked token is dropped and
-    /// pairing asked for afresh, and an expired auth deadline waits for the
-    /// PIN the user may still be typing.
+    /// close or a protocol error is final; a revoked token is dropped and the
+    /// hub asked again, with backoff, so it can ask to pair.
+    ///
+    /// 4001 ends a session that did not authenticate in time.  When that
+    /// session was waiting for a PIN, the PIN decides: one already typed
+    /// redials now, a prompt still up redials on its answer, and with
+    /// neither the transport stops rather than loop.  A session that offered
+    /// a token was closed for some other reason (a bridge closes an address's
+    /// oldest unauthenticated session when a third opens) and is retried.
     private func hubClosed(_ disposition: LinkCloseDisposition) {
         switch disposition {
         case .reconnect:
@@ -272,15 +298,18 @@ final class NetworkTransport: DeviceTransport {
         case .final:
             stopConnecting()
         case .authEnded:
-            // With the prompt up, its answer reopens the session.
-            if !pairingPromptShowing && pendingPIN == nil { stopConnecting() }
+            if pendingPIN != nil {
+                redialNow()
+            } else if pairingPromptShowing {
+                break
+            } else if askedForPIN {
+                stopConnecting()
+            } else {
+                scheduleReconnect()
+            }
         case .revoked:
-            tokens.removeToken(forHub: tokenHubID)
-            guard wantConnection, let url = url else { return }
-            // Straight back without a token: the hub then asks to pair.
-            reconnectWork?.cancel()
-            reconnectWork = nil
-            dial(url)
+            forgetToken()
+            scheduleReconnect()
         }
     }
 
@@ -292,12 +321,24 @@ final class NetworkTransport: DeviceTransport {
         reconnectWork = nil
     }
 
+    private func redialNow() {
+        guard let url = url else { return }
+        wantConnection = true
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        dial(url)
+    }
+
     private func pair() {
         guard let prompt = pairingPrompt else {
             errorSubject.send("This hub needs pairing.")
             return
         }
         guard !pairingPromptShowing else { return }
+        // A hub the user did not pick (the composite chose it because it was
+        // open or held a token) gives up rather than raise a prompt nobody
+        // asked for; selecting it then asks for the PIN.
+        guard mayPromptForPairing() else { return pairingAnswered(nil) }
         pairingPromptShowing = true
         prompt(LinkPairingRequest(hubName: hubName, pinSource: client.pinSource)) { [weak self] pin in
             guard let self = self else { return }
@@ -315,7 +356,7 @@ final class NetworkTransport: DeviceTransport {
             // A hub that asks to pair has refused any token we hold (revoked,
             // or the hub was reset).  Keeping it would let the composite
             // auto-select this hub again at once and ask for the PIN again.
-            tokens.removeToken(forHub: tokenHubID)
+            forgetToken()
             onPairingCancelled?()
             return
         }
@@ -324,10 +365,7 @@ final class NetworkTransport: DeviceTransport {
         // one now when no reconnect is coming (the hub closed with 4001).
         guard case .awaitingAuth = client.state else {
             pendingPIN = pin
-            if isSessionDown, reconnectWork == nil, let url = url {
-                wantConnection = true
-                dial(url)
-            }
+            if isSessionDown, reconnectWork == nil { redialNow() }
             return
         }
         sendPIN(pin)
@@ -339,7 +377,7 @@ final class NetworkTransport: DeviceTransport {
             switch result {
             case .success(let token):
                 // An open-access hub grants a session without a token.
-                if !token.isEmpty { self.tokens.setToken(token, forHub: self.tokenHubID) }
+                if !token.isEmpty { self.storeToken(token) }
             case .failure(let error):
                 self.errorSubject.send("Pairing failed: \(error)")
                 // A wrong PIN leaves the hub waiting; ask again.
@@ -550,7 +588,11 @@ final class NetworkTransport: DeviceTransport {
     /// `denied`, which is about this console's role, not another's lock.
     func acquireDeviceLock(reason: String, timeout: TimeInterval) -> Bool {
         guard client.capabilities.contains(LinkCapability.lock.rawValue) else { return true }
-        guard let handle = boundHandle else { return false }
+        DeviceLock.notice.note(DeviceLock.lockedMessage)
+        guard let handle = boundHandle else {
+            DeviceLock.notice.note(DeviceLock.notConnectedMessage)
+            return false
+        }
         let ms = Int(min(timeout, DeviceLock.maxTimeout) * 1000)
         var outcome: Result<Void, LinkClientError> = .failure(.timeout)
         waitFor { done in

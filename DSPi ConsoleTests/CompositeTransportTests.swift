@@ -74,6 +74,35 @@ final class CompositeTransportTests: XCTestCase {
         XCTAssertEqual(fake.connectCalls.count, 1, "a later browse update does not reconnect")
     }
 
+    /// A hub picked automatically that then wants a PIN (its token revoked,
+    /// or a stale `auth=none`) raises no prompt: it gives up, the view model
+    /// goes back, and it is not picked automatically again.  Chosen by the
+    /// user, the same hub prompts.
+    func testAnAutoSelectedHubNeverPromptsForPairing() {
+        let (local, _, _) = makeLocal()
+        let fake = LinkClientFake()
+        let composite = CompositeTransport(local: local, tokens: LinkTokenStore(service: "t-\(UUID())"),
+                                           clientName: "T") { fake }
+        var prompts = 0
+        composite.pairingPrompt = { _, _ in prompts += 1 }
+        var open = hub("bridge-1", serials: ["REMOTE0000REMOTE"])
+        open.authMode = "none"
+        composite.updateHubs([open])
+        XCTAssertTrue(composite.isRemoteActive)
+
+        fake.setState(.awaitingAuth(needsPairing: true))
+        XCTAssertEqual(prompts, 0, "nobody asked for this hub")
+        XCTAssertFalse(composite.isRemoteActive, "back where it was")
+        composite.updateHubs([open])
+        XCTAssertFalse(composite.isRemoteActive, "not picked on its own again")
+        XCTAssertEqual(fake.connectCalls.count, 1)
+
+        let device = composite.availableDevices.first { $0.isRemote }!
+        composite.selectDevice(device)
+        fake.setState(.awaitingAuth(needsPairing: true))
+        XCTAssertEqual(prompts, 1, "the user's own choice may ask")
+    }
+
     /// A PIN hub is left for the user to choose: selecting it would raise a
     /// pairing prompt nobody asked for.  A stored token means no prompt.
     func testPinHubIsAutoSelectedOnlyWithAStoredToken() {

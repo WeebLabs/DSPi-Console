@@ -60,6 +60,10 @@ final class CompositeTransport: DeviceTransport {
     /// rather than by the user.  Such a remote yields to a local board that
     /// USBDevice opens, as it would have with no hub on the network.
     private var remoteWasAutoSelected = false
+    /// Hubs an automatic pick gave up on because they wanted a PIN; never
+    /// picked automatically again, so a stale `auth=none` cannot loop.
+    /// Guarded by `stateLock`.
+    private var declinedAutoSelect = Set<String>()
 
     /// A switch to a remote that has not connected yet, and where it came
     /// from.  The view model is attached to the remote at once, so cancelling
@@ -148,8 +152,18 @@ final class CompositeTransport: DeviceTransport {
         transport.pairingPrompt = pairingPrompt
         let hubID = hub.id
         transport.onConnectionFailed = { [weak self] in self?.remoteFailed(hubID) }
+        // A hub picked by autoSelectRemoteIfIdle does not raise a pairing
+        // prompt the user never asked for (its token revoked or refused); it
+        // gives up instead, and is not picked on its own again this run.
+        transport.mayPromptForPairing = { [weak self, weak transport] in
+            guard let self = self, let transport = transport else { return true }
+            return !(self.remoteWasAutoSelected && self.active === transport)
+        }
         transport.onPairingCancelled = { [weak self, weak transport] in
             guard let self = self, let transport = transport else { return }
+            if self.remoteWasAutoSelected && self.active === transport {
+                self.stateLock.lock(); self.declinedAutoSelect.insert(hubID); self.stateLock.unlock()
+            }
             self.pairingCancelled(on: transport)
         }
         stateLock.lock(); remotes[hub.id] = transport; stateLock.unlock()
@@ -325,12 +339,16 @@ final class CompositeTransport: DeviceTransport {
     /// PIN: a pairing prompt nobody asked for at launch is worse than a click.
     private func autoSelectRemoteIfIdle(_ merged: [DSPiDevice], hubs: [DiscoveredHub]) {
         guard !autoSelecting, active === local else { return }
-        stateLock.lock(); let noLocal = localDevices.isEmpty && localSelected == nil; stateLock.unlock()
+        stateLock.lock()
+        let noLocal = localDevices.isEmpty && localSelected == nil
+        let declined = declinedAutoSelect
+        stateLock.unlock()
         guard noLocal else { return }
         // Any route will do: a board's default may be a PIN hub while a
         // second route to it is open.
         let candidate = merged.flatMap { $0.routes.isEmpty ? [$0] : $0.routes }.first { device in
-            guard let ref = device.hub, let hub = hubs.first(where: { $0.id == ref.hubID }) else { return false }
+            guard let ref = device.hub, !declined.contains(ref.hubID),
+                  let hub = hubs.first(where: { $0.id == ref.hubID }) else { return false }
             return hub.authMode == "none" || tokens.token(forHub: hub.id) != nil
         }
         guard let device = candidate else { return }
