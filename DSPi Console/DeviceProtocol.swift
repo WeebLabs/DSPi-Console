@@ -150,6 +150,20 @@ enum ProtocolGate {
         case .paged, .unsupported: return false
         }
     }
+
+    /// The status for a request `admits` refused: what the board would have
+    /// answered, where that is known. Paged firmware has no commands on page
+    /// 0 and answers VC_ERR_UNKNOWN, which is what an old Link client sending
+    /// 1.1.6 opcodes must see (DSPi-Link spec 13.1) rather than NO_DEVICE,
+    /// which says the board is gone. A legacy or newer-major board takes
+    /// nothing the gate refused (spec 7.4); an unprobed one is not ready yet.
+    static func refusal(state: DeviceProtocolState) -> LinkStatus {
+        switch state {
+        case .paged:                return .vcUnknown
+        case .legacy, .unsupported: return .unsupported
+        case .unknown:              return .noDevice
+        }
+    }
 }
 
 // MARK: - Old status bytes

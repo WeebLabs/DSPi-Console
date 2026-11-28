@@ -781,7 +781,7 @@ class USBDevice: ObservableObject {
                 return .failure(.noDevice)
             }
             guard ProtocolGate.admits(request: request, index: index, isGet: true, state: self.currentProtocol) else {
-                return .failure(.noDevice)
+                return .failure(ProtocolGate.refusal(state: self.currentProtocol))
             }
             let buffer = UnsafeMutableRawPointer.allocate(byteCount: max(Int(length), 1), alignment: 1)
             defer { buffer.deallocate() }
@@ -799,7 +799,7 @@ class USBDevice: ObservableObject {
                             generation expectedGeneration: UInt64, wantsReason: Bool) -> LinkStatus {
         guard expectedGeneration == generation, let dev = deviceInterface else { return .noDevice }
         guard ProtocolGate.admits(request: request, index: index, isGet: false, state: currentProtocol) else {
-            return .noDevice
+            return ProtocolGate.refusal(state: currentProtocol)
         }
         var mutable = data
         let result: IOReturn = mutable.withUnsafeMutableBytes { raw in

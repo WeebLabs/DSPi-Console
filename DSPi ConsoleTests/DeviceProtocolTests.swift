@@ -31,6 +31,19 @@ final class DeviceProtocolTests: XCTestCase {
     /// RP2350, 1.1.6 final, 9 outputs, full-width minor/patch/beta.
     private let platform116 = Data([1, 1, 0x16, 9, 1, 6, 0])
 
+    /// A refused request is answered with what the board would say: a paged
+    /// board has nothing on page 0 (0x10, spec 13.1), a legacy or newer-major
+    /// board takes nothing (0x86, spec 7.4), and an unprobed one is not ready.
+    func testGateRefusalStatus() {
+        XCTAssertEqual(ProtocolGate.refusal(state: .paged(major: 1, minor: 0)), .vcUnknown)
+        XCTAssertEqual(ProtocolGate.refusal(state: .legacy(FirmwareVersion(1, 1, 5, 0))), .unsupported)
+        XCTAssertEqual(ProtocolGate.refusal(state: .unsupported(major: 2)), .unsupported)
+        XCTAssertEqual(ProtocolGate.refusal(state: .unknown), .noDevice)
+        // The page-0 request an old client sends is refused on a paged board.
+        XCTAssertFalse(ProtocolGate.admits(request: 0x42, index: 0x0002, isGet: false,
+                                           state: .paged(major: 1, minor: 0)))
+    }
+
     func testPagedBoard() {
         let (outcome, calls) = probe([.success(protocolInfo(major: 1, minor: 0))])
         XCTAssertEqual(outcome, .paged(major: 1, minor: 0))
