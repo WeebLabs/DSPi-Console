@@ -196,7 +196,7 @@ struct ContentView: View {
             if vm.presetNames[slot].isEmpty {
                 vm.setPresetName(slot: slot, name: "Preset \(slot + 1)")
             }
-            let status = vm.savePreset(slot: slot)
+            let status = vm.savePreset(slot: slot, activeSlot: slot)
             if status != PRESET_OK {
                 DispatchQueue.main.async {
                     let alert = NSAlert()
@@ -251,7 +251,7 @@ struct ContentView: View {
                 if vm.presetNames[sourceSlot].isEmpty {
                     vm.setPresetName(slot: sourceSlot, name: "Preset \(sourceSlot + 1)")
                 }
-                _ = vm.savePreset(slot: sourceSlot)
+                _ = vm.savePreset(slot: sourceSlot, activeSlot: sourceSlot)
             case .discard:
                 _ = vm.loadPreset(slot: sourceSlot)
             case .none:
@@ -632,7 +632,7 @@ struct ContentView: View {
                                                     if vm.presetNames[previousSlot].isEmpty {
                                                         vm.setPresetName(slot: previousSlot, name: "Preset \(previousSlot + 1)")
                                                     }
-                                                    let saveStatus = vm.savePreset(slot: previousSlot)
+                                                    let saveStatus = vm.savePreset(slot: previousSlot, activeSlot: previousSlot)
                                                     guard saveStatus == PRESET_OK else {
                                                         DispatchQueue.main.async {
                                                             vm.activePresetSlot = previousSlot

@@ -10956,7 +10956,7 @@ struct ToolsMenuActions {
         alert.addButton(withTitle: "Cancel")
 
         if alert.runModal() == .alertFirstButtonReturn {
-            let result = vm.savePreset(slot: slot)
+            let result = vm.savePreset(slot: slot, activeSlot: slot)
             switch result {
             case PRESET_OK:
                 showSuccess("Preset saved successfully")
@@ -11280,11 +11280,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let action = PresetAlerts.showUnsavedChangesAlert(diff: diff)
         switch action {
         case .save:
+            // Read on the main thread, before the save moves off it.
+            let slot = vm.activePresetSlot
             DispatchQueue.global(qos: .userInitiated).async {
-                if vm.presetNames[vm.activePresetSlot].isEmpty {
-                    vm.setPresetName(slot: vm.activePresetSlot, name: "Preset \(vm.activePresetSlot + 1)")
+                if vm.presetNames[slot].isEmpty {
+                    vm.setPresetName(slot: slot, name: "Preset \(slot + 1)")
                 }
-                let status = vm.savePreset(slot: vm.activePresetSlot)
+                let status = vm.savePreset(slot: slot, activeSlot: slot)
                 DispatchQueue.main.async {
                     if status == PRESET_OK {
                         NSApp.reply(toApplicationShouldTerminate: true)

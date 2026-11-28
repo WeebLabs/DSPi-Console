@@ -3077,11 +3077,13 @@ class DSPViewModel: ObservableObject {
             let action = PresetAlerts.showUnsavedChangesAlert(diff: diff)
             switch action {
             case .save:
+                // Read on the main thread, before the save moves off it.
+                let slot = activePresetSlot
                 DispatchQueue.global(qos: .userInitiated).async {
-                    if self.presetNames[self.activePresetSlot].isEmpty {
-                        self.setPresetName(slot: self.activePresetSlot, name: "Preset \(self.activePresetSlot + 1)")
+                    if self.presetNames[slot].isEmpty {
+                        self.setPresetName(slot: slot, name: "Preset \(slot + 1)")
                     }
-                    let saveStatus = self.savePreset(slot: self.activePresetSlot)
+                    let saveStatus = self.savePreset(slot: slot, activeSlot: slot)
                     guard saveStatus == PRESET_OK else {
                         DispatchQueue.main.async {
                             let alert = NSAlert()

@@ -439,14 +439,18 @@ final class LinkLockUsageTests: XCTestCase {
     func testPresetSaveNamesAFlashSaveByItsOwnReason() {
         XCTAssertEqual(DSPViewModel.presetSaveLockReason(slot: 3, activeSlot: 3), "Saving to flash")
         XCTAssertEqual(DSPViewModel.presetSaveLockReason(slot: 2, activeSlot: 3), "Saving preset")
+        XCTAssertEqual(DSPViewModel.presetSaveLockReason(slot: 2, activeSlot: nil), "Saving preset")
 
+        // The active slot is the one the caller read on the main thread; the
+        // background save never reads the published property itself.
         let (t, client) = boundNetwork(capabilities: ["cmd", "lock"])
         client.responder = { LinkCmdResponse(tag: $0.tag, status: .ok, payload: $0.direction == .get ? Data([0]) : Data()) }
         let vm = DSPViewModel(transport: t)
-        vm.activePresetSlot = 1
-        _ = offMain { vm.savePreset(slot: 1) }
-        _ = offMain { vm.savePreset(slot: 4) }
-        XCTAssertEqual(client.lockAcquires.map { $0.reason }, ["Saving to flash", "Saving preset"])
+        vm.activePresetSlot = 6
+        _ = offMain { vm.savePreset(slot: 1, activeSlot: 1) }
+        _ = offMain { vm.savePreset(slot: 4, activeSlot: 1) }
+        _ = offMain { vm.savePreset(slot: 6) }
+        XCTAssertEqual(client.lockAcquires.map { $0.reason }, ["Saving to flash", "Saving preset", "Saving preset"])
     }
 
     func testNetworkTransportRefusedLockFailsTheFlow() {

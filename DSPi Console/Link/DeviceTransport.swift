@@ -358,6 +358,8 @@ enum DeviceLock {
     /// A viewer session asked for the lock: the hub refuses it `denied`
     /// (spec 7.7), and nobody else is to blame.
     static let deniedMessage = "This console has view-only access to this device and cannot make changes"
+    /// The lock was asked for with no device to lock on this connection.
+    static let notConnectedMessage = "The device is not connected"
     /// Hubs cap a lock at 60 s (spec 7.7).
     static let maxTimeout: TimeInterval = 60
 
@@ -366,6 +368,7 @@ enum DeviceLock {
     static let notice = DeviceLockNotice()
 
     /// Why the last lock or command was refused, for a flow's own alert.
+    /// Every lock attempt resets it, so it never carries an older refusal.
     static var refusalMessage: String { notice.lastRefusal }
 }
 
@@ -381,8 +384,14 @@ final class DeviceLockNotice: ObservableObject {
     /// the lock can word its alert from it straight away.
     var lastRefusal: String { lock.lock(); defer { lock.unlock() }; return _lastRefusal }
 
-    func post(_ text: String = DeviceLock.lockedMessage) {
+    /// Record why a lock attempt failed, or reset it at the start of one,
+    /// without showing anything in the status row.
+    func note(_ text: String) {
         lock.lock(); _lastRefusal = text; lock.unlock()
+    }
+
+    func post(_ text: String = DeviceLock.lockedMessage) {
+        note(text)
         DispatchQueue.main.async {
             self.message = text
             self.clearWork?.cancel()

@@ -128,6 +128,7 @@ final class HubTransport: DeviceTransport {
     /// fails on its own commands as NO_DEVICE, which is the truer message.
     func acquireDeviceLock(reason: String, timeout: TimeInterval) -> Bool {
         guard hub.isDeviceAttached else { return true }
+        DeviceLock.notice.note(DeviceLock.lockedMessage)
         let granted = hub.acquireLock(session: localSession.id, timeout: min(timeout, DeviceLock.maxTimeout))
         if !granted { DeviceLock.notice.post() }
         return granted

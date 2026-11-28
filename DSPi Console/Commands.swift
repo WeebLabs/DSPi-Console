@@ -4011,9 +4011,13 @@ extension DSPViewModel {
     /// Save live state to `slot` under the device lock (spec 7.7), so no other
     /// session's write lands in the snapshot.  PRESET_STATUS_LOCKED when
     /// another session holds the lock; nothing is sent then.
+    ///
+    /// `activeSlot` is the slot that was active when the caller decided to
+    /// save, read on the main thread before handing the save to a background
+    /// queue; it only names the lock (nil names a plain preset save).
     @discardableResult
-    func savePreset(slot: Int) -> UInt8 {
-        transport.withDeviceLock(reason: Self.presetSaveLockReason(slot: slot, activeSlot: activePresetSlot),
+    func savePreset(slot: Int, activeSlot: Int? = nil) -> UInt8 {
+        transport.withDeviceLock(reason: Self.presetSaveLockReason(slot: slot, activeSlot: activeSlot),
                                  timeout: 5) {
             savePresetUnlocked(slot: slot)
         } ?? PRESET_STATUS_LOCKED
@@ -4021,7 +4025,7 @@ extension DSPViewModel {
 
     /// Firmware 1.1.7 has no separate flash save: a save to the active slot
     /// is it, and other consoles see it under its own name (spec 7.7).
-    static func presetSaveLockReason(slot: Int, activeSlot: Int) -> String {
+    static func presetSaveLockReason(slot: Int, activeSlot: Int?) -> String {
         slot == activeSlot ? "Saving to flash" : "Saving preset"
     }
 
