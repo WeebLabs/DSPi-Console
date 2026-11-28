@@ -225,6 +225,7 @@ final class LinkSessionHandler {
         s.onNotify = { [weak self] frame in self?.emit(.binary(LinkFrame.notify(frame).encode())) }
         s.onResync = { [weak self] frame in self?.emit(.binary(LinkFrame.resync(frame).encode())) }
         s.onPoll = { [weak self] frame in self?.emit(.binary(LinkFrame.poll(frame).encode())) }
+        s.onPollError = { [weak self] event in self?.send(.pollError(event)) }
         s.onDeviceEvent = { [weak self] event in self?.handleDeviceEvent(event) }
     }
 

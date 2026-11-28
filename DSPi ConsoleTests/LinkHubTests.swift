@@ -102,4 +102,44 @@ final class LinkHubTests: XCTestCase {
         hub.registry.deviceOnline(info)
         XCTAssertTrue(events.contains { if case .added = $0 { return true }; return false })
     }
+
+    // MARK: poll.error (spec 8.4)
+
+    /// Three failures in a row of a subscribed poll reach its session as one
+    /// poll.error naming the slot, with the spec 7.1 code for the status.
+    func testFailingPollSendsOnePollError() {
+        let hub = makeHub()
+        let device = LinkFakeDevice()
+        device.status = .vcBusy
+        hub.attachDevice(device)
+        let s = hub.openSession(role: .control)
+        let lock = NSLock()
+        var events: [LinkPollError] = []
+        let got = expectation(description: "poll.error")
+        got.assertForOverFulfill = false
+        s.onPollError = { e in lock.lock(); events.append(e); lock.unlock(); got.fulfill() }
+        let spec = PollScheduler.PollSpec(handle: 0, req: VC.MEAS.LEVELS.number, wValue: 0,
+                                          wIndex: VC.MEAS.LEVELS.usbIndex, len: 41)
+        let granted = hub.subscribePolls(session: s.id, requests: [(slot: 3, spec: spec, hz: 20)])
+        XCTAssertGreaterThan(granted.first?.grantedHz ?? 0, 0)
+        wait(for: [got], timeout: 3)
+        Thread.sleep(forTimeInterval: 0.3)   // further failures must not repeat it
+        lock.lock(); let seen = events; lock.unlock()
+        XCTAssertEqual(seen.count, 1, "one event per failure episode")
+        XCTAssertEqual(seen.first?.handle, 0)
+        XCTAssertEqual(seen.first?.slot, 3)
+        XCTAssertEqual(seen.first?.code, LinkErrorCode.busy)
+        hub.closeSession(s.id)
+        hub.detachDevice()
+    }
+
+    func testPollErrorCodesUseTheSpecVocabulary() {
+        XCTAssertEqual(LinkHub.pollErrorCode(.noDevice), "no_device")
+        XCTAssertEqual(LinkHub.pollErrorCode(.vcBusy), "busy")
+        XCTAssertEqual(LinkHub.pollErrorCode(.timeout), "busy")
+        XCTAssertEqual(LinkHub.pollErrorCode(.rateLimited), "rate_limited")
+        XCTAssertEqual(LinkHub.pollErrorCode(.locked), "locked")
+        XCTAssertEqual(LinkHub.pollErrorCode(.vcUnknown), "unsupported")
+        XCTAssertEqual(LinkHub.pollErrorCode(.vcValue), "internal")
+    }
 }

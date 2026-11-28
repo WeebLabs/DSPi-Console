@@ -43,6 +43,8 @@ final class LinkHubSession {
     var onNotify: ((LinkNotifyFrame) -> Void)?
     var onResync: ((LinkResyncFrame) -> Void)?
     var onPoll: ((LinkPollFrame) -> Void)?
+    /// A subscribed poll failed three times running (spec 8.4).
+    var onPollError: ((LinkPollError) -> Void)?
     var onDeviceEvent: ((DeviceRegistryEvent) -> Void)?
 
     init(id: LinkSessionID, role: LinkRole, clientID: Int? = nil) {
@@ -264,6 +266,9 @@ final class LinkHub {
         scheduler.onPoll = { [weak self] session, slot, handle, payload in
             self?.deliverPoll(session: session, slot: slot, handle: handle, payload: payload)
         }
+        scheduler.onPollError = { [weak self] session, slot, handle, status in
+            self?.deliverPollError(session: session, slot: slot, handle: handle, status: status)
+        }
         deviceLock.lock()
         self.device = device
         self.router = router
@@ -461,6 +466,7 @@ final class LinkHub {
         closing?.onNotify = nil
         closing?.onResync = nil
         closing?.onPoll = nil
+        closing?.onPollError = nil
         closing?.onDeviceEvent = nil
         closing?.onClosedByHub = nil
         relay.removeSession(id)
@@ -584,6 +590,28 @@ final class LinkHub {
     private func deliverPoll(session: LinkSessionID, slot: Int, handle: UInt8, payload: Data) {
         guard let s = self.session(session) else { return }
         s.onPoll?(LinkPollFrame(tag: 0, handle: handle, slot: UInt8(slot), payload: payload))
+    }
+
+    private func deliverPollError(session: LinkSessionID, slot: Int, handle: UInt8, status: LinkStatus) {
+        guard let s = self.session(session) else { return }
+        s.onPollError?(LinkPollError(handle: Int(handle), slot: slot,
+                                     code: Self.pollErrorCode(status),
+                                     msg: String(format: "poll failing with status 0x%02X", status.rawValue)))
+    }
+
+    /// The spec 7.1 code for a failing poll's last status (spec 8.4 reuses
+    /// that vocabulary). Anything without a closer match is `internal`.
+    static func pollErrorCode(_ status: LinkStatus) -> String {
+        switch status {
+        case .noDevice:                       return LinkErrorCode.noDevice
+        case .busy, .vcBusy, .timeout:        return LinkErrorCode.busy
+        case .rateLimited:                    return LinkErrorCode.rateLimited
+        case .locked:                         return LinkErrorCode.locked
+        case .denied:                         return LinkErrorCode.denied
+        case .unsupported, .vcUnknown,
+             .vcDirection, .vcBlocked:        return LinkErrorCode.unsupported
+        default:                              return LinkErrorCode.internalError
+        }
     }
 
     private func broadcastDeviceEvent(_ event: DeviceRegistryEvent) {
