@@ -8,7 +8,8 @@
 //  notifications arrive as NOTIFY frames with the hub's session attribution,
 //  a resync becomes the bulk re-read the view model already knows, and the
 //  first bulk read uses the hub's snapshot when it offers one.  Reconnects
-//  with backoff after a socket failure.  See networking_plan.md Phase 5.
+//  with backoff after a socket failure, and otherwise does what the hub's
+//  close code asks (spec 5).  See networking_plan.md Phase 5.
 //
 
 import Foundation
@@ -58,10 +59,10 @@ final class NetworkTransport: DeviceTransport {
     /// model back where it was.
     var onPairingCancelled: (() -> Void)?
 
-    /// Called on the main thread with the hub's name when it needs a PIN.
-    /// The prompt calls back once, on the main thread, with the PIN or nil to
-    /// give up.  The app installs a sheet on the main window.
-    var pairingPrompt: ((String, @escaping (String?) -> Void) -> Void)?
+    /// Called on the main thread with the hub's name and PIN source when it
+    /// needs a PIN.  The prompt calls back once, on the main thread, with the
+    /// PIN or nil to give up.  The app installs a sheet on the main window.
+    var pairingPrompt: ((LinkPairingRequest, @escaping (String?) -> Void) -> Void)?
     /// True while the prompt is up.  The connection keeps living underneath
     /// it, so a reconnect can ask for a PIN again meanwhile; that ask waits.
     private var pairingPromptShowing = false
@@ -107,8 +108,38 @@ final class NetworkTransport: DeviceTransport {
             self.reconnectAttempt = 0
             self.reconnectWork?.cancel()
             self.reconnectWork = nil
-            self.client.connect(to: url, clientName: self.clientName, token: self.tokens.token(forHub: self.hubID))
+            self.dial(url)
         }
+    }
+
+    /// The token is chosen once the hello names the hub that answered, so
+    /// one hub's token is never offered to another at the same address.
+    private func dial(_ url: URL) {
+        client.connect(to: url, clientName: clientName,
+                       tokenForHub: { [weak self] id in self?.storedToken(forHub: id) })
+    }
+
+    /// A hub reached by a typed address, or without a `hid` in its TXT
+    /// record, is known by a stand-in id until its hello names it.
+    private var hasProvisionalID: Bool { hubID.hasPrefix("manual:") || hubID.hasPrefix("service:") }
+
+    /// The id tokens are stored under (spec 6.2): the one the hello reported,
+    /// falling back to the browse id before any hello.
+    private var tokenHubID: String { client.hubInfo?.id ?? hubID }
+
+    /// Runs on the client's thread.  A token stored under a stand-in id by an
+    /// earlier build is still offered once, and moved to the real id when the
+    /// session it opens is ready.
+    private func storedToken(forHub id: String) -> String? {
+        if let token = tokens.token(forHub: id) { return token }
+        return hasProvisionalID ? tokens.token(forHub: hubID) : nil
+    }
+
+    private func adoptProvisionalToken() {
+        guard hasProvisionalID, let real = client.hubInfo?.id, real.lowercased() != hubID.lowercased(),
+              let token = tokens.token(forHub: hubID) else { return }
+        if tokens.token(forHub: real) == nil { tokens.setToken(token, forHub: real) }
+        tokens.removeToken(forHub: hubID)
     }
 
     /// Run now when already on the main thread (so tests and view actions see
@@ -133,7 +164,7 @@ final class NetworkTransport: DeviceTransport {
             guard moved || (reappeared && self.reconnectWork != nil) else { return }
             self.reconnectWork?.cancel()
             self.reconnectWork = nil
-            self.client.connect(to: url, clientName: self.clientName, token: self.tokens.token(forHub: self.hubID))
+            self.dial(url)
         }
     }
 
@@ -206,6 +237,7 @@ final class NetworkTransport: DeviceTransport {
             generationLock.lock(); generationValue &+= 1; generationLock.unlock()
             errorSubject.send(nil)
             protocolNotice = nil   // cleared above; publishConnected re-shows it
+            adoptProvisionalToken()
         case .awaitingAuth(let needsPairing) where needsPairing:
             if let pin = pendingPIN {
                 pendingPIN = nil
@@ -215,7 +247,7 @@ final class NetworkTransport: DeviceTransport {
             }
         case .failed(let reason):
             errorSubject.send(reason)
-            scheduleReconnect()
+            hubClosed(LinkCloseDisposition(closeCode: client.lastCloseCode))
             // The owner reads isConnected to decide what to do about the
             // failure, so it must already say false.
             publishConnected()
@@ -228,6 +260,38 @@ final class NetworkTransport: DeviceTransport {
         publishConnected()
     }
 
+    /// What the hub's close code asks for (spec 5).  Only a lost socket, a
+    /// keepalive failure or a hub restart is retried with backoff; a normal
+    /// close or a protocol error is final, a revoked token is dropped and
+    /// pairing asked for afresh, and an expired auth deadline waits for the
+    /// PIN the user may still be typing.
+    private func hubClosed(_ disposition: LinkCloseDisposition) {
+        switch disposition {
+        case .reconnect:
+            scheduleReconnect()
+        case .final:
+            stopConnecting()
+        case .authEnded:
+            // With the prompt up, its answer reopens the session.
+            if !pairingPromptShowing && pendingPIN == nil { stopConnecting() }
+        case .revoked:
+            tokens.removeToken(forHub: tokenHubID)
+            guard wantConnection, let url = url else { return }
+            // Straight back without a token: the hub then asks to pair.
+            reconnectWork?.cancel()
+            reconnectWork = nil
+            dial(url)
+        }
+    }
+
+    /// The hub said not to come back.  Selecting the device again, or a PIN
+    /// typed into a prompt still on screen, opens a new session.
+    private func stopConnecting() {
+        wantConnection = false
+        reconnectWork?.cancel()
+        reconnectWork = nil
+    }
+
     private func pair() {
         guard let prompt = pairingPrompt else {
             errorSubject.send("This hub needs pairing.")
@@ -235,7 +299,7 @@ final class NetworkTransport: DeviceTransport {
         }
         guard !pairingPromptShowing else { return }
         pairingPromptShowing = true
-        prompt(hubName) { [weak self] pin in
+        prompt(LinkPairingRequest(hubName: hubName, pinSource: client.pinSource)) { [weak self] pin in
             guard let self = self else { return }
             self.pairingPromptShowing = false
             self.pairingAnswered(pin)
@@ -251,14 +315,19 @@ final class NetworkTransport: DeviceTransport {
             // A hub that asks to pair has refused any token we hold (revoked,
             // or the hub was reset).  Keeping it would let the composite
             // auto-select this hub again at once and ask for the PIN again.
-            tokens.removeToken(forHub: hubID)
+            tokens.removeToken(forHub: tokenHubID)
             onPairingCancelled?()
             return
         }
         // The hub gives a client 30 s to authenticate; a slower answer finds
-        // the socket closed and a reconnect under way.  Hold the PIN for it.
+        // the socket closed.  Hold the PIN for the next connection, and open
+        // one now when no reconnect is coming (the hub closed with 4001).
         guard case .awaitingAuth = client.state else {
             pendingPIN = pin
+            if isSessionDown, reconnectWork == nil, let url = url {
+                wantConnection = true
+                dial(url)
+            }
             return
         }
         sendPIN(pin)
@@ -270,7 +339,7 @@ final class NetworkTransport: DeviceTransport {
             switch result {
             case .success(let token):
                 // An open-access hub grants a session without a token.
-                if !token.isEmpty { self.tokens.setToken(token, forHub: self.hubID) }
+                if !token.isEmpty { self.tokens.setToken(token, forHub: self.tokenHubID) }
             case .failure(let error):
                 self.errorSubject.send("Pairing failed: \(error)")
                 // A wrong PIN leaves the hub waiting; ask again.
@@ -290,8 +359,7 @@ final class NetworkTransport: DeviceTransport {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.wantConnection else { return }
             self.reconnectWork = nil
-            self.client.connect(to: url, clientName: self.clientName,
-                                token: self.tokens.token(forHub: self.hubID))
+            self.dial(url)
         }
         reconnectWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
@@ -397,12 +465,14 @@ final class NetworkTransport: DeviceTransport {
     /// major 1 (spec 1.3, 7.4).  A legacy board, or one behind a hub older
     /// than 1.3 that does not say, would run a paged request as an unrelated
     /// 1.1.6 opcode, some of which reset the device or overwrite a preset.
-    private func isRefusedUntilHubsReportProtocol(_ index: UInt16) -> Bool {
+    private func refusesPagedRequest(_ index: UInt16) -> Bool {
         index >> 8 != 0 && !protocolSubject.value.isPaged
     }
 
+    /// Writes, the fire-and-forget ones included, go through the client,
+    /// which holds back anything beyond the hub's `max_inflight` (spec 7.2).
     func sendControlRequest(request: UInt8, value: UInt16, index: UInt16, data: Data) {
-        guard !isRefusedUntilHubsReportProtocol(index) else { return }
+        guard !refusesPagedRequest(index) else { return }
         guard let handle = boundHandle else { return }
         let req = LinkCmdRequest(tag: 0, handle: handle, direction: .set, bRequest: request,
                                  wValue: value, wIndex: index, payload: data)
@@ -414,7 +484,7 @@ final class NetworkTransport: DeviceTransport {
 
     func sendControlResult(request: UInt8, value: UInt16, index: UInt16, data: Data,
                            completion: @escaping (LinkStatus) -> Void) {
-        guard !isRefusedUntilHubsReportProtocol(index) else { completion(.unsupported); return }
+        guard !refusesPagedRequest(index) else { completion(.unsupported); return }
         guard let handle = boundHandle else { completion(.noDevice); return }
         let req = LinkCmdRequest(tag: 0, handle: handle, direction: .set, bRequest: request,
                                  wValue: value, wIndex: index, payload: data)
@@ -432,7 +502,7 @@ final class NetworkTransport: DeviceTransport {
 
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16)
         -> Result<Data, LinkStatus> {
-        guard !isRefusedUntilHubsReportProtocol(index) else { return .failure(.unsupported) }
+        guard !refusesPagedRequest(index) else { return .failure(.unsupported) }
         guard let handle = boundHandle else { return .failure(.noDevice) }
         // A main-thread caller cannot be left waiting on the network: with no
         // ready session the answer is known now, so give it without a wait.
@@ -476,20 +546,28 @@ final class NetworkTransport: DeviceTransport {
 
     /// A hub without the `lock` capability serialises commands itself, so the
     /// step is skipped (spec 7.7).  Any other failure to get the lock fails
-    /// the flow rather than letting it run unlocked.
+    /// the flow rather than letting it run unlocked.  A viewer is refused
+    /// `denied`, which is about this console's role, not another's lock.
     func acquireDeviceLock(reason: String, timeout: TimeInterval) -> Bool {
         guard client.capabilities.contains(LinkCapability.lock.rawValue) else { return true }
         guard let handle = boundHandle else { return false }
         let ms = Int(min(timeout, DeviceLock.maxTimeout) * 1000)
-        var granted = false
+        var outcome: Result<Void, LinkClientError> = .failure(.timeout)
         waitFor { done in
             self.client.acquireLock(handle: handle, reason: reason, timeoutMs: ms) { result in
-                if case .success = result { granted = true }
+                outcome = result
                 done()
             }
         }
-        if !granted { DeviceLock.notice.post() }
-        return granted
+        switch outcome {
+        case .success:
+            return true
+        case .failure(.rejected(let code, _)) where code == LinkErrorCode.denied:
+            DeviceLock.notice.post(DeviceLock.deniedMessage)
+        case .failure:
+            DeviceLock.notice.post()
+        }
+        return false
     }
 
     /// Fire and forget: the release travels on the same socket after the

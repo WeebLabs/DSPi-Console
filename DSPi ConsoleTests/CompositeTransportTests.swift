@@ -24,6 +24,27 @@ final class CompositeTransportTests: XCTestCase {
                       tls: false, host: "10.0.0.2", port: 11915, isManual: false)
     }
 
+    /// A typed address that resolves to a hub Bonjour also lists is one hub:
+    /// the browsed entry wins, so its transport is fed a single address.
+    func testAManualEntryForABrowsedHubIsTheSameHub() {
+        let (local, _, _) = makeLocal()
+        let fake = LinkClientFake()
+        let composite = CompositeTransport(local: local, tokens: LinkTokenStore(service: "t-\(UUID())"),
+                                           clientName: "T") { fake }
+        let browsed = hub("hub-1", serials: ["REMOTE0000REMOTE"])
+        var typed = hub("HUB-1", serials: ["REMOTE0000REMOTE"])
+        typed.host = "studio.local"
+        typed.isManual = true
+        composite.updateHubs([browsed, typed])
+        let remote = composite.availableDevices.filter { $0.isRemote }
+        XCTAssertEqual(remote.count, 1)
+        XCTAssertTrue(remote[0].routes.isEmpty, "one route, not two")
+
+        composite.selectDevice(remote[0])
+        composite.updateHubs([browsed, typed])
+        XCTAssertEqual(fake.connectCalls.map { $0.0.host }, ["10.0.0.2"], "dialled once, at the browsed address")
+    }
+
     func testAdvertisedRemoteDevicesAppearBeforeConnecting() {
         let (local, _, _) = makeLocal()
         let composite = CompositeTransport(local: local, tokens: LinkTokenStore(service: "t-\(UUID())"),

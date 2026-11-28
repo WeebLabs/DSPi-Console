@@ -12,25 +12,25 @@ import AppKit
 import SwiftUI
 
 enum PairingPrompt {
-    /// Ask for the six-digit code the hub is showing.  `reply` gets the code,
-    /// or nil when the user cancels, exactly once.  Main thread only.
+    /// Ask for the hub's six-digit PIN.  `reply` gets the code, or nil when
+    /// the user cancels, exactly once.  Main thread only.
     @MainActor
-    static func ask(hubName: String, reply: @escaping (String?) -> Void) {
+    static func ask(_ request: LinkPairingRequest, reply: @escaping (String?) -> Void) {
         let center = PairingPromptCenter.shared
         if let window = NSApp.windows.first(where: { $0.title == "DSPi Console" }),
            window.isVisible, window.attachedSheet == nil || center.current != nil {
-            center.present(hubName: hubName, reply: reply)
+            center.present(hubName: request.hubName, pinSource: request.pinSource, reply: reply)
         } else {
-            reply(askWithAlert(hubName: hubName))
+            reply(askWithAlert(request))
         }
     }
 
     /// The fallback when no window can carry the sheet.
     @MainActor
-    private static func askWithAlert(hubName: String) -> String? {
+    private static func askWithAlert(_ request: LinkPairingRequest) -> String? {
         let alert = NSAlert()
-        alert.messageText = "Pair with \(hubName)"
-        alert.informativeText = instructions(hubName)
+        alert.messageText = "Pair with \(request.hubName)"
+        alert.informativeText = instructions(request.hubName, pinSource: request.pinSource)
         alert.alertStyle = .informational
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 160, height: 24))
         field.placeholderString = "000000"
@@ -45,8 +45,16 @@ enum PairingPrompt {
         return pin.isEmpty ? nil : pin
     }
 
-    static func instructions(_ hubName: String) -> String {
-        "On \(hubName), open Settings > Networking and choose Allow a New Client, then enter the code it shows."
+    /// Worded from the hub's `pin_source` (spec 6.2): a pairing window shows
+    /// a fresh PIN on the hub, while a fixed PIN (a bridge, which has no
+    /// screen) is the one chosen when the hub was set up.
+    static func instructions(_ hubName: String, pinSource: LinkPinSource = .window) -> String {
+        switch pinSource {
+        case .window:
+            return "Enter the PIN shown on \(hubName). On a DSPi Console hub, open Settings > Networking and choose Allow a New Client to show one."
+        case .fixed:
+            return "Enter the PIN of \(hubName), the one chosen when the hub was set up."
+        }
     }
 
     /// The PIN is six digits (spec 6.2); anything else typed is dropped.
@@ -64,14 +72,16 @@ final class PairingPromptCenter: ObservableObject {
     struct Request: Identifiable {
         let id = UUID()
         let hubName: String
+        let pinSource: LinkPinSource
         let reply: (String?) -> Void
     }
 
     @Published private(set) var current: Request?
     private var waiting: [Request] = []
 
-    func present(hubName: String, reply: @escaping (String?) -> Void) {
-        let request = Request(hubName: hubName, reply: reply)
+    func present(hubName: String, pinSource: LinkPinSource = .window,
+                 reply: @escaping (String?) -> Void) {
+        let request = Request(hubName: hubName, pinSource: pinSource, reply: reply)
         if current == nil { current = request } else { waiting.append(request) }
     }
 
@@ -93,13 +103,14 @@ final class PairingPromptCenter: ObservableObject {
 /// The sheet itself, laid out like the rename sheets.
 struct PairingSheet: View {
     let hubName: String
+    let pinSource: LinkPinSource
     let onAnswer: (String?) -> Void
     @State private var pin = ""
 
     var body: some View {
         VStack(spacing: 16) {
             Text("Pair with \(hubName)").font(.headline)
-            Text(PairingPrompt.instructions(hubName))
+            Text(PairingPrompt.instructions(hubName, pinSource: pinSource))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)

@@ -50,8 +50,8 @@ class AppState: ObservableObject {
             tokens: LinkTokenStore(),
             clientName: Host.current().localizedName ?? "DSPi Console",
             makeClient: { LinkClient() })
-        composite.pairingPrompt = { hubName, reply in
-            MainActor.assumeIsolated { PairingPrompt.ask(hubName: hubName, reply: reply) }
+        composite.pairingPrompt = { request, reply in
+            MainActor.assumeIsolated { PairingPrompt.ask(request, reply: reply) }
         }
         return composite
     }()

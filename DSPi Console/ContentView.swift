@@ -1036,7 +1036,7 @@ struct ContentView: View {
         // way than its buttons counts as Cancel, so the hub is always answered.
         .sheet(item: Binding(get: { pairing.current },
                              set: { if $0 == nil { pairing.answer(nil) } })) { request in
-            PairingSheet(hubName: request.hubName) { pin in
+            PairingSheet(hubName: request.hubName, pinSource: request.pinSource) { pin in
                 pairing.answer(pin.flatMap { $0.isEmpty ? nil : $0 })
             }
         }

@@ -46,16 +46,45 @@ struct DiscoveredHub: Identifiable, Equatable {
         return URL(string: "\(tls ? "wss" : "ws")://\(urlHost):\(port)\(path)")
     }
 
-    /// The plain-HTTP discovery endpoint (spec 3.2), which names the hub.
+    /// The discovery endpoint (spec 3.2), which names the hub.  It lives at
+    /// /dspi/v1/info whatever path the WebSocket uses.
     var infoURL: URL? {
-        guard var url = webSocketURL?.absoluteString else { return nil }
-        url = url.replacingOccurrences(of: tls ? "wss://" : "ws://", with: tls ? "https://" : "http://")
-        return URL(string: url + "/info")
+        let urlHost = isIPv6Literal
+            ? "[\(host.replacingOccurrences(of: "%", with: "%25"))]" : host
+        return URL(string: "\(tls ? "https" : "http")://\(urlHost):\(port)/dspi/v1/info")
     }
 
     /// "host:port" for display, bracketing an IPv6 literal.
     var displayAddress: String {
         isIPv6Literal ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+}
+
+/// The fields of a hub's info document (spec 3.2) a client uses.  Anything
+/// unreadable is left out rather than failing the document.
+struct HubInfoDocument: Decodable {
+    struct Hub: Decodable {
+        let id: String
+        let name: String?
+        let kind: String?
+    }
+    let hub: Hub
+    let auth: String?
+    let tls: Bool?
+    let ws: String?
+    /// Serials of the devices listed, skipping any entry without one.
+    let serials: [String]
+
+    enum CodingKeys: String, CodingKey { case hub, auth, tls, ws, devices }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hub = try c.decode(Hub.self, forKey: .hub)
+        auth = try? c.decodeIfPresent(String.self, forKey: .auth)
+        tls = try? c.decodeIfPresent(Bool.self, forKey: .tls)
+        ws = try? c.decodeIfPresent(String.self, forKey: .ws)
+        let devices = (try? c.decodeIfPresent([JSONValue].self, forKey: .devices)) ?? nil
+        serials = (devices ?? []).compactMap { $0.objectValue?["serial"]?.stringValue }
     }
 }
 
@@ -331,38 +360,73 @@ final class HubBrowser: ObservableObject {
         return (trimmed, defaultPort)
     }
 
-    /// Add a hub by typed address (see parseAddress).  Resolved to a real id
-    /// on hello.
+    /// Add a hub by typed address (see parseAddress).  It is listed at once
+    /// under a stand-in id and resolved to the hub's own id, name and URL by
+    /// the info endpoint (spec 3.3), so its token is keyed by `hid`.
     func addManual(_ text: String) {
         guard let (host, port) = Self.parseAddress(text) else { return }
         let hub = DiscoveredHub(id: "manual:\(host):\(port)", name: host, kind: "unknown",
                                 authMode: "pin", deviceCount: 0, serials: [], path: "/dspi/v1",
                                 tls: false, host: host, port: port, isManual: true)
-        manual.removeAll { $0.id == hub.id }
+        manual.removeAll { $0.host == host && $0.port == port }
         manual.append(hub)
         publish()
-        checkManualIsSelf(hub)
+        fetchManualInfo(host: host, port: port, attempt: 0)
     }
 
-    /// A typed address carries no hub id until something asks.  The info
-    /// endpoint answers without a session, so ask it whether this is us.
-    private func checkManualIsSelf(_ hub: DiscoveredHub) {
-        guard let own = ownHubID, let url = hub.infoURL else { return }
-        let id = hub.id
+    /// First retry after a manual hub's info endpoint did not answer; doubles
+    /// up to 60 s while the entry stays.  Tests shorten it.
+    var infoRetryBase: TimeInterval = 5
+    /// Manual entries ("host|port") whose info request is in flight, so a
+    /// retry and a refresh never run two chains for one hub.
+    private var infoFetches = Set<String>()
+
+    /// The info endpoint answers without a session.  A hub that is down when
+    /// added is asked again later, since until it answers its devices are
+    /// unknown and its id is only a stand-in.
+    private func fetchManualInfo(host: String, port: Int, attempt: Int) {
+        let key = "\(host)|\(port)"
+        guard !infoFetches.contains(key),
+              let hub = manual.first(where: { $0.host == host && $0.port == port }),
+              let url = hub.infoURL else { return }
+        infoFetches.insert(key)
         fetchInfo(url) { [weak self] data in
-            struct Info: Decodable { struct Hub: Decodable { let id: String }; let hub: Hub }
-            guard let data = data, let info = try? JSONDecoder().decode(Info.self, from: data),
-                  info.hub.id.lowercased() == own else { return }
+            let info = data.flatMap { try? JSONDecoder().decode(HubInfoDocument.self, from: $0) }
             Task { @MainActor in
-                guard let self = self, let index = self.manual.firstIndex(where: { $0.id == id }) else { return }
-                self.manual[index].isSelf = true
-                self.publish()
+                guard let self = self else { return }
+                self.infoFetches.remove(key)
+                guard let info = info else {
+                    let delay = min(60, self.infoRetryBase * pow(2, Double(attempt)))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.fetchManualInfo(host: host, port: port, attempt: attempt + 1)
+                    }
+                    return
+                }
+                self.applyInfo(info, host: host, port: port)
             }
         }
     }
 
+    private func applyInfo(_ info: HubInfoDocument, host: String, port: Int) {
+        guard let index = manual.firstIndex(where: { $0.host == host && $0.port == port }) else { return }
+        var hub = manual[index]
+        if !info.hub.id.isEmpty { hub.id = info.hub.id }
+        if let name = info.hub.name, !name.isEmpty { hub.name = name }
+        if let kind = info.hub.kind { hub.kind = kind }
+        if let auth = info.auth { hub.authMode = auth }
+        hub.tls = info.tls ?? false
+        if let ws = info.ws, ws.hasPrefix("/") { hub.path = ws }
+        let serials = info.serials
+        hub.serials = serials
+        hub.deviceCount = serials.count
+        hub.isSelf = ownHubID.map { hub.id.lowercased() == $0 } ?? false
+        guard hub != manual[index] else { return }
+        manual[index] = hub
+        publish()
+    }
+
     func removeManual(_ hub: DiscoveredHub) {
-        manual.removeAll { $0.id == hub.id }
+        manual.removeAll { $0.host == hub.host && $0.port == hub.port }
         publish()
     }
 
@@ -447,7 +511,14 @@ final class HubBrowser: ObservableObject {
     /// connection to the hub fails: the socket may have died because the hub
     /// is on a new address.
     func refreshAddress(ofHub id: String) {
-        guard let name = browsed.first(where: { $0.value.id == id })?.key else { return }
+        guard let name = browsed.first(where: { $0.value.id == id })?.key else {
+            // A typed address cannot move, but the hub behind it may have
+            // changed its id, URL or devices since it was added.
+            if let hub = manual.first(where: { $0.id == id }) {
+                fetchManualInfo(host: hub.host, port: hub.port, attempt: 0)
+            }
+            return
+        }
         resolve(name: name)
     }
 

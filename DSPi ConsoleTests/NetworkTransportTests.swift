@@ -207,7 +207,7 @@ final class NetworkTransportTests: XCTestCase {
     func testPairingPromptRunsAndStoresToken() {
         let (t, client, tokens) = make()
         var prompted: String?
-        t.pairingPrompt = { name, reply in prompted = name; reply("123456") }
+        t.pairingPrompt = { request, reply in prompted = request.hubName; reply("123456") }
         t.connect(to: URL(string: "ws://10.0.0.2:11915/dspi/v1")!)
         XCTAssertNil(client.connectCalls.first?.1, "no token yet")
         client.setState(.awaitingAuth(needsPairing: true))
@@ -452,6 +452,182 @@ final class NetworkTransportTests: XCTestCase {
         client.setState(.ready)
         XCTAssertFalse(t.isConnected)
         XCTAssertEqual(t.errorMessage?.contains("Update DSPi Console"), true, t.errorMessage ?? "nil")
+    }
+
+    // MARK: Close codes (spec 5)
+
+    private let hubURL = URL(string: "ws://10.0.0.2:11915/dspi/v1")!
+
+    private func waitPast(_ seconds: TimeInterval) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    /// A protocol error (4000) or a normal close (1000) would only repeat:
+    /// the transport stays down, and browse news does not redial it.
+    func testFinalCloseCodesDoNotReconnect() {
+        for code in [4000, 1000] {
+            let (t, client, _) = make()
+            t.connect(to: hubURL)
+            client.setState(.ready)
+            client.lastCloseCode = code
+            client.setState(.failed("closed"))
+            waitPast(1.3)
+            XCTAssertEqual(client.connectCalls.count, 1, "no reconnect after \(code)")
+            t.hubSeen(at: URL(string: "ws://10.0.0.9:11915/dspi/v1")!, reappeared: true)
+            XCTAssertEqual(client.connectCalls.count, 1, "nor on a new address")
+        }
+    }
+
+    func testHubRestartReconnectsWithBackoff() {
+        let (t, client, _) = make()
+        t.connect(to: hubURL)
+        client.setState(.ready)
+        client.lastCloseCode = 4003
+        client.setState(.failed("hub shutting down"))
+        XCTAssertEqual(client.connectCalls.count, 1, "not at once")
+        waitPast(1.3)
+        XCTAssertEqual(client.connectCalls.count, 2, "after the first 1 s step")
+    }
+
+    /// A revoked token (4002) is dropped, and the transport comes straight
+    /// back without one, so the hub asks to pair and the prompt shows.
+    func testRevokedTokenIsDroppedAndPairingAsked() {
+        let (t, client, tokens) = make()
+        tokens.setToken("old-token", forHub: "hub-1")
+        var prompted = 0
+        t.pairingPrompt = { _, _ in prompted += 1 }
+        t.connect(to: hubURL)
+        XCTAssertEqual(client.connectCalls.last?.1, "old-token")
+        client.setState(.ready)
+
+        client.lastCloseCode = 4002
+        client.setState(.failed("access revoked"))
+        XCTAssertNil(tokens.token(forHub: "hub-1"), "the revoked token is forgotten")
+        XCTAssertEqual(client.connectCalls.count, 2, "back at once")
+        XCTAssertNil(client.connectCalls.last?.1, "with no token to offer")
+        client.setState(.awaitingAuth(needsPairing: true))
+        XCTAssertEqual(prompted, 1)
+    }
+
+    /// The auth deadline (4001) closing the socket under an open prompt is
+    /// not retried on its own; the PIN, when it comes, opens a new session
+    /// and is sent there.
+    func testAuthDeadlineWaitsForThePromptThenReconnects() {
+        let (t, client, _) = make()
+        var answer: ((String?) -> Void)?
+        t.pairingPrompt = { _, reply in answer = reply }
+        t.connect(to: hubURL)
+        client.setState(.awaitingAuth(needsPairing: true))
+        client.lastCloseCode = 4001
+        client.setState(.failed("authentication timed out"))
+        waitPast(1.3)
+        XCTAssertEqual(client.connectCalls.count, 1, "no reconnect loop while the user types")
+
+        answer?("123456")
+        XCTAssertEqual(client.connectCalls.count, 2, "the PIN opens a new session")
+        client.lastCloseCode = nil
+        client.setState(.awaitingAuth(needsPairing: true))
+        XCTAssertEqual(client.pairCalls, ["123456"])
+    }
+
+    func testAuthDeadlineWithNoPromptStops() {
+        let (t, client, _) = make()
+        t.connect(to: hubURL)
+        client.lastCloseCode = 4001
+        client.setState(.failed("authentication timed out"))
+        waitPast(1.3)
+        XCTAssertEqual(client.connectCalls.count, 1)
+    }
+
+    // MARK: Pairing words and token keys (spec 6.2)
+
+    func testThePromptIsToldWhereThePINComesFrom() {
+        let (t, client, _) = make()
+        var request: LinkPairingRequest?
+        t.pairingPrompt = { r, _ in request = r }
+        client.pinSource = .fixed
+        t.connect(to: hubURL)
+        client.setState(.awaitingAuth(needsPairing: true))
+        XCTAssertEqual(request, LinkPairingRequest(hubName: "Studio", pinSource: .fixed))
+    }
+
+    func testPromptWordingFollowsThePINSource() {
+        let window = PairingPrompt.instructions("Studio", pinSource: .window)
+        let fixed = PairingPrompt.instructions("Bridge", pinSource: .fixed)
+        XCTAssertTrue(window.contains("shown on Studio"), window)
+        XCTAssertTrue(window.contains("Allow a New Client"), window)
+        XCTAssertFalse(fixed.contains("Allow a New Client"), "a bridge has no such setting")
+        XCTAssertFalse(fixed.contains("shown"), "nothing is shown on a fixed-PIN hub")
+        XCTAssertTrue(fixed.contains("PIN of Bridge"), fixed)
+    }
+
+    /// A typed address is known by a stand-in id until the hello names the
+    /// hub; the paired token is stored under the hub's own id.
+    func testPairedTokenIsKeyedByTheHelloHubID() {
+        let client = LinkClientFake()
+        let tokens = LinkTokenStore(service: "test-\(UUID().uuidString)")
+        let t = NetworkTransport(client: client, hubID: "manual:10.0.0.2:11915", hubName: "10.0.0.2",
+                                 tokens: tokens, clientName: "Tester")
+        t.pairingPrompt = { _, reply in reply("123456") }
+        client.hubInfo = LinkHubInfo(id: "8c1f-real", name: "Studio", kind: .console)
+        t.connect(to: hubURL)
+        client.setState(.awaitingAuth(needsPairing: true))
+        XCTAssertEqual(tokens.token(forHub: "8c1f-real"), "tok-abc")
+        XCTAssertNil(tokens.token(forHub: "manual:10.0.0.2:11915"))
+    }
+
+    /// A token an earlier build stored under the stand-in id is offered once
+    /// and moved to the real id when its session is ready.
+    func testATokenStoredUnderAStandInIdMovesToTheRealOne() {
+        let client = LinkClientFake()
+        let tokens = LinkTokenStore(service: "test-\(UUID().uuidString)")
+        tokens.setToken("legacy", forHub: "manual:10.0.0.2:11915")
+        let t = NetworkTransport(client: client, hubID: "manual:10.0.0.2:11915", hubName: "10.0.0.2",
+                                 tokens: tokens, clientName: "Tester")
+        client.hubInfo = LinkHubInfo(id: "8c1f-real", name: "Studio", kind: .console)
+        t.connect(to: hubURL)
+        XCTAssertEqual(client.connectCalls.last?.1, "legacy")
+        client.setState(.ready)
+        XCTAssertEqual(tokens.token(forHub: "8c1f-real"), "legacy")
+        XCTAssertNil(tokens.token(forHub: "manual:10.0.0.2:11915"))
+    }
+
+    /// A browsed hub's token is never offered to a different hub that now
+    /// answers at its address.
+    func testATokenIsNotOfferedToAnotherHub() {
+        let (t, client, tokens) = make()
+        tokens.setToken("mine", forHub: "hub-1")
+        client.hubInfo = LinkHubInfo(id: "someone-else", name: "Other", kind: .bridge)
+        t.connect(to: hubURL)
+        XCTAssertNil(client.connectCalls.last?.1)
+    }
+
+    // MARK: Lock refusals (spec 7.7)
+
+    func testAViewersRefusedLockSaysItCannotMakeChanges() {
+        let (t, client, _) = make()
+        client.capabilities = ["cmd", "lock"]
+        t.bind(serial: "AAAA")
+        client.setDevices([info("AAAA", handle: 0)])
+        client.setState(.ready)
+
+        client.lockResult = .failure(.rejected(code: LinkErrorCode.denied, message: "viewer"))
+        XCTAssertFalse(offMain { t.acquireDeviceLock(reason: "Saving preset", timeout: 5) })
+        XCTAssertEqual(DeviceLock.refusalMessage, DeviceLock.deniedMessage)
+        XCTAssertNotEqual(DeviceLock.deniedMessage, DeviceLock.lockedMessage)
+
+        client.lockResult = .failure(.rejected(code: LinkErrorCode.locked, message: nil))
+        XCTAssertFalse(offMain { t.acquireDeviceLock(reason: "Saving preset", timeout: 5) })
+        XCTAssertEqual(DeviceLock.refusalMessage, DeviceLock.lockedMessage)
+        XCTAssertEqual(presetFailureText(PRESET_STATUS_LOCKED), DeviceLock.lockedMessage)
+    }
+
+    private func offMain<T>(_ body: @escaping () -> T) -> T {
+        let e = expectation(description: "off main")
+        var out: T?
+        DispatchQueue.global().async { out = body(); e.fulfill() }
+        wait(for: [e], timeout: 10)
+        return out!
     }
 
     /// The protocol notice does not wipe an unrelated error already shown.

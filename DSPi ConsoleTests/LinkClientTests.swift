@@ -264,6 +264,36 @@ final class LinkClientTests: XCTestCase {
         XCTAssertEqual(pageZero.status, .denied)
     }
 
+    /// A burst wider than the hub's `max_inflight` (8) against a slow device:
+    /// the client holds the excess back, so nothing is refused RATE_LIMITED.
+    func testABurstBeyondMaxInflightIsPacedNotRefused() throws {
+        let short = shortPayload
+        device.responder = { request in
+            if request.commandID == Self.levels.id { Thread.sleep(forTimeInterval: 0.01) }
+            return LinkCmdResponse(tag: request.tag, status: .ok,
+                                   payload: request.direction == .get ? short : Data())
+        }
+        let (client, _) = try connectAndPair(name: "Burst")
+        XCTAssertEqual(client.limits?.maxInflight, 8)
+
+        let done = expectation(description: "burst")
+        done.expectedFulfillmentCount = 24
+        var statuses: [LinkStatus] = []
+        for i in 0..<24 {
+            client.command(LinkCmdRequest(tag: 0, handle: hub.currentHandle, direction: .get,
+                                          bRequest: Self.levels.number, wValue: UInt16(i),
+                                          wIndex: Self.levels.usbIndex, wLength: 4)) { r in
+                statuses.append(r.status)
+                done.fulfill()
+            }
+        }
+        XCTAssertLessThanOrEqual(client.commandsInFlight, 8)
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(statuses, Array(repeating: .ok, count: 24))
+        let order = device.executed.filter { $0.commandID == Self.levels.id }.map { $0.wValue }
+        XCTAssertEqual(order, (0..<24).map { UInt16($0) }, "executed in the order issued")
+    }
+
     func testCommandBeforeReadyAnswersNoDevice() throws {
         let client = makeClient()
         let response = try run(client, LinkCmdRequest(tag: 7, handle: 0, direction: .get,

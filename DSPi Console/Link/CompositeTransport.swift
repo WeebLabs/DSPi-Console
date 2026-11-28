@@ -22,7 +22,7 @@ final class CompositeTransport: DeviceTransport {
     private let makeClient: () -> LinkClientProtocol
     /// Asks the user for a hub's pairing code.  nil means pairing cannot be
     /// offered (headless), and connecting to a pin hub without a token fails.
-    var pairingPrompt: ((String, @escaping (String?) -> Void) -> Void)?
+    var pairingPrompt: ((LinkPairingRequest, @escaping (String?) -> Void) -> Void)?
     /// Called on the main thread with a hub id when its connection fails, so
     /// the browser can look the hub's address up again.
     var hubUnreachable: ((String) -> Void)?
@@ -115,8 +115,12 @@ final class CompositeTransport: DeviceTransport {
     /// TXT record appear in the picker before any connection is made.  A hub
     /// we already have a transport for is told its current address, so one
     /// that came back on a new lease is dialled there; a hub that has gone
-    /// takes its unconnected transport with it.
-    func updateHubs(_ hubs: [DiscoveredHub]) {
+    /// takes its unconnected transport with it.  A typed address that turns
+    /// out to be a hub Bonjour also lists is the same hub: the first entry
+    /// (the browsed one) wins, so one transport is never fed two addresses.
+    func updateHubs(_ listed: [DiscoveredHub]) {
+        var ids = Set<String>()
+        let hubs = listed.filter { ids.insert($0.id.lowercased()).inserted }
         stateLock.lock()
         let previous = Set(knownHubs.map { $0.id })
         knownHubs = hubs

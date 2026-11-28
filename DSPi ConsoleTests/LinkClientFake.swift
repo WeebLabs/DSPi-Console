@@ -20,6 +20,8 @@ final class LinkClientFake: LinkClientProtocol {
     var hubProto: LinkProtoVersion? = LinkProtoVersion()
     var capabilities: [String] = ["cmd", "notify", "poll"]
     var limits: LinkLimits?
+    var pinSource: LinkPinSource = .window
+    var lastCloseCode: Int?
     var sessionID: LinkSessionID = 0
     var role: LinkRole?
     var devices: [LinkDeviceInfo] { devicesSubject.value }
@@ -47,8 +49,10 @@ final class LinkClientFake: LinkClientProtocol {
     func setState(_ s: LinkClientState) { stateSubject.send(s) }
     func setDevices(_ d: [LinkDeviceInfo]) { devicesSubject.send(d) }
 
-    func connect(to url: URL, clientName: String, token: String?) {
-        connectCalls.append((url, token))
+    /// The token the transport would offer, looked up for the hub id the
+    /// test set in `hubInfo` (or "hub-1", the id the tests bind to).
+    func connect(to url: URL, clientName: String, tokenForHub: @escaping (String) -> String?) {
+        connectCalls.append((url, tokenForHub(hubInfo?.id ?? "hub-1")))
     }
     func pair(pin: String, clientName: String, role: LinkRole,
               completion: @escaping (Result<String, LinkClientError>) -> Void) {

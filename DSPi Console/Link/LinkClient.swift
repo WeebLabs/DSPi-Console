@@ -29,7 +29,12 @@ final class LinkClient: LinkClientProtocol {
     /// Bulk transfers get longer: the hub itself waits 5 s for the device and
     /// the blob is thousands of bytes on the wire behind that.
     private static let bulkTimeout: TimeInterval = 15
-    private static let pingInterval: TimeInterval = 15
+    /// Keepalive (spec 4).  The hub pings every 10 s and drops a session
+    /// silent for 30 s; a pong missing for `pongTimeout` means the hub, or
+    /// the path to it, has gone, and the session fails so it reconnects.
+    /// Settable before connect so a test need not wait a minute.
+    var pingInterval: TimeInterval = 15
+    var pongTimeout: TimeInterval = 10
     /// A hub close frame and the receive failure it provokes race each other;
     /// when the failure wins, wait this long for the close code to land so the
     /// reason says "revoked" rather than "connection lost".
@@ -68,9 +73,10 @@ final class LinkClient: LinkClientProtocol {
     private var pingTimer: DispatchSourceTimer?
 
     private var clientName = "DSPi Console"
-    /// The token to offer when the hub's hello says `auth: pin`.  Cleared
-    /// once used, so a re-auth on the same socket cannot replay it.
-    private var pendingToken: String?
+    /// Looks up the token to offer, by the hub id the hello reports, when the
+    /// hello says `auth: pin`.  Cleared once used, so a re-auth on the same
+    /// socket cannot replay it.
+    private var tokenForHub: ((String) -> String?)?
 
     /// Device inventory, updated on the socket's callback thread from
     /// device.list and the device.* events.  Lock held; every change publishes
@@ -81,8 +87,16 @@ final class LinkClient: LinkClientProtocol {
     private var _hubProto: LinkProtoVersion?
     private var _capabilities: [String] = []
     private var _limits: LinkLimits?
+    private var _pinSource: LinkPinSource = .window
+    private var _lastCloseCode: Int?
     private var _sessionID: LinkSessionID = 0
     private var _role: LinkRole?
+
+    /// The last NOTIFY tag and, per handle, the firmware `seq` of the last
+    /// packet, for spotting missed notifications (spec 8.3).  nil or absent
+    /// until the first one, which sets the baseline.
+    private var lastNotifyTag: UInt16?
+    private var lastFirmwareSeq: [UInt8: UInt8] = [:]
 
     private var _onNotify: ((LinkNotifyFrame) -> Void)?
     private var _onPoll: ((LinkPollFrame) -> Void)?
@@ -103,7 +117,11 @@ final class LinkClient: LinkClientProtocol {
         let timeout: DispatchWorkItem
     }
     private var pendingJSON: [Int: PendingJSON] = [:]
+    /// Every command awaiting its answer, sent or still queued.
     private var pendingCommands: [UInt16: PendingCommand] = [:]
+    /// Commands held back until the hub has a free in-flight slot, in the
+    /// order they were issued (spec 7.2 `max_inflight`, 8.2 ordering).
+    private var unsentCommands: [(tag: UInt16, frame: Data)] = []
 
     // MARK: - Protocol properties
 
@@ -112,6 +130,8 @@ final class LinkClient: LinkClientProtocol {
     var hubProto: LinkProtoVersion? { sync { _hubProto } }
     var capabilities: [String] { sync { _capabilities } }
     var limits: LinkLimits? { sync { _limits } }
+    var pinSource: LinkPinSource { sync { _pinSource } }
+    var lastCloseCode: Int? { sync { _lastCloseCode } }
     var sessionID: LinkSessionID { sync { _sessionID } }
     var role: LinkRole? { sync { _role } }
 
@@ -130,7 +150,7 @@ final class LinkClient: LinkClientProtocol {
 
     // MARK: - Connect
 
-    func connect(to url: URL, clientName: String, token: String?) {
+    func connect(to url: URL, clientName: String, tokenForHub: @escaping (String) -> String?) {
         let generation: Int = sync {
             // Reuse: whatever a previous session left behind goes now, with its
             // pending requests failed, before the new socket exists.
@@ -139,7 +159,7 @@ final class LinkClient: LinkClientProtocol {
             self.clientName = clientName
             // Stored before the socket exists: the hub's hello can arrive
             // before connect returns, and that is when the token is offered.
-            pendingToken = token
+            self.tokenForHub = tokenForHub
             phase = .connecting
             return self.generation
         }
@@ -194,16 +214,21 @@ final class LinkClient: LinkClientProtocol {
 
     func command(_ request: LinkCmdRequest, completion: @escaping (LinkCmdResponse) -> Void) {
         var outbound = request
-        var generation = 0
-        var task: URLSessionWebSocketTask?
 
-        let accepted: Bool = sync {
-            guard phase == .ready, let live = self.task else { return false }
+        let refusal: LinkStatus? = sync {
+            // Before the session is ready there is no device the hub could
+            // reach on our behalf, and NO_DEVICE is the status the data plane
+            // has for exactly that (spec 8.1); it is also what the hub itself
+            // answers with when nothing is attached, so callers need no second
+            // code path.
+            guard phase == .ready, task != nil else { return .noDevice }
+            // The hub would refuse it anyway; say so without the round trip.
+            if Self.exceedsPayloadLimit(request, _limits) { return .tooLarge }
+
             let tag = nextTag
             nextTag = nextTag == UInt16.max ? 1 : nextTag &+ 1
             outbound.tag = tag
-            generation = self.generation
-            task = live
+            let generation = self.generation
 
             // The registry's BULK flag, by command ID (STORE.ALL_PARAMS and its
             // chunked form); every page reuses the same command numbers.
@@ -215,23 +240,46 @@ final class LinkClient: LinkClientProtocol {
             pendingCommands[tag] = PendingCommand(tag: tag, completion: completion, timeout: work)
             queue.asyncAfter(deadline: .now() + (isBulk ? Self.bulkTimeout : Self.requestTimeout),
                              execute: work)
-            return true
+
+            // Queued behind anything already waiting, so the hub still sees
+            // the commands in the order they were issued.
+            unsentCommands.append((tag, LinkFrame.cmdRequest(outbound).encode()))
+            pumpCommandsLocked()
+            return nil
         }
 
-        guard accepted, let task = task else {
-            // Before the session is ready there is no device the hub could
-            // reach on our behalf, and NO_DEVICE is the status the data plane
-            // has for exactly that (spec 8.1); it is also what the hub itself
-            // answers with when nothing is attached, so callers need no second
-            // code path.
-            return main { completion(LinkCmdResponse(tag: request.tag, status: .noDevice)) }
-        }
-
-        let frame = LinkFrame.cmdRequest(outbound).encode()
-        task.send(.data(frame)) { [weak self] error in
-            if error != nil { self?.socketFailed(generation: generation, error: error) }
+        if let refusal = refusal {
+            main { completion(LinkCmdResponse(tag: request.tag, status: refusal)) }
         }
     }
+
+    /// True when the hub's `max_payload` (spec 7.2) rules the request out: a
+    /// SET's payload, or the bytes a GET asks for, since the limit applies to
+    /// either direction.
+    static func exceedsPayloadLimit(_ request: LinkCmdRequest, _ limits: LinkLimits?) -> Bool {
+        guard let max = limits?.maxPayload, max > 0 else { return false }
+        let size = request.direction == .set ? request.payload.count : Int(request.wLength)
+        return size > max
+    }
+
+    /// Send queued commands while the hub has in-flight slots free (spec 7.2
+    /// `max_inflight`): the excess waits here rather than going out to be
+    /// refused RATE_LIMITED.  Sent under the lock so two callers cannot
+    /// reorder each other's frames.  Lock held.
+    private func pumpCommandsLocked() {
+        guard phase == .ready, let task = task else { return }
+        let cap = max(1, _limits?.maxInflight ?? Int.max)
+        let generation = self.generation
+        while !unsentCommands.isEmpty, pendingCommands.count - unsentCommands.count < cap {
+            let next = unsentCommands.removeFirst()
+            task.send(.data(next.frame)) { [weak self] error in
+                if error != nil { self?.socketFailed(generation: generation, error: error) }
+            }
+        }
+    }
+
+    /// Commands sent and not yet answered, for tests.
+    var commandsInFlight: Int { sync { pendingCommands.count - unsentCommands.count } }
 
     // MARK: - Snapshot, polls and locks
 
@@ -331,13 +379,24 @@ final class LinkClient: LinkClientProtocol {
         main { pending.completion(.failure(.timeout)) }
     }
 
+    /// A command still queued when its time runs out never reached the hub;
+    /// it is answered RATE_LIMITED (it never got an in-flight slot), which the
+    /// command layer retries, rather than TIMEOUT, which would say it may
+    /// have run.  A sent one gives up its slot so the queue keeps moving.
     private func timeOutCommand(tag: UInt16, generation: Int) {
-        let pending: PendingCommand? = sync {
-            guard generation == self.generation else { return nil }
-            return pendingCommands.removeValue(forKey: tag)
+        let answer: (PendingCommand, LinkStatus)? = sync {
+            guard generation == self.generation,
+                  let pending = pendingCommands.removeValue(forKey: tag) else { return nil }
+            var status = LinkStatus.timeout
+            if let index = unsentCommands.firstIndex(where: { $0.tag == tag }) {
+                unsentCommands.remove(at: index)
+                status = .rateLimited
+            }
+            pumpCommandsLocked()
+            return (pending, status)
         }
-        guard let pending = pending else { return }
-        main { pending.completion(LinkCmdResponse(tag: tag, status: .timeout)) }
+        guard let (pending, status) = answer else { return }
+        main { pending.completion(LinkCmdResponse(tag: tag, status: status)) }
     }
 
     // MARK: - Receive loop
@@ -402,13 +461,19 @@ final class LinkClient: LinkClientProtocol {
             let pending: PendingCommand? = sync {
                 guard let p = pendingCommands.removeValue(forKey: response.tag) else { return nil }
                 p.timeout.cancel()
+                pumpCommandsLocked()
                 return p
             }
             guard let pending = pending else { return }
             main { pending.completion(response) }
 
         case .notify(let frame):
-            let handler = sync { _onNotify }
+            let (handler, resync, missed) = sync { (_onNotify, _onResync, checkNotifySequenceLocked(frame)) }
+            // A missed notification is handled as a RESYNC (reason 0) would
+            // be: the transport re-reads the device, then takes this packet.
+            if let resync = resync {
+                for handle in missed { main { resync(LinkResyncFrame(handle: handle, reason: 0)) } }
+            }
             if let handler = handler { main { handler(frame) } }
 
         case .poll(let frame):
@@ -424,6 +489,28 @@ final class LinkClient: LinkClientProtocol {
         }
     }
 
+    /// The handles this frame shows notifications were missed for (spec 8.3,
+    /// 12): a gap in the session's NOTIFY tags could have been any device's,
+    /// a gap in the firmware's 8-bit `seq` only this one's.  The first frame
+    /// of a session, and of a device, only sets the baseline.  Lock held.
+    private func checkNotifySequenceLocked(_ frame: LinkNotifyFrame) -> [UInt8] {
+        var stale = Set<UInt8>()
+        if let last = lastNotifyTag, frame.tag != last &+ 1 {
+            stale.formUnion(inventory.map { UInt8(truncatingIfNeeded: $0.handle) })
+            stale.insert(frame.handle)
+        }
+        lastNotifyTag = frame.tag
+
+        let packet = frame.packet
+        // A v2 packet: version byte 0x02, `seq` at byte 3.
+        if packet.count > 3, packet[packet.startIndex] == 0x02 {
+            let seq = packet[packet.startIndex + 3]
+            if let last = lastFirmwareSeq[frame.handle], seq != last &+ 1 { stale.insert(frame.handle) }
+            lastFirmwareSeq[frame.handle] = seq
+        }
+        return stale.sorted()
+    }
+
     // MARK: - Session lifecycle
 
     private func handleHubHello(_ hello: LinkHelloHub) {
@@ -432,6 +519,7 @@ final class LinkClient: LinkClientProtocol {
             _hubProto = hello.proto
             _capabilities = hello.caps
             _limits = hello.limits
+            _pinSource = hello.pinSource ?? .window
         }
 
         switch hello.auth {
@@ -445,24 +533,21 @@ final class LinkClient: LinkClientProtocol {
                 .authPair(LinkAuthPair(id: id, pin: Self.openAccessPIN, name: name, role: nil))
             }, requiresReady: false) { [weak self] result in
                 guard let self = self else { return }
-                if case .success(let ok) = result, let body = try? ok.decodeBody(LinkAuthOkBody.self),
-                   body.session != 0 {
+                if case .success(let ok) = result, let body = try? ok.decodeBody(LinkAuthOkBody.self) {
                     self.becameReady(session: body.session, role: body.role)
                 } else {
-                    // Without our id every notification would look foreign
-                    // (or, with id 0, every unattributed change like ours), so
-                    // a session we cannot name is not one worth driving: fail
-                    // and let the transport reconnect with backoff.
-                    self.shutdown(generation: self.sync { self.generation },
-                                  newState: .failed("hub did not report a session id"),
-                                  closeNormally: true)
+                    // The courtesy pair failed, but the session is open and
+                    // admin all the same (spec 6.1).  Carry on without an id:
+                    // session 0 matches no NOTIFY origin, so nothing is taken
+                    // for our own echo and only echo suppression is lost.
+                    self.becameReady(session: 0, role: .admin)
                 }
             }
 
         case .pin:
             let token: String? = sync {
-                let t = pendingToken
-                pendingToken = nil
+                let t = tokenForHub?(hello.hub.id)
+                tokenForHub = nil
                 phase = .awaitingAuth
                 return t
             }
@@ -516,11 +601,18 @@ final class LinkClient: LinkClientProtocol {
         publishDevices(snapshot)
     }
 
+    /// A device that is new, or back online, has restarted its firmware
+    /// `seq`, so its next packet sets a fresh baseline instead of a gap.
     private func upsertDevice(_ device: LinkDeviceInfo) {
         let snapshot: [LinkDeviceInfo] = sync {
+            let handle = UInt8(truncatingIfNeeded: device.handle)
             if let index = inventory.firstIndex(where: { $0.handle == device.handle }) {
+                if inventory[index].state != .online, device.state == .online {
+                    lastFirmwareSeq[handle] = nil
+                }
                 inventory[index] = device
             } else {
+                lastFirmwareSeq[handle] = nil
                 inventory.append(device)
             }
             return inventory
@@ -531,6 +623,7 @@ final class LinkClient: LinkClientProtocol {
     private func removeDevice(handle: Int) {
         let snapshot: [LinkDeviceInfo] = sync {
             inventory.removeAll { $0.handle == handle }
+            lastFirmwareSeq[UInt8(truncatingIfNeeded: handle)] = nil
             return inventory
         }
         publishDevices(snapshot)
@@ -540,12 +633,23 @@ final class LinkClient: LinkClientProtocol {
 
     private func startPing(task: URLSessionWebSocketTask, generation: Int) {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + Self.pingInterval, repeating: Self.pingInterval)
+        let interval = pingInterval
+        let pongTimeout = self.pongTimeout
+        timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self, weak task] in
             guard let self = self, let task = task else { return }
-            // A ping that cannot be written is the earliest evidence the socket
-            // is gone; URLSession answers the hub's own pings by itself.
+            // An unanswered ping means the hub or the path to it is gone even
+            // though the socket has not said so (spec 4): fail the session so
+            // the transport reconnects.  A ping that cannot be written is the
+            // earliest evidence of all.  URLSession answers the hub's pings.
+            let deadline = DispatchWorkItem { [weak self] in
+                self?.shutdown(generation: generation,
+                               newState: .failed("the hub stopped answering"),
+                               closeNormally: false)
+            }
+            self.queue.asyncAfter(deadline: .now() + pongTimeout, execute: deadline)
             task.sendPing { error in
+                deadline.cancel()
                 if let error = error { self.socketFailed(generation: generation, error: error) }
             }
         }
@@ -569,16 +673,24 @@ final class LinkClient: LinkClientProtocol {
         guard let task = task else { return }
 
         if let code = closeCode(of: task), code != 0 {
-            return shutdown(generation: generation, newState: .failed(Self.reason(forCloseCode: code)),
-                            closeNormally: false)
+            return closed(generation: generation, code: code)
         }
         queue.asyncAfter(deadline: .now() + Self.closeCodeGrace) { [weak self] in
             guard let self = self else { return }
             let late = self.closeCode(of: task) ?? 0
-            let reason = late != 0 ? Self.reason(forCloseCode: late)
-                                   : (error?.localizedDescription ?? "connection lost")
-            self.shutdown(generation: generation, newState: .failed(reason), closeNormally: false)
+            if late != 0 { return self.closed(generation: generation, code: late) }
+            self.shutdown(generation: generation,
+                          newState: .failed(error?.localizedDescription ?? "connection lost"),
+                          closeNormally: false)
         }
+    }
+
+    /// The hub closed with `code`; kept for the transport, whose next step
+    /// depends on it (spec 5), before the failed state is published.
+    private func closed(generation: Int, code: Int) {
+        sync { if generation == self.generation { _lastCloseCode = code } }
+        shutdown(generation: generation, newState: .failed(Self.reason(forCloseCode: code)),
+                 closeNormally: false)
     }
 
     /// URLSessionWebSocketTask.CloseCode has no cases for the protocol's
@@ -593,6 +705,8 @@ final class LinkClient: LinkClientProtocol {
     private static func reason(forCloseCode code: Int) -> String {
         switch code {
         case 1000: return "hub closed the connection"
+        case 1001: return "the hub lost contact with this console"
+        case 1011, 1013: return "the hub could not keep up with this console"
         case 4000: return "protocol error"
         case 4001: return "authentication timed out"
         case 4002: return "access revoked"
@@ -620,9 +734,10 @@ final class LinkClient: LinkClientProtocol {
             cmdPending = Array(pendingCommands.values)
             pendingJSON.removeAll()
             pendingCommands.removeAll()
+            unsentCommands.removeAll()
             _sessionID = 0
             _role = nil
-            pendingToken = nil
+            tokenForHub = nil
             return true
         }
         guard proceed else { return }
@@ -647,6 +762,7 @@ final class LinkClient: LinkClientProtocol {
         let cmdPending = Array(pendingCommands.values)
         pendingJSON.removeAll()
         pendingCommands.removeAll()
+        unsentCommands.removeAll()
         pingTimer?.cancel()
         pingTimer = nil
         task?.cancel()
@@ -655,9 +771,13 @@ final class LinkClient: LinkClientProtocol {
         _hubProto = nil
         _capabilities = []
         _limits = nil
+        _pinSource = .window
+        _lastCloseCode = nil
         _sessionID = 0
         _role = nil
-        pendingToken = nil
+        tokenForHub = nil
+        lastNotifyTag = nil
+        lastFirmwareSeq = [:]
         phase = .idle
 
         for pending in jsonPending { pending.timeout.cancel() }
