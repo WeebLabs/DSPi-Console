@@ -34,7 +34,7 @@
     {"id": 544, "name": "STORE.OUTPUT_CONFIG_MODE", "classes": {"get": "read", "set": "config"}, "note": "replaces 0x98 SET_OUTPUT_CONFIG_MODE"},
     {"id": 545, "name": "STORE.OUTPUT_CONFIG_SAVE", "classes": {"set": "config"}, "note": "replaces 0x52 SAVE_OUTPUT_CONFIG"},
     {"id": 560, "name": "STORE.FACTORY_RESET", "classes": {"set": "config"}, "note": "replaces 0x53 FACTORY_RESET; erases all stored configuration"},
-    {"id": 576, "name": "STORE.ALL_PARAMS", "classes": {"get": "read", "set": "control"}, "note": "replaces 0xA1 SET_ALL_PARAMS; rewrites all live parameters under a muted restart; in output-config mode with-preset (STORE.OUTPUT_CONFIG_MODE 1) it also applies output pins, I2S, S/PDIF and ADAT configuration, an accepted trade-off (spec 6.3); exactly 6136 bytes; a bridge routes it to its bulk buffer"},
+    {"id": 576, "name": "STORE.ALL_PARAMS", "classes": {"get": "read", "set": "control"}, "note": "replaces 0xA1 SET_ALL_PARAMS; rewrites all live parameters under a muted restart; in output-config mode with-preset (STORE.OUTPUT_CONFIG_MODE 1) it also applies output pins, I2S, S/PDIF and ADAT configuration, an accepted trade-off (spec 6.3); exactly the blob size (6292 bytes at wire V37); a bridge routes it to its bulk buffer"},
     {"id": 577, "name": "STORE.ALL_PARAMS_CHUNK", "classes": {"get": "read", "set": "control"}, "note": "replaces 0xA3 SET_ALL_PARAMS_CHUNK; USB only: a bridge gets 0x16 VC_ERR_BLOCKED"},
     {"id": 784, "name": "INPUT.SOURCE", "classes": {"get": "read", "set": "control"}, "note": "replaces 0xE0 SET_INPUT_SOURCE; the listening-state choice a control user makes, though it restarts the input"},
     {"id": 785, "name": "INPUT.STATUS", "classes": {"get": "read"}},
@@ -46,6 +46,7 @@
     {"id": 805, "name": "INPUT.SPDIF_RX_PIN_AVAIL", "classes": {"get": "read"}, "note": "pin availability query (firmware pin_availability_query_spec.md section 8), a pure read"},
     {"id": 806, "name": "INPUT.SPDIF_RX_COUNT", "classes": {"get": "read", "set": "config"}, "note": "S/PDIF input block count (firmware input_enable_plan.md); claims GPIOs like the pin SETs"},
     {"id": 807, "name": "INPUT.SPDIF_RX_ENABLE", "classes": {"get": "read", "set": "config"}, "note": "S/PDIF input block switch; replaces the per-input enable at 0x0323 (retired) and 0xE9 SET_SPDIF_INPUT_ENABLE"},
+    {"id": 808, "name": "INPUT.SPDIF_RX_BITSTREAM_STATUS", "classes": {"get": "read"}, "note": "IEC 61937 bitstream status (firmware ac3_decoding_spec.md section 3.2)"},
     {"id": 816, "name": "INPUT.I2S_RX_PIN", "classes": {"get": "read", "set": "config"}, "note": "replaces 0xF1 SET_I2S_RX_PIN"},
     {"id": 817, "name": "INPUT.I2S_RX_CHANNELS", "classes": {"get": "read", "set": "config"}, "note": "replaces 0xF3 SET_I2S_INPUT_CHANNELS"},
     {"id": 818, "name": "INPUT.I2S_RX_RATE", "classes": {"get": "read", "set": "config"}, "note": "replaces 0xED SET_INPUT_RATE"},
@@ -58,6 +59,7 @@
     {"id": 836, "name": "INPUT.ADAT_RX_PIN_AVAIL", "classes": {"get": "read"}, "note": "pin availability query (firmware pin_availability_query_spec.md section 8), a pure read"},
     {"id": 848, "name": "INPUT.LG_SOUND_SYNC_ENABLE", "classes": {"get": "read", "set": "control"}, "note": "replaces 0xE6 SET_LG_SOUND_SYNC_ENABLE"},
     {"id": 849, "name": "INPUT.LG_SOUND_SYNC_STATUS", "classes": {"get": "read"}},
+    {"id": 864, "name": "INPUT.DECODE_CONFIG", "classes": {"get": "read", "set": "control"}, "note": "AC-3 and DTS decode settings; a sound setting like the limiter, no pins"},
     {"id": 1040, "name": "OUTPUT.TYPE", "classes": {"get": "read", "set": "config"}, "note": "replaces 0xC0 SET_OUTPUT_TYPE"},
     {"id": 1041, "name": "OUTPUT.PIN", "classes": {"get": "read", "set": "config"}, "note": "replaces 0x7C SET_OUTPUT_PIN"},
     {"id": 1042, "name": "OUTPUT.PIN_AVAIL", "classes": {"get": "read"}, "note": "pin availability query (firmware pin_availability_query_spec.md section 8), a pure read"},
@@ -254,6 +256,8 @@
     {"id": 61522, "name": "DIAG.WIRECAP_READ", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_WIRECAP builds"},
     {"id": 61523, "name": "DIAG.WIRECAP_CLKGEN", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_WIRECAP builds"},
     {"id": 61524, "name": "DIAG.WIRECAP_CLKGEN_GLITCH", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_WIRECAP builds"},
-    {"id": 61525, "name": "DIAG.WIRECAP_RATE", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_WIRECAP builds"}
+    {"id": 61525, "name": "DIAG.WIRECAP_RATE", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_WIRECAP builds"},
+    {"id": 61536, "name": "DIAG.AC3_BENCH_RUN", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
+    {"id": 61537, "name": "DIAG.AC3_BENCH_RESULT", "classes": {"get": "read"}, "note": "only in DSPI_AC3_BENCH builds"}
   ]
 }

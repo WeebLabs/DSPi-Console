@@ -90,6 +90,8 @@ struct PresetSnapshot: Equatable {
     /// One entry per wire slot; slots past the device's outputs stay at the
     /// defaults on both sides, so they never show as a change.
     let limiterOutputs: [LimiterOutputSettings]
+    /// AC-3 / DTS decode settings; follow output_config_mode like the limiter.
+    var decodeConfig: DecodeConfig = .defaults
     let upmixProfiles: [UpmixProfile]
     let spatial: SpatialConfig
     let levellerEnabled: Bool
@@ -379,6 +381,21 @@ extension PresetSnapshot {
             }
             if o.linkGroup != n.linkGroup {
                 changes.append(.init(category: "Limiter", description: "\(name) limiter link: \(limiterLinkGroupName(o.linkGroup)) → \(limiterLinkGroupName(n.linkGroup))"))
+            }
+        }
+
+        // AC-3 / DTS decode settings: output_config_mode, as the limiter above.
+        if new.outputConfigMode == OUTPUT_CONFIG_MODE_WITH_PRESET, old.decodeConfig != new.decodeConfig {
+            let o = old.decodeConfig, n = new.decodeConfig
+            let drc = ["Off", "Full", "Half"]
+            if o.enabled != n.enabled {
+                changes.append(.init(category: "Decode", description: "AC-3 / DTS decoding: \(o.enabled ? "on" : "off") → \(n.enabled ? "on" : "off")"))
+            }
+            if o.drcMode != n.drcMode {
+                changes.append(.init(category: "Decode", description: "AC-3 dynamic range control: \(drc[Int(min(o.drcMode, 2))]) → \(drc[Int(min(n.drcMode, 2))])"))
+            }
+            if o.dialnormMode != n.dialnormMode {
+                changes.append(.init(category: "Decode", description: "Dialogue normalisation: \(o.dialnormMode == DECODE_DIALNORM_APPLY ? "apply" : "ignore") → \(n.dialnormMode == DECODE_DIALNORM_APPLY ? "apply" : "ignore")"))
             }
         }
 

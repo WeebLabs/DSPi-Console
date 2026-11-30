@@ -1666,6 +1666,26 @@ class DSPViewModel: ObservableObject {
     @Published var lgSoundSyncEnabled: Bool = false
     @Published var lgSoundSyncSupported: Bool = false
 
+    // AC-3 / DTS decoding on the S/PDIF input (see BitstreamDecode.swift).
+    // `decodeConfigSupported` is set by a successful INPUT.DECODE_CONFIG read,
+    // which answers on both platforms; only RP2350 actually decodes.
+    @Published var decodeConfigSupported: Bool = false
+    @Published var decodeConfig: DecodeConfig = .defaults
+    /// Live receiver view, from NOTIFY_EVT_SPDIF_FORMAT and status reads.
+    @Published var bitstreamStatus = SpdifBitstreamStatus()
+
+    /// The device decodes AC-3 and DTS (RP2350), rather than only muting them.
+    var bitstreamDecodeCapable: Bool { decodeConfigSupported && platformName == "RP2350" }
+
+    /// A S/PDIF input is the source and inputs 0-5 carry a decoded stream.
+    var spdifDecodeActive: Bool {
+        Self.isSpdifSource(inputSource) && bitstreamStatus.isDecoding
+    }
+
+    static func isSpdifSource(_ source: Int) -> Bool {
+        [INPUT_SOURCE_SPDIF, INPUT_SOURCE_SPDIF2, INPUT_SOURCE_SPDIF3, INPUT_SOURCE_SPDIF4].contains(source)
+    }
+
     // DAC hardware mute — board-level config that drives a GPIO pin into
     // the DAC's mute input before clock-stop on pipeline reset.  Per-board
     // attribute, persisted in the firmware's directory sector (not per
@@ -1959,7 +1979,7 @@ class DSPViewModel: ObservableObject {
     ///   - USB: the host-selected USB format from CoreAudio (which stays correct
     ///     while the device idles to alt 0), falling back to the live
     ///     device-reported active count only when CoreAudio can't be resolved.
-    ///   - S/PDIF (1/4/5/6): always stereo.
+    ///   - S/PDIF (1/4/5/6): stereo, or six while an AC-3 / DTS stream decodes.
     ///   - I2S: the configured I2S input channel count (2/4/6/8).
     /// CoreAudio only reflects the USB stream's format, so it must not drive the
     /// layout when a non-USB source is selected.
@@ -1967,7 +1987,7 @@ class DSPViewModel: ObservableObject {
         let base: Int
         switch inputSource {
         case INPUT_SOURCE_SPDIF, INPUT_SOURCE_SPDIF2, INPUT_SOURCE_SPDIF3, INPUT_SOURCE_SPDIF4:
-            base = BASE_MATRIX_INPUTS
+            base = bitstreamStatus.isDecoding ? DECODED_INPUT_CHANNELS : BASE_MATRIX_INPUTS
         case INPUT_SOURCE_I2S:
             base = i2sInputChannels
         case INPUT_SOURCE_ADAT:
@@ -2258,7 +2278,24 @@ class DSPViewModel: ObservableObject {
     /// An input channel's name, the one the sidebar shows (renamable, stored
     /// on the device).
     func inputChannelName(_ ch: Int) -> String {
-        channelNames.indices.contains(ch) ? channelNames[ch] : "USB \(ch + 1)"
+        let stored = channelNames.indices.contains(ch) ? channelNames[ch] : "USB \(ch + 1)"
+        // The firmware's S/PDIF defaults alternate "SPDIF L" / "SPDIF R" across
+        // every input, which reads wrong once a decoded 5.1 stream fills inputs
+        // 0-5.  Relabel only those defaults; a name the user chose is kept.
+        guard spdifDecodeActive, ch < DECODED_INPUT_CHANNELS,
+              let prefix = Self.spdifDefaultNamePrefix(stored) else { return stored }
+        return "\(prefix) \(DECODED_CHANNEL_LABELS[ch])"
+    }
+
+    /// "SPDIF" or "SPDIF 2" when `name` is a firmware S/PDIF input default
+    /// ("SPDIF L", "SPDIF 3 R"), otherwise nil.
+    static func spdifDefaultNamePrefix(_ name: String) -> String? {
+        guard name.hasSuffix(" L") || name.hasSuffix(" R") else { return nil }
+        let prefix = String(name.dropLast(2))
+        if prefix == "SPDIF" { return prefix }
+        let parts = prefix.split(separator: " ")
+        guard parts.count == 2, parts[0] == "SPDIF", let n = Int(parts[1]), (2...4).contains(n) else { return nil }
+        return prefix
     }
 
     /// Notch filter type was added in firmware 1.1.4.  Older firmware won't
@@ -2689,6 +2726,23 @@ class DSPViewModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        // S/PDIF bitstream pushes (a stream starting, stopping, or decode
+        // switching on or off).  The four state bytes are applied at once so
+        // the badge and the 2/6 input layout follow; the layout and codec
+        // bytes come from a status read.  A raw DTS CD that starts from PCM
+        // reads "other, muted" for about one frame before it is confirmed, so
+        // that state alone is not shown - the read a moment later settles it.
+        AppState.shared.interruptMonitor.onSpdifFormat = { [weak self] format, dataType, muted, flags in
+            guard let self else { return }
+            let probing = format == SPDIF_FORMAT_OTHER && muted && !self.bitstreamStatus.isBitstream
+            if !probing {
+                var s = self.bitstreamStatus
+                s.apply(format: format, dataType: dataType, muted: muted, flags: flags)
+                self.publishBitstreamStatus(s)
+            }
+            self.pollQueue.asyncAfter(deadline: .now() + (probing ? 0.05 : 0)) { self.fetchBitstreamStatus() }
+        }
+
         AppState.shared.interruptMonitor.onPinMapChanged = { [weak self] generation in
             guard let self, self.pinMap.snapshot.pinGeneration != generation else { return }
             self.refreshPinMap()
@@ -2735,6 +2789,10 @@ class DSPViewModel: ObservableObject {
                         self?.presetOccupied = 0
                         self?.presetNames = Array(repeating: "", count: 10)
                         self?.activePresetSlot = 0
+                        // Otherwise the next device inherits a 6-input layout
+                        // and stream badge until its own reads land.
+                        self?.bitstreamStatus = SpdifBitstreamStatus()
+                        self?.decodeConfigSupported = false
                     }
                 }
                 // Pin answers describe one connection; the next starts empty.
@@ -2974,6 +3032,7 @@ class DSPViewModel: ObservableObject {
             tubeMixPct: tube.mixPct,
             tubeTrimDB: tube.trimDB,
             limiterOutputs: limiter.outputs,
+            decodeConfig: decodeConfig,
             upmixProfiles: upmix.profiles,
             spatial: spatial.config(enabled: spatialEnabled),
             levellerEnabled: levellerEnabled,

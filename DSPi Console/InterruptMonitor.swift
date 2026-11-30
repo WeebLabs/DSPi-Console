@@ -225,6 +225,14 @@ struct InterruptEvent: Identifiable {
             let name = DSPViewModel.decodeInputSourceName(Data(bytes[8..<NOTIFY_INPUT_SOURCE_NAME_SIZE]))
             return "\(seqStr) v2.DeviceName                 name=\"\(name)\" src=\(sourceLabel(bytes[5]))"
 
+        case NOTIFY_EVT_SPDIF_FORMAT:
+            // 8 bytes: [ver, evt, flags, seq, format, data_type, muted, bs_flags].
+            guard bytes.count >= 8 else { return "\(seqStr) v2.SpdifFormat (short: \(bytes.count) bytes)" }
+            let formats = ["PCM", "AC-3", "DTS", "OTHER"]
+            let format = Int(bytes[4]) < formats.count ? formats[Int(bytes[4])] : "format=\(bytes[4])"
+            let dataType = bytes[5] == 0xFF ? "-" : "\(bytes[5])"
+            return "\(seqStr) v2.SpdifFormat                \(format) type=\(dataType) muted=\(bytes[6]) flags=\(String(format: "0x%02X", bytes[7]))"
+
         case NOTIFY_EVT_PIN_MAP_CHANGED:
             guard bytes.count >= 8 else { return "\(seqStr) v2.PinMapChanged (short: \(bytes.count) bytes)" }
             let gen = UInt32(bytes[4]) | UInt32(bytes[5]) << 8 | UInt32(bytes[6]) << 16 | UInt32(bytes[7]) << 24
@@ -595,6 +603,17 @@ private enum ParamOffsetDecoder {
             }
         }
 
+        // AC-3 / DTS decode settings (6284..6291), each stored plus one.
+        if off >= BULK_DECODE_OFFSET && off < BULK_DECODE_OFFSET + WIRE_DECODE_PARAMS_SIZE {
+            let raw = Int(payload.first ?? 0)
+            switch off - BULK_DECODE_OFFSET {
+            case 0: return ("decode.enabled_p1", raw == 0 ? "0 (absent)" : (raw == 2 ? "on" : "off"))
+            case 1: return ("decode.drc_mode_p1", ["absent", "off", "full", "half"].indices.contains(raw) ? ["absent", "off", "full", "half"][raw] : "\(raw)")
+            case 2: return ("decode.dialnorm_mode_p1", ["absent", "ignore", "apply"].indices.contains(raw) ? ["absent", "ignore", "apply"][raw] : "\(raw)")
+            default: break
+            }
+        }
+
         // Fallback — unknown offset
         return (String(format: "offset=0x%04X size=%d", off, sz), fmtHex(payload))
     }
@@ -742,6 +761,11 @@ class InterruptMonitor: ObservableObject {
     /// Fires on the main thread for every stored board name
     /// (NOTIFY_EVT_DEVICE_NAME); empty when cleared.
     var onDeviceName: ((_ name: String) -> Void)?
+
+    /// Fires on the main thread when the S/PDIF input's bitstream format, mute
+    /// or decode state changes (NOTIFY_EVT_SPDIF_FORMAT).  Carries format,
+    /// IEC 61937 data type (0xFF none), muted and the bs_flags byte.
+    var onSpdifFormat: ((_ format: UInt8, _ dataType: UInt8, _ muted: Bool, _ flags: UInt8) -> Void)?
 
     /// Fires on the main thread when the device's pin map may have changed
     /// (NOTIFY_EVT_PIN_MAP_CHANGED).  Carries the new pin generation.
@@ -953,6 +977,16 @@ class InterruptMonitor: ObservableObject {
             let name = DSPViewModel.decodeInputSourceName(Data(bytes[8..<NOTIFY_INPUT_SOURCE_NAME_SIZE]))
             DispatchQueue.main.async {
                 handler(name)
+            }
+        }
+
+        if let handler = onSpdifFormat,
+           bytes.count >= 8,
+           bytes[0] == NOTIFY_V2_VERSION,
+           bytes[1] == NOTIFY_EVT_SPDIF_FORMAT {
+            let format = bytes[4], dataType = bytes[5], muted = bytes[6] != 0, flags = bytes[7]
+            DispatchQueue.main.async {
+                handler(format, dataType, muted, flags)
             }
         }
 

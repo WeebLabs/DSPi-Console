@@ -10,7 +10,7 @@ for every vendor command the Console sends.
 - `legacy_map.json` maps each 1.1.6 opcode to its 1.1.7 command, and carries
   the result-code to `PIN_CONFIG_*` status mapping.
 
-Copied from firmware tag `v1.1.7-beta1` (commit `bc87a2b`). A release must
+Copied from firmware branch `release/v1.1.7` (commit `f5f0242`), ahead of the 1.1.7 tag. A release must
 replace both files with the copies from the firmware tag whose UF2 images it
 bundles, then regenerate:
 

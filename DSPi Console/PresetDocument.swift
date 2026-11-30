@@ -47,6 +47,9 @@ struct PresetDocument: Codable {
     var tube: TubeBlock?
     /// Absent when the source device had no spatializer (pre-V36).  Additive.
     var spatial: SpatialBlock?
+    /// AC-3 / DTS decode settings; absent before V37.  Additive.  They follow
+    /// output_config_mode on the device, so they apply with the hardware IO.
+    var decode: DecodeBlock?
     var channels: [ChannelBlock] = []
     var matrix: [CrosspointBlock] = []
     /// Physical wiring.  Applied only when the user opts in on import, since
@@ -68,6 +71,7 @@ struct PresetDocument: Codable {
         subharm = c.value(.subharm, nil)
         tube = c.value(.tube, nil)
         spatial = c.value(.spatial, nil)
+        decode = c.value(.decode, nil)
         channels = c.value(.channels, [])
         matrix = c.value(.matrix, [])
         io = c.value(.io, IoBlock())
@@ -438,6 +442,35 @@ struct PresetDocument: Codable {
 
         var route: UpmixRoute {
             UpmixRoute(outMask: UInt16(truncatingIfNeeded: outputMask), trimQ1: UpmixRoute.q1(fromDB: trimDb), invert: invert)
+        }
+    }
+
+    /// AC-3 / DTS decode settings.  Additive.
+    struct DecodeBlock: Codable {
+        var enabled = true
+        /// 0 off, 1 full, 2 half (AC-3 only).
+        var drcMode: Int = Int(DECODE_DRC_FULL)
+        /// 0 ignore, 1 apply.
+        var dialnormMode: Int = Int(DECODE_DIALNORM_APPLY)
+
+        init(_ c: DecodeConfig) {
+            enabled = c.enabled; drcMode = Int(c.drcMode); dialnormMode = Int(c.dialnormMode)
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = c.value(.enabled, true)
+            drcMode = c.value(.drcMode, Int(DECODE_DRC_FULL))
+            dialnormMode = c.value(.dialnormMode, Int(DECODE_DIALNORM_APPLY))
+        }
+
+        /// Out-of-range values take the defaults, as the firmware does.
+        var config: DecodeConfig {
+            var c = DecodeConfig()
+            c.enabled = enabled
+            if (0...Int(DECODE_DRC_HALF)).contains(drcMode) { c.drcMode = UInt8(drcMode) }
+            if (0...Int(DECODE_DIALNORM_APPLY)).contains(dialnormMode) { c.dialnormMode = UInt8(dialnormMode) }
+            return c
         }
     }
 

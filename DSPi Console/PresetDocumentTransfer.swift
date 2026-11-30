@@ -88,6 +88,10 @@ extension PresetDocument {
             doc.spatial = SpatialBlock(vm.spatial.config(enabled: vm.spatialEnabled))
         }
 
+        if vm.decodeConfigSupported {
+            doc.decode = DecodeBlock(vm.decodeConfig)
+        }
+
         if vm.firmwareSupportsSubharm {
             var block = SubharmBlock()
             block.enabled = vm.subharmEnabled
@@ -240,8 +244,8 @@ struct PresetApplyOptions {
     /// system would otherwise change how loud the room gets on import.
     var volumeLevels = false
 
-    /// GPIO pin assignments, clocking, ADAT, the S/PDIF & I2S input wiring and
-    /// the output limiters.  Off by default - these describe a board, not a
+    /// GPIO pin assignments, clocking, ADAT, the S/PDIF & I2S input wiring,
+    /// the output limiters and the AC-3 / DTS decode settings.  Off by default - these describe a board, not a
     /// listening setup.
     var hardwareIO = false
 }
@@ -328,6 +332,7 @@ enum PresetDocumentApply {
             steps.append(Step(blocking: true) { applyIO(doc, vm: vm, pdmEnabled: pdmEnabled,
                                                                 applySource: options.audioProcessing, report: report) })
             steps.append(Step(blocking: false) { applyLimiters(byRef, vm: vm, report: report) })
+            steps.append(Step(blocking: false) { applyDecode(doc, vm: vm, report: report) })
         }
 
         // The device ends up holding the document but nothing is written to
@@ -468,6 +473,21 @@ enum PresetDocumentApply {
                                                     releaseMs: lm.releaseMs, linkGroup: lm.linkGroup)
         }
         vm.applyLimiterSettings(targets)
+    }
+
+    /// AC-3 / DTS decode settings.  Like the limiters they follow the
+    /// firmware's output_config_mode, so they travel with the hardware IO, and
+    /// an edit in independent mode marks the output configuration dirty.
+    private static func applyDecode(_ doc: PresetDocument, vm: DSPViewModel, report: PresetApplyReport) {
+        guard let block = doc.decode else { return }
+        guard vm.decodeConfigSupported else {
+            report.skip("AC-3 / DTS decode settings (not supported by this firmware)")
+            return
+        }
+        let config = block.config
+        guard config != vm.decodeConfig else { return }
+        SettingsSaveCoordinator.shared.beginOutputEdit()
+        vm.setDecodeConfig(config)
     }
 
     private static func preamp(_ doc: PresetDocument, input: Int) -> Float {

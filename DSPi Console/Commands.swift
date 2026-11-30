@@ -92,6 +92,7 @@ extension DSPViewModel {
         rta.fetchCaps()
         fetchAdatConfig()
         fetchAdatInputConfig()
+        fetchDecodeConfig()
         guard transport.generation == generation else { return }
 
         // Generation, GPIO set and owners; the per-function sweep waits for a
@@ -236,6 +237,20 @@ extension DSPViewModel {
         SampleRatePollState.decimator = (SampleRatePollState.decimator + 1) & 0x0F
         if SampleRatePollState.decimator == 0 {
             fetchSampleRate()
+        }
+
+        // Decode state.  SPDIF_FORMAT events drive it, but a lost event would
+        // leave the 2/6 input layout stuck, so re-read whenever the live input
+        // count disagrees.  While decoding, also re-read at the slow cadence:
+        // the firmware pushes nothing when a stream's layout or dialnorm
+        // changes (a 2.0 advert inside a 5.1 programme).
+        DispatchQueue.main.async {
+            guard self.decodeConfigSupported, Self.isSpdifSource(self.inputSource) else { return }
+            let mismatch = (activeInputs >= DECODED_INPUT_CHANNELS) != self.bitstreamStatus.isDecoding
+            if (mismatch && SampleRatePollState.decimator & 3 == 0)
+                || (self.bitstreamStatus.isDecoding && SampleRatePollState.decimator == 0) {
+                DispatchQueue.global(qos: .utility).async { self.fetchBitstreamStatus() }
+            }
         }
     }
 
@@ -3464,8 +3479,8 @@ extension DSPViewModel {
         // accepted.  A short or wrong-version payload means incompatible
         // firmware - the device is still connected, so don't disconnect (avoids
         // a reconnect loop); just record the version so the UI can react.
-        // Requiring the full V36 size keeps the last section (spatializer,
-        // offset 6252..6283) in range along with every section before it.
+        // Requiring the full V37 size keeps the last section (decode settings,
+        // offset 6284..6291) in range along with every section before it.
         guard data.count >= Int(BULK_PARAMS_SIZE), Int(data[0]) == WIRE_FORMAT_VERSION else {
             DispatchQueue.main.async { self.firmwareWireFormatVersion = Int(data.first ?? 0) }
             return false
@@ -3710,6 +3725,9 @@ extension DSPViewModel {
         // --- Stereo Spatializer (offset 6252, WireSpatialParams 32 bytes, V36) ---
         let spConfig = SpatialConfig(packet: data, at: BULK_SPATIAL_OFFSET)
 
+        // --- AC-3 / DTS decode settings (offset 6284, 8 bytes, V37) ---
+        let decodeCfg = DecodeConfig.fromBulk(data, at: BULK_DECODE_OFFSET)
+
         // --- Subharmonic Synthesizer (offset 5944, WireSubharmParams 36 bytes) ---
         // `solo` is deliberately not on the wire, so it is not parsed here and a
         // bulk apply can never switch the program signal off.
@@ -3814,6 +3832,10 @@ extension DSPViewModel {
             if self.upmix.profiles != umProfiles { self.upmix.profiles = umProfiles }
             self.spatialEnabled = spConfig.enabled
             self.spatial.load(spConfig)
+
+            // Every V37 image carries the section, on both platforms.
+            self.decodeConfigSupported = true
+            if self.decodeConfig != decodeCfg { self.decodeConfig = decodeCfg }
 
             self.channelDelays = delays
 
@@ -4618,6 +4640,11 @@ extension DSPViewModel {
             let pin = payload[0] == 0 ? ADAT_PIN_DEFAULT : payload[0]
             if self.adatPin != pin { self.adatPin = pin }
             self.adatStatus.pin = pin
+            return
+        }
+
+        // decode settings (BULK_DECODE_OFFSET..+2, stored plus one).
+        if sz == 1 && applyNotifiedDecodeParam(offset: off, payload: payload) {
             return
         }
 

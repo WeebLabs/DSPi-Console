@@ -54,8 +54,8 @@ final class SubharmWireTests: XCTestCase {
     /// 5944; V30 grew it to 36 by tail-appending, taking the flat layout from
     /// 5960 to 5980 bytes (spec §4).
     func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 36)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6284)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 37)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 6292)
         XCTAssertEqual(BULK_SUBHARM_OFFSET, 5944)
         XCTAssertEqual(WIRE_SUBHARM_PARAMS_SIZE, 36)
         // It sits immediately after the 44-byte upmixer section (V25).

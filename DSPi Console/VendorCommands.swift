@@ -81,13 +81,13 @@ enum VC {
         static let OUTPUT_CONFIG_SAVE = VendorCommand(0x0221)
         /// Reset the live state to factory defaults; stored presets are kept and no flash is written. SET.
         static let FACTORY_RESET = VendorCommand(0x0230)
-        /// WireBulkParams V36; a SET must be the whole struct. GET and SET.
+        /// WireBulkParams V37; a SET must be the whole struct. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
         /// WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order. GET and SET.
         static let ALL_PARAMS_CHUNK = VendorCommand(0x0241)
     }
 
-    /// Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names.
+    /// Source select, S/PDIF RX, I2S RX, ADAT RX, LG Sound Sync, source names, AC-3 and DTS decode.
     enum INPUT {
         static let page: UInt8 = 0x03
         /// Active input source; a SET switches source on the main loop. GET and SET.
@@ -110,6 +110,8 @@ enum VC {
         static let SPDIF_RX_COUNT = VendorCommand(0x0326)
         /// S/PDIF input block switch, 0 or 1. GET and SET.
         static let SPDIF_RX_ENABLE = VendorCommand(0x0327)
+        /// IEC 61937 bitstream status: format, data type, mute, flags, burst fields, decode load and stream info. GET.
+        static let SPDIF_RX_BITSTREAM_STATUS = VendorCommand(0x0328)
         /// Data GPIO of one I2S RX stereo pair; 0xFF restores its default. GET and SET.
         static let I2S_RX_PIN = VendorCommand(0x0330)
         /// I2S input channel count, 2, 4, 6 or 8. GET and SET.
@@ -134,6 +136,8 @@ enum VC {
         static let LG_SOUND_SYNC_ENABLE = VendorCommand(0x0350)
         /// LG Sound Sync status packet. GET.
         static let LG_SOUND_SYNC_STATUS = VendorCommand(0x0351)
+        /// AC-3 and DTS decode: u8 enable, u8 AC-3 DRC mode (0 off, 1 full, 2 half), u8 dialnorm mode (0 ignore, 1 apply), u8 0. GET and SET.
+        static let DECODE_CONFIG = VendorCommand(0x0360)
     }
 
     /// Output type and pins, output latency, ADAT TX, DAC hardware mute.
@@ -578,6 +582,10 @@ enum VC {
         static let WIRECAP_CLKGEN_GLITCH = VendorCommand(0xF054)
         /// Request an output rate change through the host path, u32 Hz (USB input only). SET, DSPI_WIRECAP builds only.
         static let WIRECAP_RATE = VendorCommand(0xF055)
+        /// Start a decode bench run: u8 codec (0 AC-3, 1 DTS), u32 passes over the embedded frames (0 runs 10). SET, DSPI_AC3_BENCH builds only.
+        static let AC3_BENCH_RUN = VendorCommand(0xF060)
+        /// Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings. GET, DSPI_AC3_BENCH builds only.
+        static let AC3_BENCH_RESULT = VendorCommand(0xF061)
     }
 }
 
@@ -585,7 +593,7 @@ extension VendorCommandRegistry {
     static let pages: [VendorPageInfo] = [
         VendorPageInfo(number: 0x01, name: "SYS", revision: 1),
         VendorPageInfo(number: 0x02, name: "STORE", revision: 1),
-        VendorPageInfo(number: 0x03, name: "INPUT", revision: 1),
+        VendorPageInfo(number: 0x03, name: "INPUT", revision: 2),
         VendorPageInfo(number: 0x04, name: "OUTPUT", revision: 1),
         VendorPageInfo(number: 0x05, name: "ROUTE", revision: 1),
         VendorPageInfo(number: 0x06, name: "FILTER", revision: 1),
@@ -722,7 +730,7 @@ extension VendorCommandRegistry {
                           flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS, pageName: "STORE", name: "ALL_PARAMS",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(6284), setMin: 0, setMax: 0,
+                          getLength: .fixed(6292), setMin: 0, setMax: 0,
                           flags: [.bulk, .deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS_CHUNK, pageName: "STORE", name: "ALL_PARAMS_CHUNK",
                           hasGet: true, hasSet: true, address: .offset,
@@ -767,6 +775,10 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.INPUT.SPDIF_RX_ENABLE, pageName: "INPUT", name: "SPDIF_RX_ENABLE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.INPUT.SPDIF_RX_BITSTREAM_STATUS, pageName: "INPUT", name: "SPDIF_RX_BITSTREAM_STATUS",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(16), setMin: 0, setMax: 0,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.INPUT.I2S_RX_PIN, pageName: "INPUT", name: "I2S_RX_PIN",
                           hasGet: true, hasSet: true, address: .i2sPair,
@@ -815,6 +827,10 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.INPUT.LG_SOUND_SYNC_STATUS, pageName: "INPUT", name: "LG_SOUND_SYNC_STATUS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(16), setMin: 0, setMax: 0,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.INPUT.DECODE_CONFIG, pageName: "INPUT", name: "DECODE_CONFIG",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.OUTPUT.TYPE, pageName: "OUTPUT", name: "TYPE",
                           hasGet: true, hasSet: true, address: .slot,
@@ -1604,5 +1620,13 @@ extension VendorCommandRegistry {
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 4, setMax: 4,
                           flags: [], build: "DSPI_WIRECAP"),
+        VendorCommandInfo(command: VC.DIAG.AC3_BENCH_RUN, pageName: "DIAG", name: "AC3_BENCH_RUN",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 5, setMax: 5,
+                          flags: [], build: "DSPI_AC3_BENCH"),
+        VendorCommandInfo(command: VC.DIAG.AC3_BENCH_RESULT, pageName: "DIAG", name: "AC3_BENCH_RESULT",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(48), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_AC3_BENCH"),
     ]
 }

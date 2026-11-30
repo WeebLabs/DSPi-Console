@@ -566,6 +566,10 @@ let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restore
 // Channel name request codes
 
 // Bulk parameter transfer request codes
+/// Wire format V37 (AC-3 / DTS decode): appends an 8-byte WireDecodeParams
+/// section at offset 6284 (BULK_DECODE_OFFSET, BitstreamDecode.swift), taking
+/// the layout to 6292 bytes.  Both platforms.  V33 was held by the firmware's
+/// decode branch before it landed as V37 and never shipped.
 /// Wire format V36 (Stereo Spatializer): appends a 32-byte WireSpatialParams
 /// section at offset 6252, taking the layout to 6284 bytes.  Both platforms.
 /// Wire format V35 (Upmixer v2): appends a 116-byte WireUpmixV2Params section
@@ -628,12 +632,13 @@ let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restore
 /// (appending the detector/apply channel masks), shifting every section after the
 /// leveller by +4 and the flat layout from 5872 to 5876 bytes (RP2350).
 /// Compatibility is intentionally broken - only this layout is accepted.
-let WIRE_FORMAT_VERSION: Int            = 36
-/// Full V36 bulk transfer size (RP2350; RP2040 zero-pads the same layout).
+let WIRE_FORMAT_VERSION: Int            = 37
+/// Full V37 bulk transfer size (RP2350; RP2040 zero-pads the same layout).
 /// V26/V27/V28 all reused bytes inside existing sections; V29 appended the
 /// subharm section, V30 grew it from 16 to 36 bytes, V31 appended tube, V32
-/// the limiter, V35 the upmixer v2 profiles and V36 the spatializer.
-let BULK_PARAMS_SIZE: UInt16            = 6284
+/// the limiter, V35 the upmixer v2 profiles, V36 the spatializer and V37 the
+/// decode settings.
+let BULK_PARAMS_SIZE: UInt16            = 6292
 let WIRE_BULK_PARAMS_V19_SIZE: Int      = 5876
 
 // --- V16 absolute section offsets (see 8-channel-usb-input spec §9) ---
@@ -712,8 +717,8 @@ let WIRE_LIMITER_PARAMS_SIZE: Int       = WIRE_LIMITER_OUTPUT_SIZE * WIRE_MAX_OU
 /// 44-byte base (+36) and its extension (+80).
 let BULK_UPMIX2_OFFSET: Int             = 6136
 let WIRE_UPMIX2_PARAMS_SIZE: Int        = 116
-/// WireSpatialParams (V36), byte-identical to SpatialConfigPacket.  The last
-/// section, so it takes the image to its full size.
+/// WireSpatialParams (V36), byte-identical to SpatialConfigPacket.  Followed
+/// by the V37 decode section at BULK_DECODE_OFFSET.
 let BULK_SPATIAL_OFFSET: Int            = 6252
 
 /// Bytes per WireCrosspoint (enabled, phase_invert, reserved[2], gain_db).

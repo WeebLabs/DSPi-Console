@@ -1124,6 +1124,7 @@ struct GlobalSettingsDraft: Equatable {
 /// so we can detect/revert changes that haven't been flashed yet.
 struct OutputConfigSnapshot: Equatable {
     var limiterOutputs: [LimiterOutputSettings]
+    var decodeConfig: DecodeConfig
     var outputPins: [UInt8]
     var outputSlotTypes: [UInt8]
     var i2sBckPin: UInt8
@@ -1151,8 +1152,8 @@ struct OutputConfigSnapshot: Equatable {
 ///
 ///  - Global parameters: staged in `globalDraft` and not applied until saved
 ///    (the firmware setters apply + persist on Save).
-///  - Output config (independent mode only): pin/type/clock/RX and output
-///    limiter edits apply LIVE to RAM as they're made; "dirty" means they
+///  - Output config (independent mode only): pin/type/clock/RX, output
+///    limiter and AC-3 / DTS decode edits apply LIVE to RAM as they're made; "dirty" means they
 ///    haven't been flashed yet.
 ///    Save calls `saveOutputConfig()`; Revert re-applies the captured baseline.
 ///  - Input source and board names: typed into `sourceNameEdits` and
@@ -1252,6 +1253,7 @@ final class SettingsSaveCoordinator: ObservableObject {
     private static func snapshot(_ vm: DSPViewModel) -> OutputConfigSnapshot {
         OutputConfigSnapshot(
             limiterOutputs: vm.limiter.outputs,
+            decodeConfig: vm.decodeConfig,
             outputPins: vm.outputPins,
             outputSlotTypes: vm.outputSlotTypes,
             i2sBckPin: vm.i2sBckPin,
@@ -1531,6 +1533,7 @@ final class SettingsSaveCoordinator: ObservableObject {
                         }
                         if !targets.isEmpty { vm.applyLimiterSettings(targets) }
                     }
+                    vm.setDecodeConfig(base.decodeConfig)
                     self.outputConfigDirty = false
                 }
             }
@@ -1901,6 +1904,8 @@ struct GlobalSettingsTab: View {
         }
         // Which latency options run as themselves depends on the input source.
         .onChange(of: vm.inputSource) { _ in refreshOutputLatency() }
+        // So does a decoding bitstream, which floors the options at 4 ms.
+        .onChange(of: vm.bitstreamStatus.isDecoding) { _ in refreshOutputLatency() }
         .onChange(of: navigator.scrollTarget) { _ in
             scrollToOutputConfigIfNeeded(proxy)
         }
@@ -1944,6 +1949,9 @@ struct GlobalSettingsTab: View {
             text += " At the current sample rate the output buffer is smaller than this, so it runs as \(formatLatencyMs(option.effectiveUs))."
         }
         text += " Values less than 2ms have no effect upon USB Audio."
+        if vm.bitstreamStatus.isDecoding {
+            text += " While an AC-3 or DTS stream decodes, values below 4 ms run as 4 ms."
+        }
         return text
     }
 
@@ -8158,7 +8166,11 @@ private struct InputSourceNameRow: View {
         switch source {
         case INPUT_SOURCE_USB:  return "Audio from the computer"
         case INPUT_SOURCE_I2S:  return "External I2S device"
-        case INPUT_SOURCE_ADAT: return "Lightpipe on GPIO \(vm.adatInputPin)"
+        case INPUT_SOURCE_ADAT:
+            // 0xFF is the firmware's "no pin assigned" sentinel, not a GPIO.
+            return vm.adatInputPin == ADAT_INPUT_PIN_UNSET
+                ? "Lightpipe, no pin assigned"
+                : "Lightpipe on GPIO \(vm.adatInputPin)"
         default:
             guard let idx = vm.spdifIndex(forSource: source) else { return "" }
             let pin: UInt8? = idx == 0 ? vm.spdifRxPin
@@ -9059,6 +9071,11 @@ struct HardwareSettingsTab: View {
                 }
             }
 
+            // MARK: AC-3 / DTS Decoding
+            if section == .spdif && vm.inputSourceSupported && vm.decodeConfigSupported {
+                bitstreamDecodeSection
+            }
+
             // MARK: I2S Input
             if section == .spdif && vm.i2sInputSupported {
                 Section {
@@ -9632,6 +9649,156 @@ struct HardwareSettingsTab: View {
                 pinControl(output)
             }
         }
+    }
+
+    /// AC-3 / DTS decode settings and the live stream badge (firmware
+    /// ac3_decoding_spec.md section 7).  The settings follow output_config_mode
+    /// like the output limiter, so an edit marks the output configuration dirty
+    /// in independent mode.  RP2040 only detects and mutes, so it shows the
+    /// status alone.
+    private var bitstreamDecodeSection: some View {
+        let status = vm.bitstreamStatus
+        let config = vm.decodeConfig
+        let capable = vm.bitstreamDecodeCapable
+        func update(_ change: (inout DecodeConfig) -> Void) {
+            var c = vm.decodeConfig
+            change(&c)
+            guard c != vm.decodeConfig else { return }
+            SettingsSaveCoordinator.shared.beginOutputEdit()
+            vm.setDecodeConfig(c)
+        }
+        return Section {
+            HStack {
+                Image(systemName: "waveform.badge.magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Stream")
+                        .font(.body)
+                    Text(bitstreamStatusDetail(status, capable: capable))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(status.isDecoding ? Color.green : (status.muted ? Color.orange : Color.gray))
+                        .frame(width: 6, height: 6)
+                    Text(status.badge)
+                        .font(.body)
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if capable {
+                Toggle(isOn: Binding(
+                    get: { config.enabled },
+                    set: { en in update { $0.enabled = en } }
+                )) {
+                    HStack {
+                        Image(systemName: "power")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .frame(width: 16)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Decode AC-3 and DTS")
+                                .font(.body)
+                            Text("Decodes AC-3 and DTS to six channels: L, R, C, LFE, Ls, Rs. When off, these streams are muted.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .toggleStyle(.switch)
+                .padding(.vertical, 4)
+
+                HStack {
+                    Image(systemName: "dial.low")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Dynamic Range Control")
+                            .font(.body)
+                        Text("AC-3 only. Applies the stream's built-in compression. Off keeps full dynamic range.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { config.drcMode },
+                        set: { mode in update { $0.drcMode = mode } }
+                    )) {
+                        Text("Off").tag(DECODE_DRC_OFF)
+                        Text("Half").tag(DECODE_DRC_HALF)
+                        Text("Full").tag(DECODE_DRC_FULL)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+                .disabled(!config.enabled)
+
+                HStack {
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Dialogue Normalisation")
+                            .font(.body)
+                        Text("Apply levels dialogue across programmes, like an AV receiver. Ignore plays the stream as coded.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { config.dialnormMode },
+                        set: { mode in update { $0.dialnormMode = mode } }
+                    )) {
+                        Text("Ignore").tag(DECODE_DIALNORM_IGNORE)
+                        Text("Apply").tag(DECODE_DIALNORM_APPLY)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+                .disabled(!config.enabled)
+            }
+        } header: {
+            Label("AC-3 / DTS Decoding", systemImage: "hifispeaker.2")
+        } footer: {
+            Text(capable
+                 ? "Decoding adds a delay inherent to each format: 32 ms for AC-3 and 16 ms for DTS. Output latency below 4 ms runs as 4 ms while decoding."
+                 : "This device detects AC-3 and DTS on the S/PDIF input and mutes them so they never play as noise. Decoding needs an RP2350 device.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .onAppear {
+            let vm = self.vm
+            DispatchQueue.global(qos: .userInitiated).async { vm.fetchBitstreamStatus() }
+        }
+    }
+
+    /// The caption under the stream badge: what is decoding, or why it is silent.
+    private func bitstreamStatusDetail(_ status: SpdifBitstreamStatus, capable: Bool) -> String {
+        if status.isDecoding {
+            var text = "Decoding \(status.codecName)"
+            if let layout = status.layoutString { text += " \(layout)" }
+            text += " into inputs 1-6."
+            if vm.decodeConfig.dialnormMode == DECODE_DIALNORM_APPLY && status.dialnorm > 0 {
+                let db = status.format == SPDIF_FORMAT_AC3 ? 31 - Int(status.dialnorm) : Int(status.dialnorm)
+                if db > 0 { text += " Dialogue normalisation: -\(db) dB." }
+            }
+            return text
+        }
+        if let reason = status.muteReason(decodeEnabled: vm.decodeConfig.enabled, canDecode: capable) {
+            return reason
+        }
+        if !vm.spdifRxEnabled { return "The S/PDIF input is switched off." }
+        return "No encoded stream on the S/PDIF input."
     }
 
     /// The single S/PDIF input row — same style as an output row (color dot,
@@ -10408,7 +10575,7 @@ struct FileMenuActions {
 
         let volumeCheck = NSButton(checkboxWithTitle: "Volume levels (master and listening volume)",
                                    target: nil, action: nil)
-        let ioCheck = NSButton(checkboxWithTitle: "Hardware I/O (GPIO pins, clocks, ADAT, inputs, output limiters)",
+        let ioCheck = NSButton(checkboxWithTitle: "Hardware I/O (GPIO pins, clocks, ADAT, inputs, output limiters, AC-3/DTS decoding)",
                                target: nil, action: nil)
 
         let accessory = NSStackView(views: [volumeCheck, ioCheck])

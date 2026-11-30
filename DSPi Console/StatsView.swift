@@ -280,6 +280,8 @@ class StatsViewModel: ObservableObject {
     @Published var spdifRxPin: UInt8 = 11
     /// GPIO of the currently-active S/PDIF input (tracks inputs 2/3 too).
     @Published var spdifActiveRxPin: UInt8 = 11
+    /// IEC 61937 bitstream view (AC-3 / DTS); nil on firmware without it.
+    @Published var spdifBitstream: SpdifBitstreamStatus? = nil
     @Published var inputSourceSupported: Bool = false
 
     // LG Sound Sync runtime status (V8+ firmware).  Polled on the same
@@ -643,10 +645,19 @@ class StatsViewModel: ObservableObject {
             activePin = pd[0]
         }
 
+        // Decode diagnostics.  Skipped where the build lacks the command, so a
+        // 1.1.6-era board is not asked for it at the poll rate.
+        var bitstream: SpdifBitstreamStatus? = nil
+        if transport.implements(VC.INPUT.SPDIF_RX_BITSTREAM_STATUS, set: false) != false,
+           let bd = transport.getData(VC.INPUT.SPDIF_RX_BITSTREAM_STATUS, length: UInt16(SPDIF_BITSTREAM_STATUS_SIZE)) {
+            bitstream = SpdifBitstreamStatus.fromData(bd)
+        }
+
         DispatchQueue.main.async {
             self.spdifRxStatus = status
             self.spdifRxChannelStatus = chStatus
             self.spdifActiveRxPin = activePin
+            self.spdifBitstream = bitstream
         }
     }
 
@@ -951,6 +962,22 @@ struct StatsView: View {
                                   value: vm.spdifRxChannelStatus.wordLengthString)
                     SystemInfoRow(title: "Copy",
                                   value: vm.spdifRxChannelStatus.copyPermitted ? "Permitted" : "Prohibited")
+                }
+
+                // IEC 61937 bitstream (AC-3 / DTS), once a burst has been seen.
+                if let bs = vm.spdifBitstream, bs.isBitstream || bs.burstCount > 0 {
+                    Divider()
+                    sectionLabel("BITSTREAM")
+                    SystemInfoRow(title: "Format", value: bs.badge)
+                    SystemInfoRow(title: "Data Type", value: bs.dataType == 0xFF ? "-" : "\(bs.dataType)")
+                    SystemInfoRow(title: "Burst Period",
+                                  value: bs.burstPeriod == 0 ? "-" : "\(bs.burstPeriod) frames")
+                    SystemInfoRow(title: "Bursts", value: "\(bs.burstCount)")
+                    SystemInfoRow(title: "Pc Error", value: bs.flags & SPDIF_BS_FLAG_PC_ERROR != 0 ? "Yes" : "No")
+                    if bs.isDecoding {
+                        SystemInfoRow(title: "Decode Load", value: "\(bs.decodeCpuPct)%")
+                        SystemInfoRow(title: "Late Blocks", value: bs.lateBlocks == 255 ? "255+" : "\(bs.lateBlocks)")
+                    }
                 }
 
                 // Debug fields (from reserved bytes in status packet)
