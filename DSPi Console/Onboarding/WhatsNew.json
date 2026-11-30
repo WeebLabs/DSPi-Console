@@ -1,5 +1,20 @@
 [
   {
+    "version": "1.1.7-beta2",
+    "headline": "AC-3 and DTS decoding on the S/PDIF input",
+    "items": [
+      "On an RP2350 board, the S/PDIF input decodes AC-3 and DTS to six channels: L, R, C, LFE, Ls and Rs, on inputs 1 to 6.",
+      "Switch decoding on or off under Settings > Inputs > AC-3 / DTS Decoding. When it is off, these streams are muted.",
+      "Dynamic Range Control applies an AC-3 stream's built-in compression. Off keeps the full dynamic range.",
+      "Dialogue Normalisation evens out dialogue levels across programmes, like an AV receiver.",
+      "Decoding adds 32 ms of delay for AC-3 and 16 ms for DTS.",
+      "While a stream decodes, latency targets below 4 ms run as 4 ms.",
+      "An RP2040 board detects AC-3 and DTS and mutes them, so they never play as noise.",
+      "Stats shows the incoming stream's format and, while it decodes, the decode load.",
+      "Source Names no longer shows GPIO 255 for an ADAT input with no pin."
+    ]
+  },
+  {
     "version": "1.1.7-beta1",
     "headline": "A new protocol, input switches and the Stereo Spatializer",
     "items": [

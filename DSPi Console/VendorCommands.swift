@@ -586,6 +586,12 @@ enum VC {
         static let AC3_BENCH_RUN = VendorCommand(0xF060)
         /// Ac3BenchResult of the last or current run: state, RAM level, frames, checksum, timings. GET, DSPI_AC3_BENCH builds only.
         static let AC3_BENCH_RESULT = VendorCommand(0xF061)
+        /// DTS stage wValue, +0x100 for the last bench run's copy: u64 cycles, u32 calls, u32 units, u32 min, u32 max. GET, DSPI_AC3_BENCH builds only.
+        static let DTS_PROF = VendorCommand(0xF062)
+        /// wValue 0 live, 1 bench copy: u32 stages, u32 clk_sys Hz, XIP acc/hit x3, u32 meter us, u64 bench cycles, u32 frames, u32 min sum. GET, DSPI_AC3_BENCH builds only.
+        static let DTS_PROF_INFO = VendorCommand(0xF063)
+        /// Zero the live DTS stage totals. SET, DSPI_AC3_BENCH builds only.
+        static let DTS_PROF_RESET = VendorCommand(0xF064)
     }
 }
 
@@ -1627,6 +1633,18 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.DIAG.AC3_BENCH_RESULT, pageName: "DIAG", name: "AC3_BENCH_RESULT",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(48), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_AC3_BENCH"),
+        VendorCommandInfo(command: VC.DIAG.DTS_PROF, pageName: "DIAG", name: "DTS_PROF",
+                          hasGet: true, hasSet: false, address: .index,
+                          getLength: .fixed(24), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_AC3_BENCH"),
+        VendorCommandInfo(command: VC.DIAG.DTS_PROF_INFO, pageName: "DIAG", name: "DTS_PROF_INFO",
+                          hasGet: true, hasSet: false, address: .index,
+                          getLength: .fixed(52), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_AC3_BENCH"),
+        VendorCommandInfo(command: VC.DIAG.DTS_PROF_RESET, pageName: "DIAG", name: "DTS_PROF_RESET",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 0, setMax: 0,
                           flags: [], build: "DSPI_AC3_BENCH"),
     ]
 }

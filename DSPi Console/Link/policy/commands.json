@@ -258,6 +258,9 @@
     {"id": 61524, "name": "DIAG.WIRECAP_CLKGEN_GLITCH", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_WIRECAP builds"},
     {"id": 61525, "name": "DIAG.WIRECAP_RATE", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_WIRECAP builds"},
     {"id": 61536, "name": "DIAG.AC3_BENCH_RUN", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
-    {"id": 61537, "name": "DIAG.AC3_BENCH_RESULT", "classes": {"get": "read"}, "note": "only in DSPI_AC3_BENCH builds"}
+    {"id": 61537, "name": "DIAG.AC3_BENCH_RESULT", "classes": {"get": "read"}, "note": "only in DSPI_AC3_BENCH builds"},
+    {"id": 61538, "name": "DIAG.DTS_PROF", "classes": {"get": "read"}, "note": "only in DSPI_AC3_BENCH builds"},
+    {"id": 61539, "name": "DIAG.DTS_PROF_INFO", "classes": {"get": "read"}, "note": "only in DSPI_AC3_BENCH builds"},
+    {"id": 61540, "name": "DIAG.DTS_PROF_RESET", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"}
   ]
 }
