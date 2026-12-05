@@ -8,7 +8,7 @@ final class BitstreamDecodeWireTests: XCTestCase {
     func testCommandIdsAndLayout() {
         XCTAssertEqual(VC.INPUT.DECODE_CONFIG.id, 0x0360)
         XCTAssertEqual(VC.INPUT.SPDIF_RX_BITSTREAM_STATUS.id, 0x0328)
-        XCTAssertEqual(BULK_DECODE_OFFSET, 6284)
+        XCTAssertEqual(BULK_DECODE_OFFSET, 5912)
         XCTAssertEqual(WIRE_DECODE_PARAMS_SIZE, 8)
         XCTAssertEqual(BULK_DECODE_OFFSET + WIRE_DECODE_PARAMS_SIZE, Int(BULK_PARAMS_SIZE))
         XCTAssertEqual(NOTIFY_EVT_SPDIF_FORMAT, 0x0E)

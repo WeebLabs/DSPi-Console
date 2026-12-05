@@ -1011,7 +1011,7 @@ final class LiveCommandSweepTests: XCTestCase {
 
     /// Raw blocking SET that skips the app's local length check: the registry
     /// gives STORE.ALL_PARAMS no SET length, but the firmware takes exactly
-    /// the whole 6136-byte image (client guide, SET_ALL_PARAMS).
+    /// the whole bulk image (client guide, SET_ALL_PARAMS).
     private func rawSet(_ c: VendorCommand, value: UInt16 = 0, data: Data) -> LinkStatus {
         let done = DispatchSemaphore(value: 0)
         var result = LinkStatus.timeout
@@ -1705,7 +1705,8 @@ final class LiveCommandSweepTests: XCTestCase {
         expect("PLATFORM minor", vm.firmwareVersion?.minor, plat.map { Int($0[4]) })
         expect("PLATFORM patch", vm.firmwareVersion?.patch, plat.map { Int($0[5]) })
         expect("PLATFORM beta", vm.firmwareVersion?.beta, plat.map { Int($0[6]) })
-        expect("CORE1_MODE", { vm.fetchCore1Mode(); land(); return vm.core1Mode }(), readData(VC.SYS.CORE1_MODE).map { Int($0[0]) })
+        let core1 = readData(VC.SYS.CORE1_MODE)
+        plausible("CORE1_MODE is idle or EQ worker (1 is retired)", [0, 2].contains(core1?.first ?? 1), hex(core1))
         let sys = readData(VC.SYS.SYSTEM_STATUS)
         vm.fetchSampleRate(); land()
         expect("SYSTEM_STATUS rate (u32 @4)", vm.telemetry.sampleRateHz, u32le(sys, 4))
@@ -1733,13 +1734,12 @@ final class LiveCommandSweepTests: XCTestCase {
         let pipe = readData(VC.SYS.PIPELINE_STATS)
         let lowest = u32le(pipe, 8) ?? 0
         plausible("PIPELINE_STATS lowest prewrite (u32 @8)", lowest == UInt32.max || lowest < 100_000, "\(lowest)")
-        let pdm1 = readData(VC.SYS.PDM_STATS), tx1 = readData(VC.SYS.SPDIF_TX_STATS)
+        let tx1 = readData(VC.SYS.SPDIF_TX_STATS)
         let buf1 = readData(VC.SYS.BUFFER_STATS)
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.3))
-        let pdm2 = readData(VC.SYS.PDM_STATS), tx2 = readData(VC.SYS.SPDIF_TX_STATS)
+        let tx2 = readData(VC.SYS.SPDIF_TX_STATS)
         let buf2 = readData(VC.SYS.BUFFER_STATS)
         plausible("USB_AUDIO_STATUS packets (u32 @0) only grow", (u32le(readData(VC.SYS.USB_AUDIO_STATUS), 0) ?? 0) >= (u32le(usb, 0) ?? 0), hex(usb))
-        plausible("PDM_STATS counters only grow", (0..<4).allSatisfy { (u32le(pdm2, $0 * 4) ?? 0) >= (u32le(pdm1, $0 * 4) ?? 0) }, "\(hex(pdm1)) / \(hex(pdm2))")
         plausible("SPDIF_TX_STATS counters only grow", (0..<6).allSatisfy { (u32le(tx2, $0 * 4) ?? 0) >= (u32le(tx1, $0 * 4) ?? 0) }, "\(hex(tx1)) / \(hex(tx2))")
         plausible("SPDIF_TX_STATS total >= each slot", (0..<4).allSatisfy { (u32le(tx2, 4) ?? 0) >= (u32le(tx2, 8 + $0 * 4) ?? 0) }, hex(tx2))
         plausible("BUFFER_STATS output count (u8 @0)", (buf1?[0] ?? 9) <= 4, hex(buf1))
@@ -1808,14 +1808,21 @@ final class LiveCommandSweepTests: XCTestCase {
         for o in 0..<outputs {
             expect("OUTPUT_ENABLE[\(o)]", vm.outputEnabled[o], readData(VC.ROUTE.OUTPUT_ENABLE, UInt16(o)).map { $0[0] != 0 })
         }
-        for i in 0..<(walked[VC.OUTPUT.PIN.id] ?? 5) { vm.fetchOutputPin(output: i) }
-        for sl in 0..<(walked[VC.OUTPUT.TYPE.id] ?? 4) { vm.fetchOutputSlotType(slot: sl) }
+        let slots = walked[VC.OUTPUT.TYPE.id] ?? 4
+        for i in 0..<(walked[VC.OUTPUT.PIN.id] ?? 4) { vm.fetchOutputPin(output: i) }
+        for sl in 0..<slots {
+            vm.fetchOutputSlotType(slot: sl)
+            vm.fetchOutputPinR(slot: sl)
+            vm.fetchPwmLevel(slot: sl)
+        }
         land()
-        for i in 0..<(walked[VC.OUTPUT.PIN.id] ?? 5) {
+        for i in 0..<(walked[VC.OUTPUT.PIN.id] ?? 4) {
             expect("OUTPUT.PIN[\(i)]", vm.outputPins[i], readData(VC.OUTPUT.PIN, UInt16(i))?.first)
         }
-        for sl in 0..<(walked[VC.OUTPUT.TYPE.id] ?? 4) {
+        for sl in 0..<slots {
             expect("OUTPUT.TYPE[\(sl)]", vm.outputSlotTypes[sl], readData(VC.OUTPUT.TYPE, UInt16(sl))?.first)
+            expect("OUTPUT.PIN_R[\(sl)]", vm.outputPinsR[sl], readData(VC.OUTPUT.PIN_R, UInt16(sl))?.first)
+            expect("OUTPUT.PWM_LEVEL[\(sl)]", vm.pwmLevels[sl], readData(VC.OUTPUT.PWM_LEVEL, UInt16(sl))?.first)
         }
         vm.fetchOutputLatency(); land()
         let lat = readData(VC.OUTPUT.LATENCY_STATUS)

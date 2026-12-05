@@ -8,55 +8,27 @@ struct MatrixOutput {
     let descriptor: String
     let color: Color
 
-    static let pdmColor = ChannelPalette.pdm
+    /// All eight outputs (RP2350), named for factory S/PDIF slots.
+    static let all: [MatrixOutput] = visible(for: "RP2350", slotTypes: [])
 
-    /// All outputs for RP2350 (9 outputs: 4 SPDIF pairs + PDM at index 8)
-    static let all: [MatrixOutput] = [
-        MatrixOutput(index: 0, name: "SPDIF 1 L", descriptor: "OUT1", color: ChannelPalette.output(0)),
-        MatrixOutput(index: 1, name: "SPDIF 1 R", descriptor: "OUT2", color: ChannelPalette.output(1)),
-        MatrixOutput(index: 2, name: "SPDIF 2 L", descriptor: "OUT3", color: ChannelPalette.output(2)),
-        MatrixOutput(index: 3, name: "SPDIF 2 R", descriptor: "OUT4", color: ChannelPalette.output(3)),
-        MatrixOutput(index: 4, name: "SPDIF 3 L", descriptor: "OUT5", color: ChannelPalette.output(4)),
-        MatrixOutput(index: 5, name: "SPDIF 3 R", descriptor: "OUT6", color: ChannelPalette.output(5)),
-        MatrixOutput(index: 6, name: "SPDIF 4 L", descriptor: "OUT7", color: ChannelPalette.output(6)),
-        MatrixOutput(index: 7, name: "SPDIF 4 R", descriptor: "OUT8", color: ChannelPalette.output(7)),
-        MatrixOutput(index: 8, name: "PDM",        descriptor: "OUT9", color: pdmColor),
-    ]
-
-    /// RP2040 outputs: 2 SPDIF pairs (indices 0-3) + PDM at index 4
-    static let rp2040: [MatrixOutput] = [
-        all[0], all[1], all[2], all[3],
-        MatrixOutput(index: 4, name: "PDM", descriptor: "OUT5", color: pdmColor),
-    ]
-
-    static func visible(for platform: String) -> [MatrixOutput] {
-        platform == "RP2040" ? rp2040 : all
+    /// The platform's outputs, two per slot, named for each slot's type.
+    static func visible(for platform: String, slotTypes: [UInt8]) -> [MatrixOutput] {
+        let slots = platform == "RP2040" ? 2 : 4
+        return (0..<slots * 2).map { out in
+            let slot = out / 2
+            let type = slot < slotTypes.count ? slotTypes[slot] : OUTPUT_TYPE_SPDIF
+            return MatrixOutput(index: out,
+                                name: "\(outputTypeName(type)) \(slot + 1) \(out % 2 == 0 ? "L" : "R")",
+                                descriptor: "OUT\(out + 1)", color: ChannelPalette.output(out))
+        }
     }
 
-    static func visible(for platform: String, slotTypes: [UInt8]) -> [MatrixOutput] {
-        func slotName(_ slot: Int) -> String {
-            slot < slotTypes.count && slotTypes[slot] == 1 ? "I2S" : "SPDIF"
-        }
-        if platform == "RP2040" {
-            return [
-                MatrixOutput(index: 0, name: "\(slotName(0)) 1 L", descriptor: "OUT1", color: all[0].color),
-                MatrixOutput(index: 1, name: "\(slotName(0)) 1 R", descriptor: "OUT2", color: all[1].color),
-                MatrixOutput(index: 2, name: "\(slotName(1)) 2 L", descriptor: "OUT3", color: all[2].color),
-                MatrixOutput(index: 3, name: "\(slotName(1)) 2 R", descriptor: "OUT4", color: all[3].color),
-                MatrixOutput(index: 4, name: "PDM", descriptor: "OUT5", color: pdmColor),
-            ]
-        } else {
-            return [
-                MatrixOutput(index: 0, name: "\(slotName(0)) 1 L", descriptor: "OUT1", color: all[0].color),
-                MatrixOutput(index: 1, name: "\(slotName(0)) 1 R", descriptor: "OUT2", color: all[1].color),
-                MatrixOutput(index: 2, name: "\(slotName(1)) 2 L", descriptor: "OUT3", color: all[2].color),
-                MatrixOutput(index: 3, name: "\(slotName(1)) 2 R", descriptor: "OUT4", color: all[3].color),
-                MatrixOutput(index: 4, name: "\(slotName(2)) 3 L", descriptor: "OUT5", color: all[4].color),
-                MatrixOutput(index: 5, name: "\(slotName(2)) 3 R", descriptor: "OUT6", color: all[5].color),
-                MatrixOutput(index: 6, name: "\(slotName(3)) 4 L", descriptor: "OUT7", color: all[6].color),
-                MatrixOutput(index: 7, name: "\(slotName(3)) 4 R", descriptor: "OUT8", color: all[7].color),
-                MatrixOutput(index: 8, name: "PDM", descriptor: "OUT9", color: pdmColor),
-            ]
+    /// The channel-name prefix the firmware uses for a slot type.
+    static func outputTypeName(_ type: UInt8) -> String {
+        switch type {
+        case OUTPUT_TYPE_I2S: return "I2S"
+        case OUTPUT_TYPE_PWM: return "PWM"
+        default:              return "SPDIF"
         }
     }
 }
@@ -78,15 +50,8 @@ struct MatrixInput {
 
 // MARK: - Matrix Mixer View
 
-struct PendingConflict: Identifiable {
-    let id = UUID()
-    let output: Int
-    let isPDM: Bool  // true = user wants to enable PDM, false = user wants to enable an EQ worker output
-}
-
 struct MatrixMixerView: View {
     @ObservedObject var vm: DSPViewModel
-    @State private var pendingConflict: PendingConflict?
     @State private var renamingOutput: Int? = nil
     @State private var renameText = ""
     @FocusState private var renameFocused: Bool
@@ -153,58 +118,6 @@ struct MatrixMixerView: View {
                     renameFocused = true
                 }
             }
-        }
-        .alert(item: $pendingConflict) { conflict in
-            if conflict.isPDM {
-                let eqRange = vm.eqWorkerRange
-                let first = eqRange.lowerBound + 1  // 1-based for display
-                let last = eqRange.upperBound + 1
-                return Alert(
-                    title: Text("Warning"),
-                    message: Text("Outputs \(first)-\(last) will be disabled. Are you sure?"),
-                    primaryButton: .default(Text("Enable PDM")) {
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            vm.switchToPDM()
-                        }
-                    },
-                    secondaryButton: .cancel()
-                )
-            } else {
-                return Alert(
-                    title: Text("Warning"),
-                    message: Text("The PDM output will be disabled. Are you sure?"),
-                    primaryButton: .default(Text("Disable PDM")) {
-                        let output = conflict.output
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            vm.switchFromPDM(enabling: output)
-                        }
-                    },
-                    secondaryButton: .cancel()
-                )
-            }
-        }
-    }
-
-    // MARK: - Conflict Helpers
-
-    /// Check if enabling this output would conflict with current state (client-side check).
-    private func wouldConflict(_ outputIndex: Int) -> Bool {
-        vm.outputEnableWouldConflict(outputIndex)
-    }
-
-    /// Handle enable button tap with conflict detection.
-    private func requestOutputEnable(output: Int) {
-        let currentlyEnabled = vm.outputEnabled[output]
-        if currentlyEnabled {
-            // Disabling always succeeds
-            vm.setOutputEnable(output: output, enabled: false)
-            return
-        }
-        // Enabling: check for conflict
-        if wouldConflict(output) {
-            pendingConflict = PendingConflict(output: output, isPDM: output == vm.pdmOutputIndex)
-        } else {
-            vm.setOutputEnable(output: output, enabled: true)
         }
     }
 
@@ -319,14 +232,12 @@ struct MatrixMixerView: View {
 
     private func crosspointCell(input: MatrixInput, out: MatrixOutput) -> some View {
         let enabled = vm.outputEnabled[out.index]
-        let conflictOutline: Color? = (out.index == vm.pdmOutputIndex && wouldConflict(vm.pdmOutputIndex)) ? .orange : nil
         return MatrixPoint(
             isConnected: matrixRoutingBinding(row: input.index, col: out.index),
             gain: matrixGainBinding(row: input.index, col: out.index),
             isInverted: matrixInvertBinding(row: input.index, col: out.index),
             inputColor: input.color,
-            outputColor: out.color,
-            outlineColor: conflictOutline
+            outputColor: out.color
         )
         .overlay(alignment: .top) {
             UpmixClaimBadge(vm: vm, upmix: vm.upmix, row: input.index, output: out.index)
@@ -342,20 +253,16 @@ struct MatrixMixerView: View {
             controlRow("ENABLE") {
                 ForEach(visibleOutputs, id: \.index) { out in
                     let idx = out.index
-                    Button(action: { requestOutputEnable(output: idx) }) {
+                    Button(action: { vm.setOutputEnable(output: idx, enabled: !vm.outputEnabled[idx]) }) {
                         Image(systemName: "power")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(
-                                vm.outputEnabled[idx] ? .blue :
-                                (wouldConflict(idx) ? .orange.opacity(0.4) : .secondary.opacity(0.3))
+                                vm.outputEnabled[idx] ? .blue : .secondary.opacity(0.3)
                             )
                     }
                     .buttonStyle(.plain)
                     .frame(width: columnWidth, height: 30)
-                    .help(
-                        vm.outputEnabled[idx] ? "Disable output (saves CPU)" :
-                        (wouldConflict(idx) ? "Conflict: shared Core 1 resource" : "Enable output")
-                    )
+                    .help(vm.outputEnabled[idx] ? "Disable output (saves CPU)" : "Enable output")
                 }
             }
 
@@ -422,7 +329,7 @@ struct MatrixMixerView: View {
                     .padding(.leading, 12)
                 Spacer(minLength: 12)
                 Button("Direct 1:1") { vm.applyDirectRouting() }
-                .help("Route each input to the matching output (FL→OUT1, FR→OUT2, …) and disable the PDM sub")
+                .help("Route each input to the matching output (FL→OUT1, FR→OUT2, …)")
                 Button("Clear") { vm.clearAllRoutes() }
                 .help("Disconnect every crosspoint")
                 .padding(.trailing, 10)
@@ -720,15 +627,11 @@ struct MatrixPoint: View {
     @Binding var isInverted: Bool
     let inputColor: Color
     let outputColor: Color
-    var outlineColor: Color? = nil  // Optional override for disconnected circle outline
     @State private var isHovering = false
     @State private var isHoveringInvert = false
 
     private var disconnectedColor: Color {
-        if let c = outlineColor {
-            return c.opacity(isHovering ? 0.5 : 0.35)
-        }
-        return Color.secondary.opacity(isHovering ? 0.3 : 0.12)
+        Color.secondary.opacity(isHovering ? 0.3 : 0.12)
     }
 
     var body: some View {

@@ -11,8 +11,10 @@ import Combine
 
 /// One availability query, by function and address.
 enum PinAvailKey: Hashable {
-    /// Output pin by `OUTPUT.PIN` index; PDM sits at `pdmPinIndex`.
+    /// Output pin by `OUTPUT.PIN` index.
     case output(Int)
+    /// PWM pair of an output slot; both roles carry the same masks.
+    case pwm(Int)
     /// 0 master or unified pair, 1 slave pair.
     case bck(Int)
     case mck
@@ -27,6 +29,7 @@ enum PinAvailKey: Hashable {
     var command: VendorCommand {
         switch self {
         case .output: return VC.OUTPUT.PIN_AVAIL
+        case .pwm: return VC.OUTPUT.PWM_PIN_AVAIL
         case .bck: return VC.CLOCK.I2S_BCK_PIN_AVAIL
         case .mck: return VC.CLOCK.MCK_PIN_AVAIL
         case .spdifRx: return VC.INPUT.SPDIF_RX_PIN_AVAIL
@@ -41,7 +44,7 @@ enum PinAvailKey: Hashable {
 
     var address: UInt16 {
         switch self {
-        case .output(let i), .bck(let i), .spdifRx(let i), .i2sRx(let i): return UInt16(i)
+        case .output(let i), .pwm(let i), .bck(let i), .spdifRx(let i), .i2sRx(let i): return UInt16(i)
         default: return 0
         }
     }
@@ -55,13 +58,13 @@ struct CsAvailKey: Hashable {
 /// What the board shape says to sweep.  Captured on main when a refresh is
 /// requested, so the store never reads published view-model state off main.
 struct PinMapShape: Equatable {
-    var pinOutputs = 0          // slots plus PDM
+    var pinOutputs = 0          // output slots
     var spdifInputs = 0
     var i2sPairs = 0
     var csTypes: [Int] = []     // binding types the caps table offers
 
     var keys: [PinAvailKey] {
-        (0..<pinOutputs).map { .output($0) } + [.bck(0), .bck(1), .mck]
+        (0..<pinOutputs).map { .output($0) } + (0..<pinOutputs).map { .pwm($0) } + [.bck(0), .bck(1), .mck]
             + (0..<spdifInputs).map { .spdifRx($0) } + (0..<i2sPairs).map { .i2sRx($0) }
             + [.dacMute, .adatTx, .adatRx, .uart, .i2c]
     }

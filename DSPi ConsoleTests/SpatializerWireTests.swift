@@ -16,7 +16,7 @@ final class SpatializerWireTests: XCTestCase {
 
     func testLayout() {
         XCTAssertEqual(SPATIAL_CONFIG_SIZE, 32)
-        XCTAssertEqual(BULK_SPATIAL_OFFSET, 6252)
+        XCTAssertEqual(BULK_SPATIAL_OFFSET, 5880)
         XCTAssertEqual(SPATIAL_MODE_WIDTH, 0)
         XCTAssertEqual(SPATIAL_MODE_XTC, 1)
     }

@@ -96,7 +96,7 @@ struct SubharmonicSynthView: View {
     /// is enough to watch a band level land without loading the control pipe.
     private let meterTimer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect()
 
-    /// Output channels exposed in the mask grid (5 on RP2040, 9 on RP2350).
+    /// Output channels exposed in the mask grid (4 on RP2040, 8 on RP2350).
     private var outputCount: Int { vm.numOutputChannels }
 
     /// The whole feature ships in wire format V29; hide the interactive body on
@@ -111,12 +111,6 @@ struct SubharmonicSynthView: View {
     /// Mask with every valid output bit set.
     private var allOutputsMask: UInt16 {
         outputCount >= 16 ? 0xFFFF : UInt16((1 << outputCount) - 1)
-    }
-
-    /// The PDM sub alone - the recommended starting mask, since a synthesized
-    /// fundamental is only worth making on an output that can reproduce it.
-    private var subOnlyMask: UInt16 {
-        UInt16(1) << vm.pdmOutputIndex
     }
 
     /// Display name for output channel `out` (unified channel index chOut1 + out).
@@ -568,9 +562,6 @@ struct SubharmonicSynthView: View {
                 sectionLabel("OUTPUTS")
                 Spacer()
                 Menu {
-                    Button("Sub only (recommended)") {
-                        vm.setSubharmMask(subOnlyMask)
-                    }
                     Button("All outputs") {
                         vm.setSubharmMask(allOutputsMask)
                     }

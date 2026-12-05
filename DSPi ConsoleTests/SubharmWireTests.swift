@@ -50,13 +50,11 @@ final class SubharmWireTests: XCTestCase {
         XCTAssertEqual(SUBHARM_METER_FULL_SCALE, 32767.0)
     }
 
-    /// V29 appended WireSubharmParams (16 bytes) as the final section at offset
-    /// 5944; V30 grew it to 36 by tail-appending, taking the flat layout from
-    /// 5960 to 5980 bytes (spec §4).
+    /// WireSubharmParams (36 bytes) follows the upmixer base section (spec §4).
     func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 37)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6292)
-        XCTAssertEqual(BULK_SUBHARM_OFFSET, 5944)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 38)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 5920)
+        XCTAssertEqual(BULK_SUBHARM_OFFSET, 5584)
         XCTAssertEqual(WIRE_SUBHARM_PARAMS_SIZE, 36)
         // It sits immediately after the 44-byte upmixer section (V25).
         XCTAssertEqual(BULK_UPMIX_OFFSET + 44, BULK_SUBHARM_OFFSET)
@@ -172,8 +170,8 @@ final class SubharmWireTests: XCTestCase {
         vm.subharm.outputMask = 0x0000
         vm.setSubharmOutputChannel(0, enabled: true)
         XCTAssertEqual(vm.subharm.outputMask & 0x0001, 0x0001)
-        vm.setSubharmOutputChannel(8, enabled: true)   // PDM sub bit on RP2350
-        XCTAssertEqual(vm.subharm.outputMask & 0x0100, 0x0100)
+        vm.setSubharmOutputChannel(7, enabled: true)   // last output on RP2350
+        XCTAssertEqual(vm.subharm.outputMask & 0x0080, 0x0080)
         vm.setSubharmOutputChannel(0, enabled: false)
         XCTAssertEqual(vm.subharm.outputMask & 0x0001, 0x0000)
         // Bits outside the 16-bit mask are rejected rather than wrapping.

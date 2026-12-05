@@ -163,8 +163,7 @@ final class PsybassParameters: ObservableObject {
     @Published var driveDB: Float = 6.0        // 0..18 dB
     @Published var characterPct: Float = 50.0  // 0..100 % (warm..aggressive)
     @Published var originalDB: Float = 0.0     // -60..0 dB (speaker protection)
-    /// Per-output psybass mask: bit k processes output channel k (PDM sub = bit 8
-    /// on RP2350 / bit 4 on RP2040). Default 0xFFFF = every output.
+    /// Per-output psybass mask: bit k processes output channel k. Default 0xFFFF = every output.
     @Published var outputMask: UInt16 = PSYBASS_DEFAULT_OUTPUT_MASK
 }
 
@@ -176,8 +175,7 @@ final class SubharmParameters: ObservableObject {
     @Published var highDB: Float = 0.0     // -30..+12 dB (36-56 Hz sub; -30 = band off)
     @Published var topDB: Float = -30.0    // -30..+12 dB (56-80 Hz sub; ships off)
     @Published var boostDB: Float = 0.0    // 0..+6 dB (70 Hz LF boost bell)
-    /// Per-output subharm mask: bit k processes output channel k (PDM sub = bit 8
-    /// on RP2350 / bit 4 on RP2040). Default 0xFFFF = every output.
+    /// Per-output subharm mask: bit k processes output channel k. Default 0xFFFF = every output.
     @Published var outputMask: UInt16 = SUBHARM_DEFAULT_OUTPUT_MASK
     /// Selectivity: which kind of bass material gets a sub, how hard the rest is
     /// gated down, and the span the decision is made over. Depth and hold do

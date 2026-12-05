@@ -3,10 +3,10 @@ import SwiftUI
 // MARK: - Data Structures
 
 struct SystemStatus: Equatable {
-    var peaks: [Float] = Array(repeating: 0, count: WIRE_MAX_CHANNELS)  // up to 17 channels (RP2350)
+    var peaks: [Float] = Array(repeating: 0, count: WIRE_MAX_CHANNELS)  // up to 16 channels (RP2350)
     var cpu0: Int = 0
     var cpu1: Int = 0
-    var clipFlags: UInt32 = 0      // Sticky bitmask from firmware (one bit per channel, up to 17)
+    var clipFlags: UInt32 = 0      // Sticky bitmask from firmware (one bit per channel, up to 16)
     var clipLatched: UInt32 = 0    // App-side latch (OR'd from firmware flags)
     var clipTimestamp: Date? = nil  // When last clip was detected (for auto-clear)
 }
@@ -38,7 +38,6 @@ enum Channel: Int, CaseIterable {
     case masterRight = 1
     case outLeft = 2
     case outRight = 3
-    case sub = 4
 
     var name: String {
         switch self {
@@ -46,7 +45,6 @@ enum Channel: Int, CaseIterable {
         case .masterRight: return "USB R"
         case .outLeft: return "Out L"
         case .outRight: return "Out R"
-        case .sub: return "Sub"
         }
     }
 
@@ -56,7 +54,6 @@ enum Channel: Int, CaseIterable {
         case .masterRight: return "MR"
         case .outLeft: return "OL"
         case .outRight: return "OR"
-        case .sub: return "SUB"
         }
     }
 
@@ -65,7 +62,6 @@ enum Channel: Int, CaseIterable {
         case .masterLeft: return "IN1"
         case .masterRight: return "IN2"
         case .outLeft, .outRight: return "SPDIF"
-        case .sub: return "PDM (Pin 10)"
         }
     }
 
@@ -75,12 +71,12 @@ enum Channel: Int, CaseIterable {
 
     var isOutput: Bool {
         switch self {
-        case .outLeft, .outRight, .sub: return true
+        case .outLeft, .outRight: return true
         default: return false
         }
     }
 
-    /// Legacy 5-channel view of the palette.  Every value is the one this
+    /// Legacy 4-channel view of the palette.  Every value is the one this
     /// enum has always returned; they just come from `ChannelPalette` now
     /// instead of being a third copy of the same literals.
     ///
@@ -95,7 +91,6 @@ enum Channel: Int, CaseIterable {
         case .masterRight: return ChannelPalette.input(1)
         case .outLeft:     return ChannelPalette.output(0)
         case .outRight:    return ChannelPalette.output(2)
-        case .sub:         return ChannelPalette.pdm
         }
     }
 }

@@ -24,8 +24,7 @@ enum ChannelPalette {
         Color(red: 0.80, green: 0.72, blue: 0.42),  // 7 SR - olive
     ]
 
-    /// Output channels 0..7 - the four S/PDIF or I2S stereo pairs.  The PDM
-    /// subwoofer is mono and sits outside this list; see `pdm`.
+    /// Output channels 0..7 - the four output slots' stereo pairs.
     static let outputs: [Color] = [
         Color(red: 0.27, green: 0.76, blue: 0.64),  // 0 - teal
         Color(red: 0.35, green: 0.82, blue: 0.50),  // 1 - green
@@ -37,19 +36,14 @@ enum ChannelPalette {
         Color(red: 0.95, green: 0.60, blue: 0.65),  // 7 - pink
     ]
 
-    /// The PDM subwoofer output - purple, and a single tone since it has no
-    /// stereo partner.
-    static let pdm = Color(red: 0.73, green: 0.53, blue: 0.95)
-
     /// Color for an input channel, falling back to the accent color for an
     /// index outside the 8-channel model.
     static func input(_ index: Int) -> Color {
         inputs.indices.contains(index) ? inputs[index] : .accentColor
     }
 
-    /// Color for an output channel by matrix output index.  The PDM output
-    /// (index 8 on RP2350, 4 on RP2040) is passed explicitly via `pdm`;
-    /// anything past the eight paired outputs lands on the accent color.
+    /// Color for an output channel by matrix output index; anything past the
+    /// eight outputs lands on the accent color.
     static func output(_ index: Int) -> Color {
         outputs.indices.contains(index) ? outputs[index] : .accentColor
     }

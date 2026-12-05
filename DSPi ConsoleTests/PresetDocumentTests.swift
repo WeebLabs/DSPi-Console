@@ -7,9 +7,9 @@ import XCTest
 /// Two things matter here and are easy to break silently:
 ///
 ///  - **Channel identity.**  This app's V16 unified numbering and the Windows
-///    console's channel ids are different schemes, and the Windows ids are not
-///    even the same on both platforms (id 6 is S/PDIF 3 L on RP2350 and PDM on
-///    RP2040).  A mapping slip lands a channel's EQ on the wrong speaker.
+///    console's channel ids are different schemes, and an id past a platform's
+///    last output (S/PDIF 3 L on RP2040, the old PDM id 10) has nothing to land
+///    on.  A mapping slip lands a channel's EQ on the wrong speaker.
 ///
 ///  - **Key spelling.**  The file is meant to open in either app, which only
 ///    holds while the JSON keys stay exactly as the shared schema names them.
@@ -219,12 +219,12 @@ final class PresetDocumentTests: XCTestCase {
         XCTAssertEqual(PresetChannelID.id(forInput: 7), 16)
         XCTAssertEqual(PresetChannelID.id(forOutput: 0, platform: platform), 2)
         XCTAssertEqual(PresetChannelID.id(forOutput: 7, platform: platform), 9)
-        XCTAssertEqual(PresetChannelID.id(forOutput: 8, platform: platform), 10)   // PDM
+        // The PDM output's id 10 is gone with the output itself.
+        XCTAssertNil(PresetChannelID.ref(forID: 10, platform: platform))
     }
 
-    /// RP2040 has no S/PDIF 3, and its PDM takes that channel id instead.  The
-    /// same id therefore means different things on the two platforms, which is
-    /// why every conversion is platform-aware.
+    /// RP2040 has two slots, so the ids of S/PDIF 3 and 4 have nothing to land on
+    /// there.  Every conversion is platform-aware for that reason.
     func testChannelIDsMapBothWaysOnRP2040() {
         let platform = "RP2040"
 
@@ -234,15 +234,11 @@ final class PresetDocumentTests: XCTestCase {
                            "output \(output) did not survive id \(id)")
         }
 
-        XCTAssertEqual(PresetChannelID.id(forOutput: 4, platform: platform), 6)    // PDM
-        XCTAssertEqual(PresetChannelID.ref(forID: 6, platform: "RP2040"), .output(4))
+        XCTAssertEqual(PresetChannelID.outputCount(platform: platform), 4)
+        XCTAssertEqual(PresetChannelID.ref(forID: 5, platform: "RP2040"), .output(3))
+        XCTAssertNil(PresetChannelID.ref(forID: 6, platform: "RP2040"))   // the old RP2040 PDM id
         XCTAssertEqual(PresetChannelID.ref(forID: 6, platform: "RP2350"), .output(4))
-        // ...but those two "output 4"s are different speakers: PDM on RP2040,
-        // S/PDIF 3 L on RP2350.  Beyond the RP2040's five outputs there is
-        // nothing to land on.
-        XCTAssertNil(PresetChannelID.ref(forID: 9, platform: "RP2040"))
-        XCTAssertNil(PresetChannelID.ref(forID: 10, platform: "RP2040"))
-        XCTAssertEqual(PresetChannelID.ref(forID: 10, platform: "RP2350"), .output(8))
+        XCTAssertNil(PresetChannelID.ref(forID: 10, platform: "RP2350"))
     }
 
     /// This app's own index fields win over the shared id, so a document from
@@ -325,7 +321,8 @@ final class PresetDocumentTests: XCTestCase {
         // carry no eqChannel/outputIndex, so this is the id table doing the work.
         XCTAssertEqual(doc.channels[0].ref(platform: "RP2350"), .input(0))
         XCTAssertEqual(doc.channels[1].ref(platform: "RP2350"), .input(2))
-        XCTAssertEqual(doc.channels[2].ref(platform: "RP2350"), .output(8))
+        // An older document's PDM block has no output to land on now.
+        XCTAssertNil(doc.channels[2].ref(platform: "RP2350"))
 
         // Band types are raw firmware values, so a renumber on either side shows
         // up here: 1 is a peaking PEQ, 34 an LR4 low pass (the sub's crossover).

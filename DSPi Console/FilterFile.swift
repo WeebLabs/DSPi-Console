@@ -200,19 +200,18 @@ enum FilterFile {
     }
 
     /// Resolve a DSPi Console for Windows channel header - a bare default name
-    /// like "Master L", "SPDIF 2 R", "PDM" or "Input 5" - to a channel here.
+    /// like "Master L", "SPDIF 2 R", "PWM 3 L" or "Input 5" - to a channel here.
     ///
     /// The Windows export keys its sections by name rather than by index, and
     /// always writes the built-in default names (a user rename doesn't reach the
     /// file), so this small table is the whole mapping.  Returns nil for any
     /// header that isn't one of them, including this app's own index-keyed
-    /// headers, which the caller has already tried.
-    static func windowsChannel(header: String, pdmOutput: Int) -> PresetChannelRef? {
+    /// headers, which the caller has already tried.  "PDM" (a removed output) maps to nothing.
+    static func windowsChannel(header: String) -> PresetChannelRef? {
         let name = header.trimmingCharacters(in: .whitespaces).uppercased()
 
         if name == "MASTER L" { return .input(0) }
         if name == "MASTER R" { return .input(1) }
-        if name == "PDM" { return .output(pdmOutput) }
 
         // "Input N" numbers from 1, so input 3 is wire input 2.
         if name.hasPrefix("INPUT "), let index = Int(name.dropFirst("INPUT ".count)),
@@ -220,9 +219,10 @@ enum FilterFile {
             return .input(index - 1)
         }
 
-        // "SPDIF k L" / "SPDIF k R" - output pair k, left then right.
-        if name.hasPrefix("SPDIF ") {
-            let parts = name.dropFirst("SPDIF ".count).split(separator: " ")
+        // "SPDIF k L" / "SPDIF k R" - output pair k, left then right.  The
+        // default name follows the slot type, so I2S and PWM name pairs too.
+        if let prefix = ["SPDIF ", "I2S ", "PWM "].first(where: { name.hasPrefix($0) }) {
+            let parts = name.dropFirst(prefix.count).split(separator: " ")
             guard parts.count == 2, let pair = Int(parts[0]), pair >= 1 else { return nil }
             switch parts[1] {
             case "L": return .output((pair - 1) * 2)

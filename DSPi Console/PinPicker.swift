@@ -153,8 +153,11 @@ struct PinPopUpButton: NSViewRepresentable {
 
             // One tab stop so every owner note starts in the same column.
             let paragraph = NSMutableParagraphStyle()
-            paragraph.tabStops = [NSTextTab(textAlignment: .left, location: 72)]
+            // Sized to the widest row title so a long one ("GPIO 28/29") never
+            // pushes its note past the stop.
             let font = NSFont.menuFont(ofSize: 0)
+            let widest = titles.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+            paragraph.tabStops = [NSTextTab(textAlignment: .left, location: max(72, ceil(widest) + 16))]
             for (choice, rowTitle) in zip(p.choices, titles) {
                 let item = NSMenuItem(title: "", action: #selector(picked(_:)), keyEquivalent: "")
                 item.target = self

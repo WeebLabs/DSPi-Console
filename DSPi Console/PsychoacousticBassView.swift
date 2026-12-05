@@ -75,7 +75,7 @@ struct PsychoacousticBassView: View {
     /// What the spectrum follows during a drag; see `GraphLive`.
     @State private var graphLive = GraphLive<PsybassGraphKey>()
 
-    /// Output channels exposed in the mask grid (5 on RP2040, 9 on RP2350).
+    /// Output channels exposed in the mask grid (4 on RP2040, 8 on RP2350).
     private var outputCount: Int { vm.numOutputChannels }
 
     /// The whole feature ships in wire format V23; hide the interactive body on
@@ -85,12 +85,6 @@ struct PsychoacousticBassView: View {
     /// Mask with every valid output bit set.
     private var allOutputsMask: UInt16 {
         outputCount >= 16 ? 0xFFFF : UInt16((1 << outputCount) - 1)
-    }
-
-    /// All outputs except the PDM sub (harmonics on a real-bass channel are
-    /// counterproductive, so this is the recommended default).
-    private var excludeSubMask: UInt16 {
-        allOutputsMask & ~(UInt16(1) << vm.pdmOutputIndex)
     }
 
     /// Display name for output channel `out` (unified channel index chOut1 + out).
@@ -255,9 +249,6 @@ struct PsychoacousticBassView: View {
                 Menu {
                     Button("All outputs") {
                         vm.setPsybassMask(allOutputsMask)
-                    }
-                    Button("Exclude sub (recommended)") {
-                        vm.setPsybassMask(excludeSubMask)
                     }
                     Button("None") {
                         vm.setPsybassMask(0x0000)

@@ -74,8 +74,8 @@ struct CrossfeedView: View {
 
     private var isCustom: Bool { crossfeed.preset == 3 }
 
-    /// Number of stereo output pairs (S/PDIF instances): 2 on RP2040, 4 on RP2350.
-    /// Pair p covers output slots 2p / 2p+1; the mono PDM sub is never crossfed.
+    /// Number of stereo output pairs (output slots): 2 on RP2040, 4 on RP2350.
+    /// Pair p covers outputs 2p / 2p+1.
     private var pairCount: Int { vm.numOutputSlots }
 
     /// The per-pair mask (cmds 0xFC/0xFD) shipped in wire format V20; hide the
@@ -334,7 +334,7 @@ struct CrossfeedView: View {
                 .disabled(!vm.isDeviceConnected)
             }
 
-            Text("Crossfeed only the stereo output pairs feeding headphones. Speaker pairs stay bit-accurate. The mono sub is never crossfed.")
+            Text("Crossfeed only the stereo output pairs feeding headphones. Speaker pairs stay bit-accurate.")
                 .font(.system(size: 9))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

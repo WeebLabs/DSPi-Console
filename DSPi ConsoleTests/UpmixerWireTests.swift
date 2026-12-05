@@ -68,19 +68,19 @@ final class UpmixerWireTests: XCTestCase {
         XCTAssertEqual(UPMIX_PARKED_NOTHING_ROUTED, 6)
     }
 
-    /// V25 placed profile 0's 44-byte base at 5900; V35 appends the rest of the
-    /// profiles after the limiter.
+    /// Profile 0's 44-byte base follows psybass; the rest of the profiles
+    /// follow the limiter.
     func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 37)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6292)
-        XCTAssertEqual(BULK_UPMIX_OFFSET, 5900)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 38)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 5920)
+        XCTAssertEqual(BULK_UPMIX_OFFSET, 5540)
         XCTAssertEqual(UPMIX_CONFIG_PACKET_SIZE, 44)
         XCTAssertEqual(UPMIX_STATUS_SIZE, 32)
         XCTAssertEqual(UPMIX_CONFIG_EXT_SIZE, 36)
         // V35 appends profile 0's extension and profile 1 after the limiter,
         // V36 the spatializer after that, and V37 the decode settings, which
         // end the image.
-        XCTAssertEqual(BULK_UPMIX2_OFFSET, 6136)
+        XCTAssertEqual(BULK_UPMIX2_OFFSET, 5764)
         XCTAssertEqual(WIRE_UPMIX2_PARAMS_SIZE, UPMIX_CONFIG_EXT_SIZE * 2 + UPMIX_CONFIG_PACKET_SIZE)
         XCTAssertEqual(BULK_UPMIX2_OFFSET + WIRE_UPMIX2_PARAMS_SIZE, BULK_SPATIAL_OFFSET)
         XCTAssertEqual(BULK_SPATIAL_OFFSET + SPATIAL_CONFIG_SIZE, BULK_DECODE_OFFSET)
@@ -88,7 +88,7 @@ final class UpmixerWireTests: XCTestCase {
         // V29 appended the subharm section after it, so the upmix block is no
         // longer last: offset + 44 lands on the start of subharm.
         XCTAssertEqual(BULK_UPMIX_OFFSET + UPMIX_CONFIG_PACKET_SIZE, BULK_SUBHARM_OFFSET)
-        // It sits immediately after the 24-byte psybass section (offset 5876).
+        // It sits immediately after the 24-byte psybass section.
         XCTAssertEqual(BULK_PSYBASS_OFFSET + 24, BULK_UPMIX_OFFSET)
     }
 

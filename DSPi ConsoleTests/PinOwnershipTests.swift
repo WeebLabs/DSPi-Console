@@ -26,7 +26,8 @@ final class PinOwnershipTests: XCTestCase {
         let vm = makeVM([])
         vm.i2sInputSupported = true
         XCTAssertEqual(vm.ownerName(claim(6, .output, 1)), "Output 2")
-        XCTAssertEqual(vm.ownerName(claim(10, .pdm)), "Subwoofer")
+        XCTAssertEqual(vm.ownerName(claim(10, .pwmOut, 2)), "Output 3 PWM L")
+        XCTAssertEqual(vm.ownerName(claim(11, .pwmOut, 2, role: 1)), "Output 3 PWM R")
         XCTAssertEqual(vm.ownerName(claim(14, .i2sClock, 0)), "I2S BCK")
         XCTAssertEqual(vm.ownerName(claim(15, .i2sClock, 0, role: 1)), "I2S LRCLK")
         XCTAssertEqual(vm.ownerName(claim(27, .i2sClock, 1, role: 1)), "I2S Slave LRCLK")

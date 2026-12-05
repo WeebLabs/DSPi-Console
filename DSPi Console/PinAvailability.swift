@@ -8,8 +8,7 @@ import Foundation
 
 /// Wire-stable pin function IDs (spec 4.1, firmware `vendor/vc_pins.h`).
 enum PinFunction: UInt8, CaseIterable {
-    case output   = 1    // index = output slot
-    case pdm      = 2
+    case output   = 1    // index = output slot; 2 is retired (the removed PDM output)
     case i2sClock = 3    // index 0 master or unified pair, 1 slave pair; role 1 = LRCLK
     case mck      = 4
     case adatTx   = 5
@@ -20,11 +19,12 @@ enum PinFunction: UInt8, CaseIterable {
     case uartCtrl = 10   // role 0 TX, 1 RX
     case i2cCtrl  = 11   // role 0 SDA, 1 SCL
     case controlSurface = 12  // index = binding slot
+    case pwmOut   = 13   // index = output slot; role 0 left, 1 right (one PWM slice)
 
     /// The Overview groups claims by this.
     var role: PinRole {
         switch self {
-        case .output, .pdm, .adatTx: return .output
+        case .output, .pwmOut, .adatTx: return .output
         case .i2sClock, .mck: return .clock
         case .adatRx, .spdifRx, .i2sRx: return .input
         case .uartCtrl, .i2cCtrl, .controlSurface: return .control
@@ -204,9 +204,13 @@ struct PinClaim: Equatable {
 
     var function: PinFunction? { PinFunction(rawValue: functionID) }
 
-    /// Whether this claim belongs to `function` at `index`.
+    /// Whether this claim belongs to `function` at `index`.  A slot's data pin and
+    /// its PWM pair are one owner, as the device judges them.
     func isOwned(by function: PinFunction, index: Int) -> Bool {
-        functionID == function.rawValue && Int(self.index) == index
+        guard Int(self.index) == index else { return false }
+        let slotFns: Set<UInt8> = [PinFunction.output.rawValue, PinFunction.pwmOut.rawValue]
+        if slotFns.contains(function.rawValue) { return slotFns.contains(functionID) }
+        return functionID == function.rawValue
     }
 }
 

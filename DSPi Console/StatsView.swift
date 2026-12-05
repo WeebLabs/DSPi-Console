@@ -45,23 +45,13 @@ let OUTPUT_RING_FRAMES = 512
 /// filled past `OUTPUT_RING_FRAMES - OUTPUT_RING_ERASE_AHEAD` cannot take a write.
 let OUTPUT_RING_ERASE_AHEAD = 64
 
-struct PdmBufferStats {
-    var dmaFillPct: UInt8 = 0
-    var dmaMinFillPct: UInt8 = 0
-    var dmaMaxFillPct: UInt8 = 0
-    var ringFillPct: UInt8 = 0
-    var ringMinFillPct: UInt8 = 0
-    var ringMaxFillPct: UInt8 = 0
-}
-
 struct BufferStatsPacket {
     var numSpdif: UInt8 = 0
     var flags: UInt8 = 0
     var sequence: UInt16 = 0
     var spdif: [SpdifBufferStats] = Array(repeating: SpdifBufferStats(), count: 4)
-    var pdm: PdmBufferStats = PdmBufferStats()
 
-    var pdmActive: Bool { flags & 0x01 != 0 }
+    // Bit 0 (PDM active) is retired; bytes 36..43 are reserved zeros.
     var audioStreaming: Bool { flags & 0x02 != 0 }
 }
 
@@ -220,6 +210,9 @@ struct RingHealth: Equatable {
     var worstUsbPacketGapUs: UInt32
     /// Background steps that overran their main-loop budget.
     var overBudgetSteps: UInt32
+    /// Frames Core 0 wrote after a PWM pump had read them, over all slots.
+    /// Cumulative: STATS_RESET does not clear it.
+    var pwmLateWrites: UInt32
 }
 
 /// Microseconds below 10 ms, milliseconds above.
@@ -229,10 +222,6 @@ func formatGapUs(_ us: UInt32) -> String {
 
 // MARK: - Stats View Model
 class StatsViewModel: ObservableObject {
-    @Published var pdmRingOverruns: UInt32 = 0
-    @Published var pdmRingUnderruns: UInt32 = 0
-    @Published var pdmDmaOverruns: UInt32 = 0
-    @Published var pdmDmaUnderruns: UInt32 = 0
     @Published var spdifOverruns: UInt32 = 0
     @Published var spdifUnderruns: UInt32 = 0
     @Published var usbRingOverruns: UInt32 = 0
@@ -414,13 +403,6 @@ class StatsViewModel: ObservableObject {
 
         // 1.1.6 read each counter with its own GET_STATUS selector; 1.1.7
         // groups them into struct reads.  A short reply leaves its rows alone.
-        if let d = transport.getData(VC.SYS.PDM_STATS, length: 16), d.count >= 16 {
-            let v = (Self.u32(d, 0), Self.u32(d, 4), Self.u32(d, 8), Self.u32(d, 12))
-            DispatchQueue.main.async {
-                self.pdmRingOverruns = v.0; self.pdmRingUnderruns = v.1
-                self.pdmDmaOverruns = v.2; self.pdmDmaUnderruns = v.3
-            }
-        }
         // spdif_overruns (old selector 7) always read 0 and is retired.
         if let d = transport.getData(VC.SYS.SPDIF_TX_STATS, length: 24), d.count >= 4 {
             let value = Self.u32(d, 0)   // USB audio packet gaps of 2 to 50 ms
@@ -473,7 +455,8 @@ class StatsViewModel: ObservableObject {
             lowestPrewriteFill: pipe.map { Self.u32($0, 8) }.flatMap { $0 == UInt32.max ? nil : $0 },
             worstInputGapUs: pipe.map { Self.u32($0, 12) } ?? 0,
             worstUsbPacketGapUs: usbAudio.map { Self.u32($0, 8) } ?? 0,
-            overBudgetSteps: pipe.map { Self.u32($0, 16) } ?? 0
+            overBudgetSteps: pipe.map { Self.u32($0, 16) } ?? 0,
+            pwmLateWrites: pipe.flatMap { $0.count >= 24 ? Self.u32($0, 20) : nil } ?? 0
         )
         DispatchQueue.main.async { self.ringHealth = health }
     }
@@ -554,16 +537,6 @@ class StatsViewModel: ObservableObject {
             )
             packet.spdif[i] = fillOnRingScale ? stats.rescaledToRing() : stats
         }
-
-        let pdmBase = 36
-        packet.pdm = PdmBufferStats(
-            dmaFillPct: data[pdmBase],
-            dmaMinFillPct: data[pdmBase + 1],
-            dmaMaxFillPct: data[pdmBase + 2],
-            ringFillPct: data[pdmBase + 3],
-            ringMinFillPct: data[pdmBase + 4],
-            ringMaxFillPct: data[pdmBase + 5]
-        )
 
         DispatchQueue.main.async {
             self.bufferStats = packet
@@ -779,11 +752,9 @@ struct StatsView: View {
     @ObservedObject var vm: StatsViewModel
 
     /// Trace colours in `BufferFillHistory` series order, converted once: each
-    /// S/PDIF slot takes its pair's left-channel colour, and both PDM traces
-    /// the sub's.
+    /// slot takes its pair's left-channel colour.
     private static let historyColors: [NSColor] =
         (0..<4).map { NSColor(ChannelPalette.output($0 * 2)) }
-        + [NSColor(ChannelPalette.pdm), NSColor(ChannelPalette.pdm)]
 
     /// The I2S input section is shown only while the device is in the slave role.
     private var showI2sSlave: Bool { vm.i2sClockModeSupported && vm.i2sSlaveStatus.isSlave }
@@ -812,8 +783,6 @@ struct StatsView: View {
                             Divider()
                             ringHealthSection(health)
                         }
-                        Divider()
-                        pdmSection
                     }
                     .toolColumn()
 
@@ -1093,28 +1062,11 @@ struct StatsView: View {
                 SystemInfoRow(title: "Over-Budget Steps", value: "\(health.overBudgetSteps)",
                               valueColor: health.overBudgetSteps > 0 ? .orange : .primary)
                     .help("Background tasks that ran past their time slice in the device's main loop")
-            }
-        }
-    }
-
-    private var pdmSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionLabel("PDM (SUBWOOFER)")
-
-            VStack(alignment: .leading, spacing: 8) {
-                StatRow(
-                    title: "Ring Buffer",
-                    subtitle: "Core 0 → Core 1",
-                    overruns: vm.pdmRingOverruns,
-                    underruns: vm.pdmRingUnderruns
-                )
-
-                StatRow(
-                    title: "DMA Buffer",
-                    subtitle: "Core 1 → PIO",
-                    overruns: vm.pdmDmaOverruns,
-                    underruns: vm.pdmDmaUnderruns
-                )
+                if health.pwmLateWrites > 0 || AppState.shared.viewModel.anySlotIsPWM {
+                    SystemInfoRow(title: "PWM Late Writes", value: "\(health.pwmLateWrites)",
+                                  valueColor: health.pwmLateWrites > 0 ? .orange : .primary)
+                        .help("Times audio reached a PWM output after it had already played that point, over all slots since boot. Reset Watermarks does not clear it.")
+                }
             }
         }
     }
@@ -1192,14 +1144,6 @@ struct StatsView: View {
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                 }
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(vm.bufferStats.pdmActive ? Color.green : Color.gray)
-                        .frame(width: 6, height: 6)
-                    Text("PDM Active")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                }
             }
 
             // Per-output slot rows
@@ -1207,7 +1151,7 @@ struct StatsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(0..<Int(vm.bufferStats.numSpdif), id: \.self) { i in
                         BufferFillRow(
-                            title: "Out \(i * 2 + 1)/\(i * 2 + 2) (\(AppState.shared.viewModel.outputSlotTypes[i] == 1 ? "I2S" : "SPDIF"))",
+                            title: "Out \(i * 2 + 1)/\(i * 2 + 2) (\(Self.slotTypeLabel(AppState.shared.viewModel.outputSlotTypes[i])))",
                             fillPct: vm.bufferStats.spdif[i].preciseFillPct,
                             minPct: vm.bufferStats.spdif[i].consumerMinFillPct,
                             maxPct: vm.bufferStats.spdif[i].consumerMaxFillPct,
@@ -1222,35 +1166,14 @@ struct StatsView: View {
                     }
                 }
             }
+        }
+    }
 
-            // PDM buffer rows (only when PDM active)
-            if vm.bufferStats.pdmActive {
-                VStack(alignment: .leading, spacing: 6) {
-                    BufferFillRow(
-                        title: "PDM DMA",
-                        fillPct: Double(vm.bufferStats.pdm.dmaFillPct),
-                        minPct: vm.bufferStats.pdm.dmaMinFillPct,
-                        maxPct: vm.bufferStats.pdm.dmaMaxFillPct,
-                        thresholds: .pdmDma,
-                        color: ChannelPalette.pdm,
-                        history: vm.bufferHistory,
-                        series: BufferFillHistory.pdmDmaSeries,
-                        lineColor: Self.historyColors[BufferFillHistory.pdmDmaSeries]
-                    )
-                    BufferFillRow(
-                        title: "PDM Ring",
-                        fillPct: Double(vm.bufferStats.pdm.ringFillPct),
-                        minPct: vm.bufferStats.pdm.ringMinFillPct,
-                        maxPct: vm.bufferStats.pdm.ringMaxFillPct,
-                        thresholds: .pdmRing,
-                        color: ChannelPalette.pdm,
-                        hollow: true,
-                        history: vm.bufferHistory,
-                        series: BufferFillHistory.pdmRingSeries,
-                        lineColor: Self.historyColors[BufferFillHistory.pdmRingSeries]
-                    )
-                }
-            }
+    private static func slotTypeLabel(_ type: UInt8) -> String {
+        switch type {
+        case OUTPUT_TYPE_I2S: return "I2S"
+        case OUTPUT_TYPE_PWM: return "PWM"
+        default: return "SPDIF"
         }
     }
 
@@ -1283,8 +1206,6 @@ enum BufferFillThresholds {
     /// above it, so green spans a quarter of the target up to two deliveries
     /// over; red is an empty ring or one too full to take a write.
     case ringTarget(targetFrames: Int, batchFrames: Int)
-    case pdmDma
-    case pdmRing
 
     func color(for pct: Double) -> Color {
         let v = Int(pct.rounded(.down))
@@ -1298,14 +1219,6 @@ enum BufferFillThresholds {
             if v == 0 || v == 100 { return .red }
             if v < 25 || v > 75 { return .yellow }
             return .green
-        case .pdmDma:
-            if v > 50 { return .red }
-            if v < 5 || v > 30 { return .yellow }
-            return .green
-        case .pdmRing:
-            if v > 50 { return .red }
-            if v > 20 { return .yellow }
-            return .green
         }
     }
 }
@@ -1318,10 +1231,8 @@ struct BufferFillRow: View {
     let minPct: UInt8
     let maxPct: UInt8
     let thresholds: BufferFillThresholds
-    /// The row's colour, shared with its trace.  Hollow marks the PDM ring
-    /// buffer, whose trace is dashed.
+    /// The row's colour, shared with its trace.
     var color: Color? = nil
-    var hollow: Bool = false
     /// The history to trace, and which of its series.
     var history: BufferFillHistory? = nil
     var series: Int = 0
@@ -1349,7 +1260,7 @@ struct BufferFillRow: View {
                 if let color {
                     Circle()
                         .strokeBorder(color, lineWidth: 1.5)
-                        .background(Circle().fill(hollow ? Color.clear : color))
+                        .background(Circle().fill(color))
                         .frame(width: 7, height: 7)
                 }
 
@@ -1452,10 +1363,8 @@ struct StatRow: View {
 final class BufferFillHistory {
     /// About 15 s at the 60 ms buffer poll.
     static let capacity = 256
-    /// S/PDIF slots 0 to 3, then the PDM DMA and PDM ring buffers.
-    static let seriesCount = 6
-    static let pdmDmaSeries = 4
-    static let pdmRingSeries = 5
+    /// Output slots 0 to 3.
+    static let seriesCount = 4
     private static let absent: Float = -1
 
     private var rings = [[Float]](
@@ -1477,8 +1386,6 @@ final class BufferFillHistory {
             // Older firmware's ring can exceed its 768-frame scale; pin the trace to the graph top.
             rings[i][slot] = i < spdifCount ? Float(min(100, packet.spdif[i].preciseFillPct)) : Self.absent
         }
-        rings[Self.pdmDmaSeries][slot] = packet.pdmActive ? Float(packet.pdm.dmaFillPct) : Self.absent
-        rings[Self.pdmRingSeries][slot] = packet.pdmActive ? Float(packet.pdm.ringFillPct) : Self.absent
         total += 1
         appended.send(total - 1)
     }
@@ -1515,8 +1422,6 @@ final class BufferFillSparklineNSView: NSView {
 
     /// Samples per segment layer, about a second of history.
     private static let segmentLength = 16
-    private static let ringDash: [NSNumber] = [3, 2]
-    private static let ringDashLength: CGFloat = 5
 
     /// The meters' 60 ms linear glide, so the scroll is continuous between polls.
     private static let glide: CABasicAnimation = {
@@ -1777,13 +1682,6 @@ final class BufferFillSparklineNSView: NSView {
         shape.lineWidth = 1.25
         shape.lineJoin = .round
         shape.lineCap = .round
-        if series == BufferFillHistory.pdmRingSeries {
-            shape.lineDashPattern = Self.ringDash
-            // Offsets each segment's dash so the pattern runs on unbroken
-            // across boundaries (exact for level runs, close otherwise).
-            shape.lineDashPhase = (CGFloat(segment * Self.segmentLength) * step)
-                .truncatingRemainder(dividingBy: Self.ringDashLength)
-        }
         content.addSublayer(shape)
         segments[segment] = shape
         return shape

@@ -40,7 +40,8 @@ final class PinIOApplyBenchTests: XCTestCase {
         let slots = vm.numOutputSlots
         var c = PinIOConfig()
         c.slotTypes = try (0..<slots).map { try XCTUnwrap(u8(VC.OUTPUT.TYPE, UInt16($0))) }
-        c.outputPins = try (0...slots).map { try XCTUnwrap(u8(VC.OUTPUT.PIN, UInt16($0))) }
+        c.outputPins = try (0..<slots).map { try XCTUnwrap(u8(VC.OUTPUT.PIN, UInt16($0))) }
+        c.outputPinsR = try (0..<slots).map { try XCTUnwrap(u8(VC.OUTPUT.PIN_R, UInt16($0))) }
         c.bckPins = try [0, 1].map { try XCTUnwrap(u8(VC.CLOCK.I2S_BCK_PIN, $0)) }
         c.clockPinMode = u8(VC.CLOCK.I2S_CLOCK_PIN_MODE)
         c.clockMode = u8(VC.CLOCK.I2S_CLOCK_MODE)

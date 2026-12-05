@@ -117,7 +117,7 @@ struct TubeModellerView: View {
     /// not observe it; only the graph pane inside its `LiveGraphHost` does.
     @State private var graphLive = TubeGraphLive()
 
-    /// Output channels exposed in the mask grid (5 on RP2040, 9 on RP2350).
+    /// Output channels exposed in the mask grid (4 on RP2040, 8 on RP2350).
     private var outputCount: Int { vm.numOutputChannels }
 
     /// The whole feature ships in wire format V31; hide the interactive body on
@@ -126,12 +126,6 @@ struct TubeModellerView: View {
 
     private var allOutputsMask: UInt16 {
         outputCount >= 16 ? 0xFFFF : UInt16((1 << outputCount) - 1)
-    }
-
-    /// Everything but the PDM sub.  Harmonic colour on a sub feed is mostly
-    /// wasted: the crossover after tube removes what the stage adds above it.
-    private var excludeSubMask: UInt16 {
-        allOutputsMask & ~(UInt16(1) << vm.pdmOutputIndex)
     }
 
     private func outputName(_ out: Int) -> String {
@@ -584,9 +578,6 @@ struct TubeModellerView: View {
                 Menu {
                     Button("All outputs") {
                         vm.setTubeMask(allOutputsMask)
-                    }
-                    Button("Exclude sub") {
-                        vm.setTubeMask(excludeSubMask)
                     }
                     Button("None") {
                         vm.setTubeMask(0x0000)

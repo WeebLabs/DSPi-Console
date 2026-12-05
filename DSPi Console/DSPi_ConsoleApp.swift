@@ -1126,6 +1126,8 @@ struct OutputConfigSnapshot: Equatable {
     var limiterOutputs: [LimiterOutputSettings]
     var decodeConfig: DecodeConfig
     var outputPins: [UInt8]
+    var outputPinsR: [UInt8]
+    var pwmLevels: [UInt8]
     var outputSlotTypes: [UInt8]
     var i2sBckPin: UInt8
     var mckEnabled: Bool
@@ -1255,6 +1257,8 @@ final class SettingsSaveCoordinator: ObservableObject {
             limiterOutputs: vm.limiter.outputs,
             decodeConfig: vm.decodeConfig,
             outputPins: vm.outputPins,
+            outputPinsR: vm.outputPinsR,
+            pwmLevels: vm.pwmLevels,
             outputSlotTypes: vm.outputSlotTypes,
             i2sBckPin: vm.i2sBckPin,
             mckEnabled: vm.mckEnabled,
@@ -1480,10 +1484,9 @@ final class SettingsSaveCoordinator: ObservableObject {
                 let current = DispatchQueue.main.sync { vm.currentPinIOConfig() }
                 var target = current
                 if current.slotTypes != nil { target.slotTypes = Array(base.outputSlotTypes.prefix(vm.numOutputSlots)) }
-                if current.outputPins != nil, base.outputPins.count > vm.pdmPinIndex {
-                    target.outputPins = Array(base.outputPins.prefix(vm.numOutputSlots)) + [base.outputPins[vm.pdmPinIndex]]
-                }
-                target.pdmEnabled = nil
+                if current.outputPins != nil { target.outputPins = Array(base.outputPins.prefix(vm.numOutputSlots)) }
+                if current.outputPinsR != nil { target.outputPinsR = Array(base.outputPinsR.prefix(vm.numOutputSlots)) }
+                if current.pwmLevels != nil { target.pwmLevels = Array(base.pwmLevels.prefix(vm.numOutputSlots)) }
                 target.inputSource = nil
                 if current.bckPins != nil {
                     target.bckPins = [base.i2sBckPin, base.i2sBckPinSlave]
@@ -1831,7 +1834,7 @@ struct GlobalSettingsTab: View {
             // MARK: Output Latency (firmware-gated)
             if vm.outputLatencySupported && !vm.outputLatencyOptions.isEmpty {
                 Section {
-                    Picker("Target", selection: coordinator.draftBinding(\.outputLatencyId)) {
+                    Picker("Target", selection: latencyDraftBinding) {
                         ForEach(vm.outputLatencyOptions) { option in
                             Text(latencyOptionLabel(option)).tag(option.id)
                         }
@@ -1906,6 +1909,8 @@ struct GlobalSettingsTab: View {
         .onChange(of: vm.inputSource) { _ in refreshOutputLatency() }
         // So does a decoding bitstream, which floors the options at 4 ms.
         .onChange(of: vm.bitstreamStatus.isDecoding) { _ in refreshOutputLatency() }
+        // And a PWM slot, which bars the options below 3 ms.
+        .onChange(of: vm.anySlotIsPWM) { _ in refreshOutputLatency() }
         .onChange(of: navigator.scrollTarget) { _ in
             scrollToOutputConfigIfNeeded(proxy)
         }
@@ -1933,8 +1938,22 @@ struct GlobalSettingsTab: View {
         }
     }
 
+    /// The menu Picker cannot disable single items on macOS, so a pick the device
+    /// would refuse (a NOT_PWM option while a slot runs PWM) is dropped here.
+    private var latencyDraftBinding: Binding<UInt8> {
+        let base = coordinator.draftBinding(\.outputLatencyId)
+        return Binding(
+            get: { base.wrappedValue },
+            set: { id in
+                if vm.anySlotIsPWM, vm.outputLatencyOptions.first(where: { $0.id == id })?.notPWM == true { return }
+                base.wrappedValue = id
+            }
+        )
+    }
+
     private func latencyOptionLabel(_ option: OutputLatencyOption) -> String {
         let ms = formatLatencyMs(option.latencyUs)
+        if option.notPWM && vm.anySlotIsPWM { return "\(ms) (unavailable with PWM)" }
         if option.id == OUTPUT_LATENCY_DEFAULT_ID { return "\(ms) (default)" }
         return ms
     }
@@ -1949,6 +1968,13 @@ struct GlobalSettingsTab: View {
             text += " At the current sample rate the output buffer is smaller than this, so it runs as \(formatLatencyMs(option.effectiveUs))."
         }
         text += " Values less than 2ms have no effect upon USB Audio."
+        if vm.anySlotIsPWM {
+            text += " Values below 3 ms are unavailable while any output slot is set to PWM."
+            // A stored request from before the switch (a preset or boot) runs as the first allowed option.
+            if let option = vm.outputLatencyOptions.first(where: { $0.id == draft.outputLatencyId }), option.notPWM {
+                text += " The selected value is kept but runs as \(formatLatencyMs(vm.outputLatencyStatus.effectiveUs)) until no slot is PWM."
+            }
+        }
         if vm.bitstreamStatus.isDecoding {
             text += " While an AC-3 or DTS stream decodes, values below 4 ms run as 4 ms."
         }
@@ -8209,15 +8235,13 @@ struct HardwareSettingsTab: View {
     }
 
     private struct PinOutput: Identifiable {
-        let id: Int       // output index 0-4
+        let id: Int       // output slot
         let name: String
         let detail: String
         let icon: String
         let defaultPin: UInt8
         let color: Color
     }
-
-    private static let defaultDataPins: [UInt8] = [6, 7, 8, 9]
 
     private var mck256UnsupportedAtCurrentRate: Bool {
         telemetry.sampleRateHz >= 96000
@@ -8233,22 +8257,18 @@ struct HardwareSettingsTab: View {
     private var visiblePinOutputs: [PinOutput] {
         let numSlots = vm.numOutputSlots
         let matrixOutputs = MatrixOutput.visible(for: vm.platformName, slotTypes: vm.outputSlotTypes)
-        var outputs = (0..<numSlots).map { slot -> PinOutput in
-            let isI2S = vm.outputSlotTypes[slot] == 1
+        return (0..<numSlots).map { slot -> PinOutput in
+            let type = vm.outputSlotTypes[slot]
             let color = matrixOutputs[slot * 2 + 1].color // R channel color
             return PinOutput(
                 id: slot,
                 name: "Output \(slot + 1)",
-                detail: isI2S ? "I2S" : "S/PDIF",
-                icon: isI2S ? "headphones" : "wave.3.right",
-                defaultPin: Self.defaultDataPins[slot],
+                detail: type == OUTPUT_TYPE_PWM ? "PWM" : type == OUTPUT_TYPE_I2S ? "I2S" : "S/PDIF",
+                icon: type == OUTPUT_TYPE_PWM ? "waveform" : type == OUTPUT_TYPE_I2S ? "headphones" : "wave.3.right",
+                defaultPin: OUTPUT_PIN_DEFAULTS[slot],
                 color: color
             )
         }
-        let pdmId = vm.platformName == "RP2040" ? 2 : 4
-        outputs.append(PinOutput(id: pdmId, name: "Subwoofer", detail: "PDM", icon: "waveform",
-                                 defaultPin: 10, color: MatrixOutput.pdmColor))
-        return outputs
     }
 
     /// Whether the connected device's hardware allows slot `slot` to be
@@ -8601,7 +8621,7 @@ struct HardwareSettingsTab: View {
         SettingsSaveCoordinator.shared.beginOutputEdit()
         var pins: [Int: UInt8] = [:]
         for output in visiblePinOutputs { pins[output.id] = output.defaultPin }
-        movePins(pins) { routine in
+        movePins(pins, resetRight: true) { routine in
             if routine.problems.isEmpty {
                 statusMessage = "All pins reset to defaults"
                 statusIsError = false
@@ -8612,10 +8632,9 @@ struct HardwareSettingsTab: View {
         }
     }
 
-    /// Move output pins (by OUTPUT.PIN index) through the shared routine, which
-    /// stops and restarts a running PDM and swaps pins through a free one.
-    /// Interactive: a refused PDM restart puts its old pin back.
-    private func movePins(_ pins: [Int: UInt8], done: @escaping (PinIOApply) -> Void) {
+    /// Move output data pins (by slot) through the shared routine, which swaps
+    /// pins through a free one and parks a PWM slot on S/PDIF while its pair moves.
+    private func movePins(_ pins: [Int: UInt8], resetRight: Bool = false, done: @escaping (PinIOApply) -> Void) {
         guard vm.isDeviceConnected else {
             statusMessage = "Device not connected"
             statusIsError = true
@@ -8627,10 +8646,16 @@ struct HardwareSettingsTab: View {
         for (index, pin) in pins where index < outputPins.count { outputPins[index] = pin }
         var target = PinIOConfig()
         target.outputPins = outputPins
+        if resetRight, let r = current.outputPinsR {
+            target.outputPinsR = r.indices.map { $0 < OUTPUT_PIN_R_DEFAULTS.count ? OUTPUT_PIN_R_DEFAULTS[$0] : r[$0] }
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            let routine = vm.applyPinIO(current: current, target: target, interactive: true)
-            for index in pins.keys { vm.fetchOutputPin(output: index) }
-            vm.fetchOutputEnable(output: vm.pdmOutputIndex)
+            let routine = vm.applyPinIO(current: current, target: target)
+            for index in pins.keys {
+                vm.fetchOutputPin(output: index)
+                vm.fetchOutputPinR(slot: index)
+                vm.fetchOutputSlotType(slot: index)
+            }
             DispatchQueue.main.async { done(routine) }
         }
     }
@@ -8658,6 +8683,8 @@ struct HardwareSettingsTab: View {
                     }
                     for slot in 0..<slotCount {
                         vm.fetchOutputSlotType(slot: slot)
+                        vm.fetchOutputPinR(slot: slot)
+                        vm.fetchPwmLevel(slot: slot)
                     }
                     vm.fetchI2SBckPin()
                     vm.fetchI2SClockPinMode()
@@ -9499,11 +9526,18 @@ struct HardwareSettingsTab: View {
                 }
             } header: {
                 Label("Slots", systemImage: "square.grid.2x2")
+            } footer: {
+                if !isSTM32 && vm.anySlotIsPWM {
+                    Text("A PWM output uses two GPIO pins that sit next to each other, one for each channel. The pin menu lists them as left / right, so \"GPIO 8/9\" puts the left channel on GPIO 8 and the right channel on GPIO 9. PWM needs an output latency of 3 ms or more. Low quality suits subwoofers. Medium and High give lower noise and distortion and use more CPU.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             // ADAT bulk output (RP2350 only) — streams all 8 output channels as
             // one optical ADAT lightpipe on a spare GPIO, alongside the
-            // SPDIF/I2S slots and PDM.  Enable + data pin are part of the IO
+            // S/PDIF, I2S and PWM slots.  Enable + data pin are part of the IO
             // block governed by the output-config persistence mode.
             if vm.adatSupported {
                 Section {
@@ -9610,8 +9644,7 @@ struct HardwareSettingsTab: View {
                 .fill(color)
                 .frame(width: 8, height: 8)
 
-            // Fixed width so the "Default" capsule lines up across rows
-            // regardless of label length ("Sub" vs "OUT 1/2").
+            // Fixed width so the "Default" capsule lines up across rows.
             Text(title)
                 .frame(width: 56, alignment: .leading)
             if isDefault {
@@ -9632,21 +9665,97 @@ struct HardwareSettingsTab: View {
 
     @ViewBuilder
     private func outputRow(_ output: PinOutput) -> some View {
-        let isSlot = output.id < vm.numOutputSlots
-        let title = isSlot ? "OUT \(output.id * 2 + 1)/\(output.id * 2 + 2)" : "Sub"
+        let slot = output.id
+        let title = "OUT \(slot * 2 + 1)/\(slot * 2 + 2)"
+        let isPWM = vm.outputSlotTypes[slot] == OUTPUT_TYPE_PWM
 
-        // "Default" when both type and pin match factory defaults. The Sub has
-        // no type choice; STM32 has no assignable pins — those dimensions count
-        // as default automatically.
-        let typeIsDefault = !isSlot || vm.outputSlotTypes[output.id] == 0
-        let pinIsDefault = isSTM32 || vm.outputPins[output.id] == output.defaultPin
+        // "Default" when both type and pin match factory defaults. STM32 has
+        // no assignable pins, so that dimension counts as default there.
+        let typeIsDefault = vm.outputSlotTypes[slot] == OUTPUT_TYPE_SPDIF
+        let pinIsDefault = isSTM32 || vm.outputPins[slot] == output.defaultPin
         let isDefault = typeIsDefault && pinIsDefault
 
         assignmentRow(color: output.color, title: title, isDefault: isDefault) {
+            // PWM's correction level is an attribute of the type, so it sits
+            // beside it on the same line rather than on a row of its own.
+            if isPWM && !isSTM32 {
+                pwmLevelMenu(output)
+            }
             typeControl(output)
         } pin: {
             if !isSTM32 {
                 pinControl(output)
+            }
+        }
+    }
+
+    /// A PWM slot's correction level: a quiet borderless menu, so the row's
+    /// primary controls (type and pins) keep the visual weight.
+    private func pwmLevelMenu(_ output: PinOutput) -> some View {
+        let slot = output.id
+        let level = vm.pwmLevels[slot]
+        return Menu {
+            Picker("", selection: Binding(
+                get: { vm.pwmLevels[slot] },
+                set: { level in
+                    SettingsSaveCoordinator.shared.beginOutputEdit()
+                    DispatchQueue.global(qos: .userInitiated).async { vm.setPwmLevel(slot: slot, level: level) }
+                    statusMessage = "\(output.name) PWM Quality set to \(Self.pwmLevelName(level))"
+                    statusIsError = false
+                }
+            )) {
+                Text("Low").tag(PWM_LEVEL_LOW)
+                Text("Medium").tag(PWM_LEVEL_MEDIUM)
+                Text("High").tag(PWM_LEVEL_HIGH)
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            Text("\(Self.pwmLevelName(level)) Quality")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.visible)
+        .foregroundStyle(.secondary)
+        .fixedSize()
+        .help("PWM quality. Higher levels lower in-band noise and distortion at more CPU cost.")
+    }
+
+    private static func pwmLevelName(_ level: UInt8) -> String {
+        switch level {
+        case PWM_LEVEL_LOW: return "Low"
+        case PWM_LEVEL_MEDIUM: return "Medium"
+        default: return "High"
+        }
+    }
+
+    /// Set a PWM slot's left pin in one SET: the device checks the pair as a unit
+    /// and moves the right pin to the new pin's partner when the pair would break.
+    private func setPwmLeftPin(_ output: PinOutput, pin: UInt8) {
+        let slot = output.id
+        SettingsSaveCoordinator.shared.beginOutputEdit()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let status = vm.setOutputPin(output: slot, pin: pin)
+            let conflict = status == PIN_CONFIG_PIN_IN_USE
+                ? vm.describePinConflict(for: .pwmOut, index: slot, pins: [pin, pin ^ 1]) : nil
+            if status != PIN_CONFIG_SUCCESS {
+                vm.fetchOutputPin(output: slot)
+                vm.fetchOutputPinR(slot: slot)
+            }
+            DispatchQueue.main.async {
+                switch status {
+                case PIN_CONFIG_SUCCESS:
+                    statusMessage = "\(output.name) PWM pins set to GPIO \(pin)/\(pin ^ 1)"
+                    statusIsError = false
+                case PIN_CONFIG_PIN_IN_USE:
+                    statusMessage = "Can't move \(output.name) to GPIO \(pin): " + (conflict ?? "its PWM pair is in use")
+                    statusIsError = true
+                case PIN_CONFIG_INVALID_PIN:
+                    statusMessage = "GPIO \(pin) has no free PWM partner for \(output.name)"
+                    statusIsError = true
+                default:
+                    statusMessage = "Failed to set \(output.name) pin"
+                    statusIsError = true
+                }
             }
         }
     }
@@ -9964,49 +10073,48 @@ struct HardwareSettingsTab: View {
 
     @ViewBuilder
     private func typeControl(_ output: PinOutput) -> some View {
-        if output.id < vm.numOutputSlots {
-            Picker("", selection: outputTypeBinding(output)) {
-                Text("S/PDIF").tag(UInt8(0))
-                if i2sAllowedFor(slot: output.id) {
-                    Text("I2S").tag(UInt8(1))
-                }
+        Picker("", selection: outputTypeBinding(output)) {
+            Text("S/PDIF").tag(OUTPUT_TYPE_SPDIF)
+            if i2sAllowedFor(slot: output.id) {
+                Text("I2S").tag(OUTPUT_TYPE_I2S)
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .fixedSize()
-        } else {
-            // Sub is always PDM — same dropdown control as the others, but with
-            // PDM as the only option and disabled (grayed out).
-            Picker("", selection: .constant(UInt8(0))) {
-                Text("PDM").tag(UInt8(0))
+            if !isSTM32 && vm.firmwareSupportsPWM {
+                Text("PWM").tag(OUTPUT_TYPE_PWM)
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .fixedSize()
-            .disabled(true)
         }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .fixedSize()
     }
 
     @ViewBuilder
     private func pinControl(_ output: PinOutput) -> some View {
-        // Slots always hold their pin.  PDM holds it only while it runs; off,
-        // any valid pin can be stored.  While it runs the move goes through
-        // the stop / move / start cycle, so the picker stays enabled.
-        let isPdm = output.id == vm.pdmPinIndex
-        let pdmOn = isPdm && vm.outputEnabled.indices.contains(vm.pdmOutputIndex) && vm.outputEnabled[vm.pdmOutputIndex]
-        let avail = vm.pinMap.snapshot.avail[.output(output.id)]
-        let choices = vm.pinChoices(avail, mode: isPdm && !pdmOn ? .store : .claim,
-                                    function: isPdm ? .pdm : .output, index: isPdm ? 0 : output.id,
-                                    current: vm.outputPins[output.id])
-        return PinPopUpButton(choices: choices, selection: vm.outputPins[output.id],
-                              enabled: vm.pinMapUnavailableReason == nil) { pin in
-            SettingsSaveCoordinator.shared.beginOutputEdit()
-            setPinForOutput(output.id, pin: pin)
+        // Slots always hold their pin.  A PWM slot's pin is its left pin, chosen
+        // from the pair query and moved in one SET with its partner.
+        let slot = output.id
+        let isPWM = vm.outputSlotTypes[slot] == OUTPUT_TYPE_PWM
+        let avail = vm.pinMap.snapshot.avail[isPWM ? .pwm(slot) : .output(slot)]
+        let choices = vm.pinChoices(avail, mode: .claim, function: isPWM ? .pwmOut : .output, index: slot,
+                                    current: vm.outputPins[slot])
+        // A PWM pair is one choice: the left pin's slice partner (pin ^ 1) is
+        // the only legal right pin, and a left-pin SET moves it there, so the
+        // menu lists pairs. The face shows the device's actual right pin.
+        let right = vm.outputPinsR[slot]
+        return PinPopUpButton(choices: choices, selection: vm.outputPins[slot],
+                              enabled: vm.pinMapUnavailableReason == nil,
+                              faceTitle: isPWM ? { "GPIO \($0)/\(right)" } : nil,
+                              rowTitle: isPWM ? { "GPIO \($0)/\($0 ^ 1)" } : nil) { pin in
+            if isPWM {
+                setPwmLeftPin(output, pin: pin)
+            } else {
+                SettingsSaveCoordinator.shared.beginOutputEdit()
+                setPinForOutput(slot, pin: pin)
+            }
         }
-        .help(vm.pinMapUnavailableReason ?? "")
-        // Fixed width sized for the longest label ("GPIO 28") so every pin
+        .help(vm.pinMapUnavailableReason ?? (isPWM ? "Left channel pin / right channel pin." : ""))
+        // Fixed width sized for the longest label ("GPIO 28/29") so every pin
         // selector is the same width, right-aligned to the row edge.
-        .frame(width: 92, alignment: .trailing)
+        .frame(width: 112, alignment: .trailing)
     }
 
     private func outputTypeBinding(_ output: PinOutput) -> Binding<UInt8> {
@@ -10017,9 +10125,12 @@ struct HardwareSettingsTab: View {
                 let slotID = output.id
                 DispatchQueue.global(qos: .userInitiated).async {
                     let status = vm.setOutputSlotType(slot: slotID, type: newType)
-                    // Starting the clocks is pin-checked: name who holds the pair.
+                    // Starting the clocks or a PWM pair is pin-checked: name who holds the pins.
                     var conflict: String?
-                    if status == PIN_CONFIG_PIN_IN_USE {
+                    if status == PIN_CONFIG_PIN_IN_USE && newType == OUTPUT_TYPE_PWM {
+                        let pins = DispatchQueue.main.sync { [vm.outputPins[slotID], vm.outputPinsR[slotID]] }
+                        conflict = vm.describePinConflict(for: .pwmOut, index: slotID, pins: pins)
+                    } else if status == PIN_CONFIG_PIN_IN_USE {
                         let slave = vm.i2sClockPinMode == I2S_CLOCK_PIN_MODE_SPLIT && vm.i2sClockMode == I2S_CLOCK_MODE_SLAVE
                         let bck = slave ? vm.i2sBckPinSlave : vm.i2sBckPin
                         conflict = vm.describePinConflict(for: .i2sClock, index: slave ? 1 : 0, pins: [bck, bck &+ 1])
@@ -10031,16 +10142,29 @@ struct HardwareSettingsTab: View {
                             vm.fetchOutputSlotType(slot: s)
                         }
                     }
+                    if status != PIN_CONFIG_SUCCESS { vm.fetchOutputSlotType(slot: slotID) }
                     DispatchQueue.main.async {
-                        if status == PIN_CONFIG_PIN_IN_USE {
+                        let pwm = newType == OUTPUT_TYPE_PWM
+                        switch status {
+                        case PIN_CONFIG_SUCCESS:
+                            statusMessage = "\(output.name) set to \(MatrixOutput.outputTypeName(newType))"
+                            statusIsError = false
+                        case PIN_CONFIG_PIN_IN_USE where pwm:
+                            statusMessage = "Can't switch \(output.name) to PWM: " + (conflict ?? "its pin pair is in use or on a PWM slice the device reserves")
+                                + ". Move its pin to a free pair first."
+                            statusIsError = true
+                        case PIN_CONFIG_PIN_IN_USE:
                             statusMessage = "Can't switch \(output.name) to I2S: " + (conflict ?? "its clock pins are in use")
                             statusIsError = true
-                        } else if status != PIN_CONFIG_SUCCESS {
+                        case PIN_CONFIG_INVALID_PIN where pwm:
+                            statusMessage = "Can't switch \(output.name) to PWM: its two pins are not one PWM slice"
+                            statusIsError = true
+                        case PIN_CONFIG_OUTPUT_ACTIVE where pwm:
+                            statusMessage = "Can't switch \(output.name) to PWM: set the output latency to 3 ms or more in Settings first, at a sample rate PWM supports"
+                            statusIsError = true
+                        default:
                             statusMessage = "Failed to change \(output.name) type"
                             statusIsError = true
-                        } else {
-                            statusMessage = "\(output.name) set to \(newType == 1 ? "I2S" : "S/PDIF")"
-                            statusIsError = false
                         }
                     }
                 }
@@ -10115,7 +10239,7 @@ class MatrixMixerWindowController: NSObject, ObservableObject {
                 .sink { [weak self] in self?.syncCoachMark() }
         }
 
-        // Re-evaluate sizing/resizability each time: the 8-channel matrix (8×9)
+        // Re-evaluate sizing/resizability each time: the 8-channel matrix (8×8)
         // can exceed the screen, so it is resizable and clamped to the visible
         // frame (the view scrolls); the stereo matrix stays fixed-size.  Doing
         // this on every show() keeps it correct across RP2040 ↔ RP2350 swaps.
@@ -10466,8 +10590,8 @@ struct FileMenuActions {
             return
         }
 
-        // The document's channel ids depend on the platform (id 6 is S/PDIF 3 L
-        // on RP2350 and PDM on RP2040), so a file written before the device has
+        // The document's channel ids depend on the platform (id 4 is an output
+        // on RP2040 and an input on RP2350), so a file written before the device has
         // identified itself could land on the wrong channels elsewhere.
         guard !vm.platformName.isEmpty else {
             showError("Still identifying the device. Try again in a moment.")
@@ -10769,7 +10893,7 @@ struct FileMenuActions {
                 else if let match = outputPattern?.firstMatch(in: headerContent, options: [], range: NSRange(headerContent.startIndex..., in: headerContent)),
                         let idxRange = Range(match.range(at: 1), in: headerContent),
                         let outputIdx = Int(headerContent[idxRange]),
-                        outputIdx >= 0 && outputIdx <= 8 {
+                        outputIdx >= 0 && outputIdx < vm.numOutputChannels {
                     let eqCh = vm.eqChannel(forOutput: outputIdx)
                     let enabled = Range(match.range(at: 2), in: headerContent)
                         .map { headerContent[$0] == "Enabled" }
@@ -10778,8 +10902,7 @@ struct FileMenuActions {
                 }
                 // A file from DSPi Console for Windows, whose sections are keyed
                 // by the built-in channel name rather than by index.
-                else if let ref = FilterFile.windowsChannel(header: headerContent,
-                                                            pdmOutput: vm.pdmOutputIndex) {
+                else if let ref = FilterFile.windowsChannel(header: headerContent) {
                     switch ref {
                     case .input(let input) where input < vm.chOut1:
                         currentChannel = input
@@ -10799,9 +10922,6 @@ struct FileMenuActions {
                 } else if headerContent == "Out R" {
                     currentChannel = vm.eqChannel(forOutput: 1)
                     result[vm.eqChannel(forOutput: 1)] = ParsedChannelData(filters: [], enableState: nil)
-                } else if headerContent == "Sub" {
-                    currentChannel = vm.eqChannel(forOutput: vm.pdmOutputIndex)
-                    result[vm.eqChannel(forOutput: vm.pdmOutputIndex)] = ParsedChannelData(filters: [], enableState: nil)
                 }
                 continue
             }

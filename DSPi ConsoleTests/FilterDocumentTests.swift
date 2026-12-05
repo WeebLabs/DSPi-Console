@@ -80,8 +80,8 @@ final class FilterDocumentTests: XCTestCase {
         XCTAssertNil(usbL?.preamp, "absent preamp must stay nil, not default to 0")
         XCTAssertNil(usbL?.xover, "absent crossover section must stay nil")
 
-        XCTAssertNotNil(parsed.channels[vm.eqChannel(forOutput: vm.pdmOutputIndex)],
-                        "legacy [Sub] header did not map to the PDM output")
+        // The PDM output is gone: a legacy [Sub] section is skipped, not landed elsewhere.
+        XCTAssertEqual(parsed.channels.count, 1, "legacy [Sub] section should be dropped")
     }
 
     func testCurrentDocumentSectionsParse() {

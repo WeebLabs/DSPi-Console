@@ -27,8 +27,8 @@ let CROSSFEED_DEFAULT_OUTPUT_MASK: UInt8 = 0x01
 // exactly like loudness.  Value SETs take a 4-byte LE float; enable is 1 byte and
 // the mask is 2 bytes LE uint16.  The firmware clamps every value to its range.
 /// Factory-default psybass output mask (all outputs).  A typical setup masks off
-/// the PDM sub and any full-range outputs, since synthesizing harmonics on a
-/// channel that can reproduce real bass is counterproductive.
+/// subwoofer and full-range outputs, since synthesizing harmonics on a channel
+/// that can reproduce real bass is counterproductive.
 let PSYBASS_DEFAULT_OUTPUT_MASK: UInt16 = 0xFFFF
 
 // Spectrum analyser (RTA / FFT).  One FFT engine on the device, pointed at any
@@ -390,6 +390,9 @@ let OUTPUT_LATENCY_DEFAULT_ID: UInt8 = 5
 /// The option needs a sample-stream input (S/PDIF, I2S, ADAT); on USB it runs
 /// as the lowest standard option instead.
 let OUTPUT_LATENCY_FLAG_STREAM_ONLY: UInt8 = 0x01
+/// Refused while any output slot is PWM (the 0.67, 1 and 2 ms options); a
+/// stored request runs as 3 ms meanwhile and is never rewritten.
+let OUTPUT_LATENCY_FLAG_NOT_PWM: UInt8 = 0x02
 /// Set in a table entry when the option runs as itself on the active source.
 let OUTPUT_LATENCY_WIRE_AVAILABLE: UInt8 = 0x80
 
@@ -501,7 +504,37 @@ let SPATIAL_DEFAULT_TRIM: Float      = 0
 
 // Device identification request codes
 
-// I2S output configuration request codes
+// Output slot types (OUTPUT.TYPE, WireI2SConfig.output_types).
+let OUTPUT_TYPE_SPDIF: UInt8 = 0
+let OUTPUT_TYPE_I2S: UInt8   = 1
+/// Two pins per slot, the A and B outputs of one hardware PWM slice.
+let OUTPUT_TYPE_PWM: UInt8   = 2
+
+/// Factory data pins of the output slots (a PWM slot's left pin), and the PWM
+/// right pins, each the slice partner (pin XOR 1) of its data pin.  The two
+/// collide: each slot's default right pin is a neighbour's data pin.
+let OUTPUT_PIN_DEFAULTS: [UInt8]   = [6, 7, 8, 9]
+let OUTPUT_PIN_R_DEFAULTS: [UInt8] = [7, 6, 9, 8]
+
+/// PWM quality level per slot (OUTPUT.PWM_LEVEL); stored for every slot type.
+let PWM_LEVEL_LOW: UInt8     = 0
+let PWM_LEVEL_MEDIUM: UInt8  = 1
+let PWM_LEVEL_HIGH: UInt8    = 2
+let PWM_LEVEL_DEFAULT: UInt8 = PWM_LEVEL_HIGH
+
+/// Any pin SET given this resets the pin to its default (a PWM right pin: the left pin's partner).
+let PIN_RESET_TO_DEFAULT: UInt8 = 0xFF
+
+/// Hardware PWM slice of a GPIO (RP2350 GPIO 32+ wrap onto slices 8..11).
+func pwmSlice(of gpio: UInt8) -> Int {
+    gpio < 32 ? Int((gpio >> 1) & 7) : 8 + Int((gpio >> 1) & 3)
+}
+
+/// Whether two pins are the A and B outputs of one slice, the only valid PWM pair.
+/// The device also excludes the soft VCXO slice; PWM_PIN_AVAIL leaves those pins out.
+func pwmPinsPair(_ a: UInt8, _ b: UInt8) -> Bool {
+    a != b && pwmSlice(of: a) == pwmSlice(of: b) && (a & 1) != (b & 1)
+}
 
 /// Role byte carried in the REQ_SET/GET_I2S_BCK_PIN wValue high byte
 /// (clock_pins_spec.md §3).  Legacy hosts send a bare GPIO (role 0 implicit).
@@ -510,7 +543,7 @@ let I2S_BCK_ROLE_SLAVE: UInt8     = 1      // slave clock pair (SPLIT mode only)
 
 // ADAT bulk output request codes (RP2350 only).  Streams all 8 main output
 // channels (post-EQ/crossover/gain/mute/delay) as one ADAT lightpipe signal on
-// a single GPIO, concurrent with the SPDIF/I2S slots and PDM.  See
+// a single GPIO, concurrent with the SPDIF/I2S/PWM slots.  See
 // Documentation/Features/adat_output_spec.md.  SETs are IN-direction transfers
 // carrying the value in wValue and returning a PIN_CONFIG_* status byte (same
 // shape as REQ_SET_SPDIF_RX_PIN).  On RP2040 both SETs return INVALID_OUTPUT
@@ -565,161 +598,93 @@ let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restore
 
 // Channel name request codes
 
-// Bulk parameter transfer request codes
-/// Wire format V37 (AC-3 / DTS decode): appends an 8-byte WireDecodeParams
-/// section at offset 6284 (BULK_DECODE_OFFSET, BitstreamDecode.swift), taking
-/// the layout to 6292 bytes.  Both platforms.  V33 was held by the firmware's
-/// decode branch before it landed as V37 and never shipped.
-/// Wire format V36 (Stereo Spatializer): appends a 32-byte WireSpatialParams
-/// section at offset 6252, taking the layout to 6284 bytes.  Both platforms.
-/// Wire format V35 (Upmixer v2): appends a 116-byte WireUpmixV2Params section
-/// at offset 6136 - profile 0's packet bytes 44..79 (sources, active counts,
-/// back offset, routes), then profile 1's whole 80-byte packet.  Zeroed on
-/// RP2040.  Profile 0's first 44 bytes stay at BULK_UPMIX_OFFSET.
-/// Wire format V32 (Output Limiter): appends a 108-byte WireLimiterParams
-/// section at offset 6028, one 12-byte record per output slot, growing the flat
-/// layout from 6028 to 6136 bytes.  Present on both platforms.
-/// Wire format V34 (input blocks): WireInputConfig byte +11 becomes
-/// `spdif_rx_count` (1..4, 0 absent) and byte +14 becomes `input_enable_p1`,
-/// the S/PDIF / I2S / ADAT block switch mask plus one (0 absent).  No size or
-/// offset change.  V33 belongs to an unmerged firmware branch and never shipped.
-/// Wire format V31 (Tube Modeller): appends a 48-byte WireTubeParams section at
-/// offset 5980, growing the flat layout from 5980 to 6028 bytes.  Present on
-/// both platforms (float kernel on RP2350, Q28 on RP2040).
-/// Wire format V30 (Subharmonic Synthesizer, extended): grows WireSubharmParams
-/// from 16 to 36 bytes by tail-appending the third band level, the selectivity
-/// settings, the sub ceiling and the pair link, taking the total from 5960 to
-/// 5980 bytes.  No earlier section moved.  `solo` is deliberately absent from
-/// the wire, so a bulk apply can never leave a device playing without program.
-/// Wire format V29 (Subharmonic Synthesizer): appends a 16-byte
-/// WireSubharmParams section at offset 5944, growing the flat layout from 5944
-/// to 5960 bytes.  Present on both platforms - the kernel is written once and
-/// runs in float on RP2350, Q28 fixed point on RP2040.
-/// Wire format V28 (fourth selectable S/PDIF input): WireInputConfig's
-/// `spdif_rx_pin_ext` grows from 2 to 3 entries, consuming that section's last
-/// reserved byte and shifting `spdif_rx_enabled_ext_p1`, `i2s_clock_mode` and
-/// the three ADAT input fields down one byte each.  The section stays 16 bytes,
-/// so no later section moved and the total size is unchanged.
-/// Wire format V27 (Upmixer centre OFF): widens the centre-mode enum with
-/// OFF (2) - a surrounds-only mode that leaves L/R bit-exact.  No struct or
-/// offset change; the bump exists only because version discipline is strict.
-/// Wire format V26 (Upmixer presence): claims the WireUpmixParams reserved byte
-/// at offset +3 for `presence_q1` (i8 = dB x 2), so the section and total size are
-/// unchanged from V25.  Version discipline is strict - a V26 client's bulk image
-/// must carry format_version 26.
-/// Wire format V25 (Stereo Upmixer): appends a 44-byte WireUpmixParams section
-/// at offset 5900 (byte-identical to UpmixConfigPacket), growing the flat layout
-/// from 5900 to 5944 bytes.  Present on both platforms for layout uniformity;
-/// zero on GET and ignored on SET on RP2040.
-/// Wire format V24 (ADAT input): claims three previously-reserved bytes of
-/// WireInputConfig for the ADAT input pin / enable / clock mode (all with the
-/// 0 = "absent, keep live" convention), so the struct and total size are
-/// unchanged from V23.
-/// V23 (Psychoacoustic Bass): appends a 24-byte WirePsybassParams
-/// section at offset 5876, growing the flat layout from 5876 to 5900 bytes.
-/// V22 (Linkwitz Transform): each WireBandParams' 2 reserved bytes
-/// (offset 2) now carry the LT target Q as `qp_x512` when type == 11, zero
-/// otherwise.  Struct and payload sizes are unchanged from V21 - only the
-/// reserved-byte meaning changed.  V21 (unified channel model): inputs are
-/// first-class channels (PEQ + metering), outputs follow them.  V21 claims a
-/// previously-reserved byte
-/// inside WireInputConfig for `i2s_clock_mode` (0=master, 1=slave) without
-/// changing the section or total size.  V20 repurposes WireCrossfeedParams'
-/// reserved byte (BULK_CROSSFEED_OFFSET + 3) as the crossfeed output_pair_mask;
-/// struct and payload sizes are unchanged.  V19 adds loudness_output_mask in the
-/// global section's former reserved[2] bytes (offset 22), so struct and payload
-/// sizes are unchanged from V18.  V18 grew WireLevellerConfig from 16 to 20 bytes
-/// (appending the detector/apply channel masks), shifting every section after the
-/// leveller by +4 and the flat layout from 5872 to 5876 bytes (RP2350).
-/// Compatibility is intentionally broken - only this layout is accepted.
-let WIRE_FORMAT_VERSION: Int            = 37
-/// Full V37 bulk transfer size (RP2350; RP2040 zero-pads the same layout).
-/// V26/V27/V28 all reused bytes inside existing sections; V29 appended the
-/// subharm section, V30 grew it from 16 to 36 bytes, V31 appended tube, V32
-/// the limiter, V35 the upmixer v2 profiles, V36 the spatializer and V37 the
-/// decode settings.
-let BULK_PARAMS_SIZE: UInt16            = 6292
-let WIRE_BULK_PARAMS_V19_SIZE: Int      = 5876
+// Bulk parameters (STORE.ALL_PARAMS): one flat WireBulkParams image, sized for
+// RP2350 on both platforms; RP2040 zero-pads the entries it lacks.  Only this
+// exact version is accepted.  Layout: firmware bulk_params.h.
+/// V38 dropped the PDM sub output (8 / 4 outputs, 4 / 2 pin outputs) and grew
+/// the pin section to 16 bytes with the PWM right pins and quality levels.
+let WIRE_FORMAT_VERSION: Int            = 38
+let BULK_PARAMS_SIZE: UInt16            = 5920
 
-// --- V16 absolute section offsets (see 8-channel-usb-input spec §9) ---
+/// Wire array dimensions (RP2350 counts; the header carries the live ones).
+let WIRE_MAX_OUTPUT_CHANNELS: Int       = 8
+let WIRE_MAX_CHANNELS: Int              = 16
+let WIRE_MAX_PIN_OUTPUTS: Int           = 4
+
+// --- V38 absolute section offsets ---
 let BULK_GLOBAL_OFFSET: Int             = 16
 let BULK_CROSSFEED_OFFSET: Int          = 32
-let BULK_DELAYS_OFFSET: Int             = 64    // float delay_ms[17]
-let BULK_CROSSPOINT_OFFSET: Int         = 132   // crosspoints[8][9]
-let BULK_OUTPUTS_OFFSET: Int            = 708   // WireOutputChannel[9]
-let BULK_PINS_OFFSET: Int               = 816
-let BULK_EQ_OFFSET: Int                 = 824   // eq[17][12]
-let BULK_CHANNEL_NAMES_OFFSET: Int      = 4088  // names[17][32]
-let BULK_I2S_OFFSET: Int                = 4632
+let BULK_DELAYS_OFFSET: Int             = 64    // float delay_ms[16]
+let BULK_CROSSPOINT_OFFSET: Int         = 128   // crosspoints[8][8]
+let BULK_OUTPUTS_OFFSET: Int            = 640   // WireOutputChannel[8]
+/// WirePinConfig (16 bytes): num_pin_outputs, pins[4], pins_r[4] (PWM right
+/// pins), pwm_levels[4], reserved[3].
+let BULK_PINS_OFFSET: Int               = 736
+let BULK_PINS_R_OFFSET: Int             = BULK_PINS_OFFSET + 1 + WIRE_MAX_PIN_OUTPUTS
+let BULK_PWM_LEVELS_OFFSET: Int         = BULK_PINS_R_OFFSET + WIRE_MAX_PIN_OUTPUTS
+let BULK_EQ_OFFSET: Int                 = 752   // eq[16][12]
+let BULK_CHANNEL_NAMES_OFFSET: Int      = 3824  // names[16][32]
+let BULK_I2S_OFFSET: Int                = 4336
 /// Byte +8 within WireI2SConfig: clock_pin_mode_p1 (+1 encoded: 0=absent,
-/// 1=unified, 2=split).  Claims a former reserved byte; wire version unchanged.
-let BULK_I2S_CLOCK_PIN_MODE_OFFSET: Int = 4640
+/// 1=unified, 2=split).
+let BULK_I2S_CLOCK_PIN_MODE_OFFSET: Int = BULK_I2S_OFFSET + 8
 /// Byte +9 within WireI2SConfig: bck_pin_slave GPIO (0=absent; LRCLK = +1).
-let BULK_I2S_BCK_PIN_SLAVE_OFFSET: Int  = 4641
-let BULK_LEVELLER_OFFSET: Int           = 4648  // WireLevellerConfig, 20 bytes (V18: +detector/apply masks at +16/+17)
-let BULK_PREAMP_OFFSET: Int             = 4668  // preamp_db[8]
-let BULK_MASTER_VOLUME_OFFSET: Int      = 4700
-let BULK_INPUT_CONFIG_OFFSET: Int       = 4716  // input_source, spdif_rx_pin, i2s_rx_pin, i2s_rate
+let BULK_I2S_BCK_PIN_SLAVE_OFFSET: Int  = BULK_I2S_OFFSET + 9
+let BULK_LEVELLER_OFFSET: Int           = 4352  // WireLevellerConfig, 20 bytes (detector/apply masks at +16/+17)
+let BULK_PREAMP_OFFSET: Int             = 4372  // preamp_db[8]
+let BULK_MASTER_VOLUME_OFFSET: Int      = 4404
+let BULK_INPUT_CONFIG_OFFSET: Int       = 4420  // input_source, spdif_rx_pin, i2s_rx_pin, i2s_rate
 /// Bytes +8/+9/+10 are the optional SPDIF 2/3/4 pins; +11 is the S/PDIF block
-/// count (V34, 1..4, 0 = absent).
-let BULK_INPUT_SPDIF_RX_COUNT_OFFSET: Int = 4727
-/// Byte +12 within WireInputConfig: i2s_clock_mode (0=master, 1=slave; V21+).
-let BULK_INPUT_I2S_CLOCK_MODE_OFFSET: Int = 4728
-/// ADAT input pin (+13) and clock mode (+15), and the input block switches (+14,
-/// V34).  All keep 0 as "absent, keep live": the clock mode and the switch mask
-/// are stored plus one, and the pin is a raw GPIO with 0 = unset.
-let BULK_INPUT_ADAT_PIN_OFFSET: Int          = 4729
-let BULK_INPUT_ENABLE_P1_OFFSET: Int         = 4730
-let BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET: Int = 4731
+/// count (1..4, 0 = absent).
+let BULK_INPUT_SPDIF_RX_COUNT_OFFSET: Int = BULK_INPUT_CONFIG_OFFSET + 11
+/// Byte +12 within WireInputConfig: i2s_clock_mode (0=master, 1=slave).
+let BULK_INPUT_I2S_CLOCK_MODE_OFFSET: Int = BULK_INPUT_CONFIG_OFFSET + 12
+/// ADAT input pin (+13) and clock mode (+15), and the input block switches (+14).
+/// All keep 0 as "absent, keep live": the clock mode and the switch mask are
+/// stored plus one, and the pin is a raw GPIO with 0 = unset.
+let BULK_INPUT_ADAT_PIN_OFFSET: Int          = BULK_INPUT_CONFIG_OFFSET + 13
+let BULK_INPUT_ENABLE_P1_OFFSET: Int         = BULK_INPUT_CONFIG_OFFSET + 14
+let BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET: Int = BULK_INPUT_CONFIG_OFFSET + 15
 /// Bits of the input block switch mask (`input_enable_p1` minus one).
 let INPUT_ENABLE_SPDIF: UInt8 = 0x01
 let INPUT_ENABLE_I2S: UInt8   = 0x02
 let INPUT_ENABLE_ADAT: UInt8  = 0x04
-let BULK_LG_OFFSET: Int                 = 4732
-let BULK_USER_VOLUME_OFFSET: Int        = 4748  // user_volume_db, user_mute
-let BULK_DAC_HW_MUTE_OFFSET: Int        = 4764
-let BULK_CROSSOVER_OFFSET: Int          = 4780  // crossovers[17][4]
-let BULK_ADAT_OFFSET: Int               = 5868  // WireAdatConfig (enabled, pin, reserved[6])
-/// WirePsybassParams (V23): enabled+reserved, output_mask u16 (+2), then five
-/// floats cutoff/harmonics/drive/character/original (+4/+8/+12/+16/+20).
-let BULK_PSYBASS_OFFSET: Int            = 5876
+let BULK_LG_OFFSET: Int                 = 4436
+let BULK_USER_VOLUME_OFFSET: Int        = 4452  // user_volume_db, user_mute
+let BULK_DAC_HW_MUTE_OFFSET: Int        = 4468
+let BULK_CROSSOVER_OFFSET: Int          = 4484  // crossovers[16][4]
+let BULK_ADAT_OFFSET: Int               = 5508  // WireAdatConfig (enabled, pin, reserved[6])
+/// WirePsybassParams: enabled+reserved, output_mask u16 (+2), then five floats
+/// cutoff/harmonics/drive/character/original (+4/+8/+12/+16/+20).
+let BULK_PSYBASS_OFFSET: Int            = 5516
 /// WireUpmixParams: byte-identical to UpmixConfigPacket (spec §6.1) -
-/// enabled/center_mode/surround_mode (+0..2), presence_q1 i8 (+3, V26+), then ten
+/// enabled/center_mode/surround_mode (+0..2), presence_q1 i8 (+3), then ten
 /// f32 params (+4..+40).
-let BULK_UPMIX_OFFSET: Int              = 5900
-/// WireSubharmParams (V29, 36 bytes from V30): enabled (+0), reserved (+1),
-/// output_mask u16 (+2), then three floats low/high/boost (+4/+8/+12).  V30
-/// tail-appends top_db (+16), select_depth (+20), select_hold_ms (+24),
-/// ceiling_db (+28), select_mode (+32), link_pairs (+33) and two reserved bytes.
-/// Neither the headroom reading nor the sub meter is on the wire - read them
-/// with REQ_GET_SUBHARM_HEADROOM and REQ_GET_SUBHARM_METER.  `solo` is absent by
-/// design, so a bulk apply never changes it.
-let BULK_SUBHARM_OFFSET: Int            = 5944
-/// Bytes in WireSubharmParams (V30).
+let BULK_UPMIX_OFFSET: Int              = 5540
+/// WireSubharmParams (36 bytes): enabled (+0), reserved (+1), output_mask u16
+/// (+2), floats low/high/boost (+4/+8/+12), top_db (+16), select_depth (+20),
+/// select_hold_ms (+24), ceiling_db (+28), select_mode (+32), link_pairs (+33).
+/// `solo` is absent by design, so a bulk apply never changes it.
+let BULK_SUBHARM_OFFSET: Int            = 5584
 let WIRE_SUBHARM_PARAMS_SIZE: Int       = 36
-/// WireTubeParams (V31, 48 bytes): enabled (+0), tube_type (+1), rectifier (+2),
-/// xfmr_enabled (+3), output_mask u16 (+4), two reserved bytes, then nine floats
-/// drive/bias/asym/hardness/sag/xfmr_damping/xfmr_res/mix/trim (+8..+40) and a
-/// reserved float (+44) that holds the section at its V31 size.
-let BULK_TUBE_OFFSET: Int               = 5980
-/// Bytes in WireTubeParams.
+/// WireTubeParams (48 bytes): enabled (+0), tube_type (+1), rectifier (+2),
+/// xfmr_enabled (+3), output_mask u16 (+4), then nine floats from +8 and a
+/// reserved float (+44).
+let BULK_TUBE_OFFSET: Int               = 5620
 let WIRE_TUBE_PARAMS_SIZE: Int          = 48
-/// WireLimiterParams (V32): one WireLimiterOutput per output slot - enabled
-/// (+0), link_group (+1), two reserved bytes, threshold_db (+4), release_ms
-/// (+8).  Records past the device's output count are zero.
-let BULK_LIMITER_OFFSET: Int            = 6028
+/// WireLimiterParams: one WireLimiterOutput per output - enabled (+0),
+/// link_group (+1), two reserved bytes, threshold_db (+4), release_ms (+8).
+/// Records past the device's output count are zero.
+let BULK_LIMITER_OFFSET: Int            = 5668
 let WIRE_LIMITER_OUTPUT_SIZE: Int       = 12
-/// Output slots in the wire layout (RP2350 max: eight S/PDIF or I2S, one PDM).
-let WIRE_MAX_OUTPUT_CHANNELS: Int       = 9
-/// Bytes in WireLimiterParams.
 let WIRE_LIMITER_PARAMS_SIZE: Int       = WIRE_LIMITER_OUTPUT_SIZE * WIRE_MAX_OUTPUT_CHANNELS
-/// WireUpmixV2Params (V35): profile 0's 36-byte extension (+0), profile 1's
-/// 44-byte base (+36) and its extension (+80).
-let BULK_UPMIX2_OFFSET: Int             = 6136
+/// WireUpmixV2Params: profile 0's 36-byte extension (+0), profile 1's 44-byte
+/// base (+36) and its extension (+80).
+let BULK_UPMIX2_OFFSET: Int             = 5764
 let WIRE_UPMIX2_PARAMS_SIZE: Int        = 116
-/// WireSpatialParams (V36), byte-identical to SpatialConfigPacket.  Followed
-/// by the V37 decode section at BULK_DECODE_OFFSET.
-let BULK_SPATIAL_OFFSET: Int            = 6252
+/// WireSpatialParams, byte-identical to SpatialConfigPacket.  Followed by the
+/// decode section at BULK_DECODE_OFFSET.
+let BULK_SPATIAL_OFFSET: Int            = 5880
 
 /// Bytes per WireCrosspoint (enabled, phase_invert, reserved[2], gain_db).
 let WIRE_CROSSPOINT_SIZE: Int           = 8
@@ -727,8 +692,6 @@ let WIRE_CROSSPOINT_SIZE: Int           = 8
 let WIRE_BAND_PARAMS_SIZE: Int          = 16
 /// Crossover bands per channel in the wire layout.
 let WIRE_MAX_XOVER_BANDS: Int           = 4
-/// Total channels in the V16 wire layout (inputs + outputs, RP2350 max).
-let WIRE_MAX_CHANNELS: Int              = 17
 /// Max matrix inputs (RP2350) and the stereo base count.
 let MAX_MATRIX_INPUTS: Int              = 8
 let BASE_MATRIX_INPUTS: Int             = 2
@@ -1519,7 +1482,10 @@ let PRESET_STATUS_LOCKED: UInt8         = 0xFE
 /// Text for a failed preset operation's alert: the lock gets the shared
 /// wording, anything else its status code.
 func presetFailureText(_ status: UInt8) -> String {
-    status == PRESET_STATUS_LOCKED ? DeviceLock.refusalMessage : "error \(status)"
+    switch status {
+    case PRESET_STATUS_LOCKED: return DeviceLock.refusalMessage
+    default:                   return "error \(status)"
+    }
 }
 
 // Flash result codes

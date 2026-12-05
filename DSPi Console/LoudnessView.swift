@@ -123,7 +123,7 @@ struct LoudnessView: View {
     /// What the curve follows during a drag; see `GraphLive`.
     @State private var graphLive = GraphLive<LoudnessGraphKey>()
 
-    /// Output channels exposed in the mask grid (5 on RP2040, 9 on RP2350).
+    /// Output channels exposed in the mask grid (4 on RP2040, 8 on RP2350).
     private var outputCount: Int { vm.numOutputChannels }
 
     /// The per-output mask (cmds 0xFA/0xFB) shipped in wire format V19; hide the

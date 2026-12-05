@@ -17,7 +17,7 @@ import Foundation
 /// WireDecodeParams (V37): enabled, drc_mode and dialnorm_mode, each stored
 /// plus one so an all-zero section from an older host reads as "absent", then
 /// five reserved bytes.  The last section, so it ends the image.
-let BULK_DECODE_OFFSET: Int        = 6284
+let BULK_DECODE_OFFSET: Int        = 5912
 let WIRE_DECODE_PARAMS_SIZE: Int   = 8
 
 let DECODE_DRC_OFF: UInt8  = 0

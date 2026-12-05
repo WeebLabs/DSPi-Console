@@ -304,20 +304,21 @@ private enum ParamOffsetDecoder {
             return ("legacy.mute[\(off - 60)]", fmtBool(payload))
         }
 
-        // --- V16 flat layout offsets (unified channel model) ---
+        // --- V38 flat layout offsets ---
+        let outs = WIRE_MAX_OUTPUT_CHANNELS
+        let chans = WIRE_MAX_CHANNELS
 
-        // Delays (64..) — 17 × 4 bytes
-        if off >= BULK_DELAYS_OFFSET && off < BULK_DELAYS_OFFSET + 17 * 4 && (off - BULK_DELAYS_OFFSET) % 4 == 0 && sz == 4 {
+        if off >= BULK_DELAYS_OFFSET && off < BULK_DELAYS_OFFSET + chans * 4 && (off - BULK_DELAYS_OFFSET) % 4 == 0 && sz == 4 {
             return ("delays.delay_ms[\((off - BULK_DELAYS_OFFSET) / 4)]", fmtFloat(payload, suffix: " ms"))
         }
 
-        // Matrix crosspoints (132..) — 8 inputs × 9 outputs × 8 bytes
-        if off >= BULK_CROSSPOINT_OFFSET && off < BULK_CROSSPOINT_OFFSET + 8 * 9 * 8 {
+        // Matrix crosspoints: inputs x outputs x 8 bytes.
+        if off >= BULK_CROSSPOINT_OFFSET && off < BULK_CROSSPOINT_OFFSET + MAX_MATRIX_INPUTS * outs * 8 {
             let rel = off - BULK_CROSSPOINT_OFFSET
             let idx = rel / 8
             let sub = rel % 8
-            let input = idx / 9
-            let output = idx % 9
+            let input = idx / outs
+            let output = idx % outs
             if sub == 0 && sz == 8 && payload.count >= 8 {
                 let enabled = payload[0] != 0
                 let invert  = payload[1] != 0
@@ -328,8 +329,7 @@ private enum ParamOffsetDecoder {
             return ("crosspoints[\(input)][\(output)]+0x\(String(format: "%X", sub))", fmtHex(payload))
         }
 
-        // Matrix outputs (708..) — 9 outputs × 12 bytes
-        if off >= BULK_OUTPUTS_OFFSET && off < BULK_OUTPUTS_OFFSET + 9 * 12 {
+        if off >= BULK_OUTPUTS_OFFSET && off < BULK_OUTPUTS_OFFSET + outs * 12 {
             let rel = off - BULK_OUTPUTS_OFFSET
             let idx = rel / 12
             let sub = rel % 12
@@ -355,14 +355,20 @@ private enum ParamOffsetDecoder {
             return (name, value)
         }
 
-        // Pin config (816..)
         if off == BULK_PINS_OFFSET && sz == 1 { return ("pins.num_pin_outputs", fmtUInt8(payload)) }
-        if off >= BULK_PINS_OFFSET + 1 && off <= BULK_PINS_OFFSET + 5 && sz == 1 {
+        if off >= BULK_PINS_OFFSET + 1 && off < BULK_PINS_R_OFFSET && sz == 1 {
             return ("pins.pins[\(off - BULK_PINS_OFFSET - 1)]", fmtUInt8(payload))
         }
+        if off >= BULK_PINS_R_OFFSET && off < BULK_PWM_LEVELS_OFFSET && sz == 1 {
+            return ("pins.pins_r[\(off - BULK_PINS_R_OFFSET)]", fmtUInt8(payload))
+        }
+        if off >= BULK_PWM_LEVELS_OFFSET && off < BULK_PWM_LEVELS_OFFSET + WIRE_MAX_PIN_OUTPUTS && sz == 1 {
+            let level = Int(payload.first ?? 0)
+            let label = ["Low", "Medium", "High"].indices.contains(level) ? ["Low", "Medium", "High"][level] : "?"
+            return ("pins.pwm_levels[\(off - BULK_PWM_LEVELS_OFFSET)]", "\(level) (\(label))")
+        }
 
-        // EQ bands (824..) — 17 × 12 × 16 bytes
-        if off >= BULK_EQ_OFFSET && off < BULK_EQ_OFFSET + 17 * 12 * 16 {
+        if off >= BULK_EQ_OFFSET && off < BULK_EQ_OFFSET + chans * 12 * 16 {
             let rel = off - BULK_EQ_OFFSET
             let idx = rel / 16
             let sub = rel % 16
@@ -381,16 +387,14 @@ private enum ParamOffsetDecoder {
             return ("eq[\(ch)][\(band)]+0x\(String(format: "%X", sub))", fmtHex(payload))
         }
 
-        // Channel names (4088..) — 17 × 32 bytes
-        if off >= BULK_CHANNEL_NAMES_OFFSET && off < BULK_CHANNEL_NAMES_OFFSET + 17 * 32 && (off - BULK_CHANNEL_NAMES_OFFSET) % 32 == 0 && sz == 32 {
+        if off >= BULK_CHANNEL_NAMES_OFFSET && off < BULK_CHANNEL_NAMES_OFFSET + chans * 32 && (off - BULK_CHANNEL_NAMES_OFFSET) % 32 == 0 && sz == 32 {
             let ch = (off - BULK_CHANNEL_NAMES_OFFSET) / 32
             return ("channel_names[\(ch)]", fmtString(payload))
         }
 
-        // I2S config (4632..)
         if off >= BULK_I2S_OFFSET && off <= BULK_I2S_OFFSET + 3 && sz == 1 {
             let idx = off - BULK_I2S_OFFSET
-            let label = payload.first == 1 ? "I2S" : "SPDIF"
+            let label = payload.first == OUTPUT_TYPE_PWM ? "PWM" : payload.first == OUTPUT_TYPE_I2S ? "I2S" : "SPDIF"
             return ("i2s_config.output_types[\(idx)]", "\(payload.first ?? 0) (\(label))")
         }
         switch off {
@@ -403,7 +407,7 @@ private enum ParamOffsetDecoder {
         default: break
         }
 
-        // Volume leveller (4648..)
+        // Volume leveller
         switch off {
         case BULK_LEVELLER_OFFSET:     return ("leveller.enabled", fmtBool(payload))
         case BULK_LEVELLER_OFFSET + 1: return ("leveller.speed", fmtUInt8(payload))
@@ -416,12 +420,12 @@ private enum ParamOffsetDecoder {
         default: break
         }
 
-        // Per-input preamp (4664..) — preamp_db[8]
+        // Per-input preamp: preamp_db[8]
         if off >= BULK_PREAMP_OFFSET && off < BULK_PREAMP_OFFSET + 8 * 4 && (off - BULK_PREAMP_OFFSET) % 4 == 0 && sz == 4 {
             return ("preamp.preamp_db[\((off - BULK_PREAMP_OFFSET) / 4)]", fmtFloat(payload, suffix: " dB"))
         }
 
-        // Master volume (4696..)
+        // Master volume
         if off == BULK_MASTER_VOLUME_OFFSET && sz == 4 {
             let db: Float = payload.withUnsafeBytes { $0.load(as: Float.self) }
             let v = db <= -128 ? "MUTE" : String(format: "%+7.2f dB", db)
@@ -467,7 +471,7 @@ private enum ParamOffsetDecoder {
             return ("input_config.adat_clock_mode_p1", "\(v) (\(label))")
         }
 
-        // LG Sound Sync (4728..) — first 4 bytes are meaningful; rest reserved.
+        // LG Sound Sync: first 4 bytes are meaningful; rest reserved.
         if off == BULK_LG_OFFSET && sz == 1 { return ("lg_sound_sync.enabled", fmtBool(payload)) }
         if off == BULK_LG_OFFSET + 1 && sz == 1 { return ("lg_sound_sync.present", fmtBool(payload)) }
         if off == BULK_LG_OFFSET + 2 && sz == 1 {
@@ -476,7 +480,7 @@ private enum ParamOffsetDecoder {
         }
         if off == BULK_LG_OFFSET + 3 && sz == 1 { return ("lg_sound_sync.muted", fmtBool(payload)) }
 
-        // User volume (4744..) — float dB at +0, mute byte at +4.
+        // User volume: float dB at +0, mute byte at +4.
         if off == BULK_USER_VOLUME_OFFSET && sz == 4 {
             let db: Float = payload.withUnsafeBytes { $0.load(as: Float.self) }
             let v = db <= -128 ? "MUTE" : String(format: "%+7.2f dB", db)
@@ -486,14 +490,14 @@ private enum ParamOffsetDecoder {
             return ("user_volume.user_mute", fmtBool(payload))
         }
 
-        // ADAT bulk output config (5864..) — enable at +0, data pin at +1.
+        // ADAT bulk output config: enable at +0, data pin at +1.
         if off == BULK_ADAT_OFFSET && sz == 1 { return ("adat_config.enabled", fmtBool(payload)) }
         if off == BULK_ADAT_OFFSET + 1 && sz == 1 {
             let v = payload.first ?? 0
             return ("adat_config.pin", v == 0 ? "default" : "GPIO \(v)")
         }
 
-        // Psychoacoustic Bass (5876..5899) — WirePsybassParams
+        // Psychoacoustic Bass: WirePsybassParams
         if off >= BULK_PSYBASS_OFFSET && off < BULK_PSYBASS_OFFSET + 24 {
             switch off - BULK_PSYBASS_OFFSET {
             case 0:  return ("psybass.enabled", fmtBool(payload))
@@ -507,7 +511,7 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // Subharmonic Synthesizer (5944..5979) — WireSubharmParams.  `solo` has no
+        // Subharmonic Synthesizer: WireSubharmParams.  `solo` has no
         // wire offset, so it never appears here; a UI that shows it must poll 0x2D.
         if off >= BULK_SUBHARM_OFFSET && off < BULK_SUBHARM_OFFSET + WIRE_SUBHARM_PARAMS_SIZE {
             switch off - BULK_SUBHARM_OFFSET {
@@ -526,7 +530,7 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // Tube Modeller (5980..6027) - WireTubeParams.  A tube-type SET notifies the
+        // Tube Modeller - WireTubeParams.  A tube-type SET notifies the
         // type byte and all four character knobs; the meter has no wire offset.
         if off >= BULK_TUBE_OFFSET && off < BULK_TUBE_OFFSET + WIRE_TUBE_PARAMS_SIZE {
             switch off - BULK_TUBE_OFFSET {
@@ -548,7 +552,7 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // Output Limiter (6028..6135) - WireLimiterParams, one 12-byte record per
+        // Output Limiter - WireLimiterParams, one 12-byte record per
         // output.  An all-outputs SET notifies every output's record separately.
         if off >= BULK_LIMITER_OFFSET && off < BULK_LIMITER_OFFSET + WIRE_LIMITER_PARAMS_SIZE {
             let rel = off - BULK_LIMITER_OFFSET
@@ -562,7 +566,7 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // Upmixer v2 (6136..6251) - profile 0's extension, then profile 1 whole.
+        // Upmixer v2 - profile 0's extension, then profile 1 whole.
         if off >= BULK_UPMIX2_OFFSET && off < BULK_UPMIX2_OFFSET + WIRE_UPMIX2_PARAMS_SIZE {
             var rel = off - BULK_UPMIX2_OFFSET
             let profile: Int
@@ -586,7 +590,7 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // Stereo spatializer (6252..6283) - WireSpatialParams.
+        // Stereo spatializer - WireSpatialParams.
         if off >= BULK_SPATIAL_OFFSET && off < BULK_SPATIAL_OFFSET + SPATIAL_CONFIG_SIZE {
             switch off - BULK_SPATIAL_OFFSET {
             case 0:  return ("spatial.enabled", fmtBool(payload))
@@ -603,7 +607,7 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // AC-3 / DTS decode settings (6284..6291), each stored plus one.
+        // AC-3 / DTS decode settings, each stored plus one.
         if off >= BULK_DECODE_OFFSET && off < BULK_DECODE_OFFSET + WIRE_DECODE_PARAMS_SIZE {
             let raw = Int(payload.first ?? 0)
             switch off - BULK_DECODE_OFFSET {

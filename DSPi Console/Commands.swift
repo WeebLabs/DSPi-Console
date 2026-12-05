@@ -76,7 +76,6 @@ extension DSPViewModel {
         // never open at the moment of connection.  Their published values
         // simply land a beat after the console appears; the gates they feed
         // (controlSurfacesSupported, siggenSupported) materialise with them.
-        fetchCore1Mode()
         fetchLgSoundSyncEnabled()
         fetchDacHwMuteConfig()
         fetchOutputLatency()
@@ -194,7 +193,8 @@ extension DSPViewModel {
         let cpu0 = Int(data[off])
         let cpu1 = Int(data[off + 1])
         let clipFlags = data.withUnsafeBytes {
-            $0.load(fromByteOffset: off + 2, as: UInt32.self)
+            // Packed after the peaks: 4-aligned only when the channel count is odd.
+            $0.loadUnaligned(fromByteOffset: off + 2, as: UInt32.self)
         }
         // Live active input count (2/4/6/8); follows the host's USB audio format.
         let activeInputs = max(BASE_MATRIX_INPUTS, Int(data[off + 6]))
@@ -1723,17 +1723,12 @@ extension DSPViewModel {
 
     /// Apply a direct 1:1 routing (recipe 11.1 of the 8-channel-usb-input spec):
     /// input i → output i at 0 dB for i in 0..<numMatrixInputs, enabling those
-    /// outputs and disabling the PDM sub.  All other crosspoints are cleared so
+    /// outputs.  All other crosspoints are cleared so
     /// the result is exactly the diagonal.  Only issues async (fire-and-forget)
     /// control transfers and no blocking read-backs, so it is safe to call on
     /// the main thread.
     func applyDirectRouting() {
         let n = min(numMatrixInputs, numOutputChannels)
-        // Free Core 1 first: disabling the PDM sub lets the per-output EQ workers
-        // (outputs 2-7) be enabled without a shared-resource conflict.
-        if outputEnabled[pdmOutputIndex] {
-            setOutputEnable(output: pdmOutputIndex, enabled: false)
-        }
         // Reset every crosspoint to the i→i diagonal.
         for i in 0..<numMatrixInputs {
             for o in 0..<numOutputChannels {
@@ -1743,8 +1738,8 @@ extension DSPViewModel {
                 }
             }
         }
-        // Enable the diagonal outputs (PDM stays off).
-        for o in 0..<n where o != pdmOutputIndex {
+        // Enable the diagonal outputs.
+        for o in 0..<n {
             if !outputEnabled[o] { setOutputEnable(output: o, enabled: true) }
         }
     }
@@ -1770,20 +1765,6 @@ extension DSPViewModel {
         var val: UInt8 = enabled ? 1 : 0
         let data = Data(bytes: &val, count: 1)
         transport.send(VC.ROUTE.OUTPUT_ENABLE, value: UInt16(output), data: data)
-    }
-
-    /// `setOutputEnable` that waits for the verdict, for flows that must know
-    /// whether a start was refused (the PDM start is pin-checked).  Returns a
-    /// PIN_CONFIG_* byte; 0xFF on no answer.  Blocking: call off main.
-    func setOutputEnableAndWait(output: Int, enabled: Bool) -> UInt8 {
-        let status = transport.setAndWait(VC.ROUTE.OUTPUT_ENABLE, value: UInt16(output), data: Data([enabled ? 1 : 0]))
-        if status == .ok {
-            DispatchQueue.main.async {
-                self.outputEnabled[output] = enabled
-                if self.isOverviewMode { self.channelVisibility[self.eqChannel(forOutput: output)] = enabled }
-            }
-        }
-        return LegacyStatusFamily.pin.byte(for: status) ?? 0xFF
     }
 
     func fetchOutputEnable(output: Int) {
@@ -1825,46 +1806,6 @@ extension DSPViewModel {
         transport.send(VC.ROUTE.OUTPUT_DELAY, value: UInt16(output), data: data)
     }
 
-    // MARK: - Core 1 Mode
-
-    func fetchCore1Mode() {
-        if let d = transport.getData(VC.SYS.CORE1_MODE, length: 1) {
-            let val = Int(d[0])
-            DispatchQueue.main.async { self.core1Mode = val }
-        }
-    }
-
-    /// Disable all EQ worker outputs, then enable PDM, confirm via read-back.
-    func switchToPDM() {
-        for i in eqWorkerRange {
-            setOutputEnable(output: i, enabled: false)
-        }
-        // The PDM start is pin-checked: a refusal names who holds its pin.
-        outputEnabled[pdmOutputIndex] = true
-        if isOverviewMode { channelVisibility[eqChannel(forOutput: pdmOutputIndex)] = true }
-        sendStart(VC.ROUTE.OUTPUT_ENABLE, value: UInt16(pdmOutputIndex), data: Data([1]),
-                  what: "enable the subwoofer output", function: .pdm) { [weak self] in
-            guard let self, self.outputPins.indices.contains(self.pdmPinIndex) else { return [] }
-            return [self.outputPins[self.pdmPinIndex]]
-        }
-        // Read back to confirm
-        for i in eqWorkerRange {
-            fetchOutputEnable(output: i)
-        }
-        fetchOutputEnable(output: pdmOutputIndex)
-        fetchCore1Mode()
-    }
-
-    /// Disable PDM, then enable the requested output, confirm via read-back.
-    func switchFromPDM(enabling output: Int) {
-        setOutputEnable(output: pdmOutputIndex, enabled: false)
-        setOutputEnable(output: output, enabled: true)
-        // Read back to confirm
-        fetchOutputEnable(output: pdmOutputIndex)
-        fetchOutputEnable(output: output)
-        fetchCore1Mode()
-    }
-
     // MARK: - Pin Configuration
 
     func fetchOutputPin(output: Int) {
@@ -1886,15 +1827,54 @@ extension DSPViewModel {
                 DispatchQueue.main.async {
                     self.outputPins[output] = pin
                 }
+                // The device moves the right pin to the new left pin's partner when the pair breaks.
+                fetchOutputPinR(slot: output)
             }
             return status
         }
         return 0xFF
     }
 
+    func fetchOutputPinR(slot: Int) {
+        if let d = transport.getData(VC.OUTPUT.PIN_R, value: UInt16(slot), length: 1) {
+            let pin = d[0]
+            DispatchQueue.main.async { self.outputPinsR[slot] = pin }
+        }
+    }
+
+    /// Set a slot's PWM right pin; it must pair with the left pin whatever the slot type.
+    /// Legacy status: 1 invalid pair, 2 pin in use.
+    @discardableResult
+    func setOutputPinR(slot: Int, pin: UInt8) -> UInt8 {
+        if let d = transport.legacyAction(VC.OUTPUT.PIN_R, value: UInt16(slot), payload: Data([pin]), family: .pin) {
+            let status = d[0]
+            if status == PIN_CONFIG_SUCCESS {
+                if pin == PIN_RESET_TO_DEFAULT { fetchOutputPinR(slot: slot) }
+                else { DispatchQueue.main.async { self.outputPinsR[slot] = pin } }
+            }
+            return status
+        }
+        return 0xFF
+    }
+
+    func fetchPwmLevel(slot: Int) {
+        if let d = transport.getData(VC.OUTPUT.PWM_LEVEL, value: UInt16(slot), length: 1) {
+            let level = min(d[0], PWM_LEVEL_HIGH)
+            DispatchQueue.main.async { self.pwmLevels[slot] = level }
+        }
+    }
+
+    /// Set a slot's PWM correction level (stored for every slot type, applied on the main loop).
+    func setPwmLevel(slot: Int, level: UInt8) {
+        guard level <= PWM_LEVEL_HIGH else { return }
+        DispatchQueue.main.async { self.pwmLevels[slot] = level }
+        transport.send(VC.OUTPUT.PWM_LEVEL, value: UInt16(slot), data: Data([level]))
+    }
+
     // MARK: - I2S Configuration
 
-    /// Switch an output slot between S/PDIF (0) and I2S (1). Returns firmware status code.
+    /// Set an output slot's type (`OUTPUT_TYPE_*`). Returns the legacy status code.
+    /// For PWM, 4 means a sub-3 ms latency (or the rate) blocks it and 2 means the pin pair is unusable.
     @discardableResult
     func setOutputSlotType(slot: Int, type: UInt8) -> UInt8 {
         if let d = transport.legacyAction(VC.OUTPUT.TYPE, value: UInt16(slot), payload: Data([type]), family: .pin,
@@ -3457,10 +3437,10 @@ extension DSPViewModel {
 
     // MARK: - Bulk Parameter Transfer
 
-    /// Fetches all DSP parameters in a single V16 (5864-byte) USB transfer.
+    /// Fetches all DSP parameters in a single STORE.ALL_PARAMS transfer.
     /// Parses the flat WireBulkParams structure (unified channel model: inputs
     /// 0..N-1, outputs follow) and updates all published properties.  Returns
-    /// true on a valid V16 payload, false otherwise.
+    /// true on a payload of the current wire version, false otherwise.
     @discardableResult
     func fetchAllParams(markDisconnectedOnFailure: Bool = true) -> Bool {
         let generation = transport.generation
@@ -3479,8 +3459,8 @@ extension DSPViewModel {
         // accepted.  A short or wrong-version payload means incompatible
         // firmware - the device is still connected, so don't disconnect (avoids
         // a reconnect loop); just record the version so the UI can react.
-        // Requiring the full V37 size keeps the last section (decode settings,
-        // offset 6284..6291) in range along with every section before it.
+        // Requiring the full size keeps the last section in range along with
+        // every section before it.
         guard data.count >= Int(BULK_PARAMS_SIZE), Int(data[0]) == WIRE_FORMAT_VERSION else {
             DispatchQueue.main.async { self.firmwareWireFormatVersion = Int(data.first ?? 0) }
             return false
@@ -3489,8 +3469,8 @@ extension DSPViewModel {
         // --- Header (offset 0, 16 bytes) ---
         let formatVersion = data[0]
         let platformId = data[1]
-        let numCh = min(Int(data[2]), WIRE_MAX_CHANNELS)          // total channels (7 / 17)
-        let numOutCh = min(Int(data[3]), 9)                       // output channels (5 / 9)
+        let numCh = min(Int(data[2]), WIRE_MAX_CHANNELS)          // total channels (6 / 16)
+        let numOutCh = min(Int(data[3]), WIRE_MAX_OUTPUT_CHANNELS) // output channels (4 / 8)
         let numInCh = max(min(Int(data[4]), MAX_MATRIX_INPUTS), BASE_MATRIX_INPUTS)  // input channels (2 / 8)
         let platform: String
         switch platformId {
@@ -3516,32 +3496,32 @@ extension DSPViewModel {
         let cfFreq: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_CROSSFEED_OFFSET + 4, as: Float.self) }
         let cfFeed: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_CROSSFEED_OFFSET + 8, as: Float.self) }
 
-        // --- Delays (offset 64, float[17]) ---
+        // --- Delays (float[16]) ---
         var delays = [Int: Float]()
         for i in 0..<numCh {
             delays[i] = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_DELAYS_OFFSET + i * 4, as: Float.self) }
         }
 
-        // --- Matrix crosspoints (offset 132, crosspoints[8][9] inline) ---
+        // --- Matrix crosspoints (crosspoints[8][8] inline) ---
         // Backing arrays are always MAX_MATRIX_INPUTS rows; rows beyond numInCh
         // stay disabled / 0 dB on stereo firmware.
-        var routing = Array(repeating: Array(repeating: false, count: 9), count: MAX_MATRIX_INPUTS)
-        var mxGain = Array(repeating: Array(repeating: Float(0.0), count: 9), count: MAX_MATRIX_INPUTS)
-        var mxInvert = Array(repeating: Array(repeating: false, count: 9), count: MAX_MATRIX_INPUTS)
+        var routing = Array(repeating: Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS), count: MAX_MATRIX_INPUTS)
+        var mxGain = Array(repeating: Array(repeating: Float(0.0), count: WIRE_MAX_OUTPUT_CHANNELS), count: MAX_MATRIX_INPUTS)
+        var mxInvert = Array(repeating: Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS), count: MAX_MATRIX_INPUTS)
         for input in 0..<numInCh {
             for output in 0..<numOutCh {
-                let base = BULK_CROSSPOINT_OFFSET + (input * 9 + output) * WIRE_CROSSPOINT_SIZE
+                let base = BULK_CROSSPOINT_OFFSET + (input * WIRE_MAX_OUTPUT_CHANNELS + output) * WIRE_CROSSPOINT_SIZE
                 routing[input][output] = data[base] != 0
                 mxInvert[input][output] = data[base + 1] != 0
                 mxGain[input][output] = data.withUnsafeBytes { $0.load(fromByteOffset: base + 4, as: Float.self) }
             }
         }
 
-        // --- Matrix outputs (offset 708, WireOutputChannel[9]) ---
-        var outEnabled = Array(repeating: false, count: 9)
-        var outMuted = Array(repeating: false, count: 9)
-        var outGain = Array(repeating: Float(0.0), count: 9)
-        var outDelay = Array(repeating: Float(0.0), count: 9)
+        // --- Matrix outputs (WireOutputChannel[8]) ---
+        var outEnabled = Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS)
+        var outMuted = Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS)
+        var outGain = Array(repeating: Float(0.0), count: WIRE_MAX_OUTPUT_CHANNELS)
+        var outDelay = Array(repeating: Float(0.0), count: WIRE_MAX_OUTPUT_CHANNELS)
         for output in 0..<numOutCh {
             let base = BULK_OUTPUTS_OFFSET + output * 12
             outEnabled[output] = data[base] != 0
@@ -3550,14 +3530,18 @@ extension DSPViewModel {
             outDelay[output] = data.withUnsafeBytes { $0.load(fromByteOffset: base + 8, as: Float.self) }
         }
 
-        // --- Pin config (offset 816) ---
-        let numPins = min(Int(data[BULK_PINS_OFFSET]), 5)
-        var pins: [UInt8] = [6, 7, 8, 9, 10]  // defaults
+        // --- Pin config: data (PWM left) pins, PWM right pins, PWM levels ---
+        let numPins = min(Int(data[BULK_PINS_OFFSET]), WIRE_MAX_PIN_OUTPUTS)
+        var pins = OUTPUT_PIN_DEFAULTS
+        var pinsR = OUTPUT_PIN_R_DEFAULTS
+        var pwmLevels = [UInt8](repeating: PWM_LEVEL_DEFAULT, count: WIRE_MAX_PIN_OUTPUTS)
         for i in 0..<numPins {
             pins[i] = data[BULK_PINS_OFFSET + 1 + i]
+            pinsR[i] = data[BULK_PINS_R_OFFSET + i]
+            pwmLevels[i] = min(data[BULK_PWM_LEVELS_OFFSET + i], PWM_LEVEL_HIGH)
         }
 
-        // --- EQ bands (offset 824, eq[17][12]) ---
+        // --- EQ bands (eq[16][12]) ---
         // WireBandParams layout: type(1) bypass(1) reserved(2) freq(4) q(4) gain_db(4)
         let bandsInFirmware = 12
         let bandsInApp = 10
@@ -3591,7 +3575,7 @@ extension DSPViewModel {
             channelFilters[ch] = bands
         }
 
-        // --- Channel names (offset 4088, names[17][32]) ---
+        // --- Channel names (names[16][32]) ---
         var names = [String](repeating: "", count: WIRE_MAX_CHANNELS)
         for ch in 0..<numCh {
             let base = BULK_CHANNEL_NAMES_OFFSET + ch * 32
@@ -3604,7 +3588,7 @@ extension DSPViewModel {
             }
         }
 
-        // --- I2S Config (offset 4632) ---
+        // --- I2S Config ---
         var slotTypes: [UInt8] = [0, 0, 0, 0]
         for i in 0..<4 { slotTypes[i] = data[BULK_I2S_OFFSET + i] }
         let bckPin = data[BULK_I2S_OFFSET + 4]
@@ -3618,7 +3602,7 @@ extension DSPViewModel {
         let clockPinModeP1 = data[BULK_I2S_OFFSET + 8]
         let bckPinSlaveRaw = data[BULK_I2S_OFFSET + 9]
 
-        // --- Volume Leveller (offset 4648) ---
+        // --- Volume Leveller ---
         let lvlEnabled = data[BULK_LEVELLER_OFFSET] != 0
         let lvlSpeed = Int(data[BULK_LEVELLER_OFFSET + 1])
         let lvlLookahead = data[BULK_LEVELLER_OFFSET + 2] != 0
@@ -3628,16 +3612,16 @@ extension DSPViewModel {
         let lvlDetectorMask = data[BULK_LEVELLER_OFFSET + 16]   // V18: bit k = input channel k feeds detector
         let lvlApplyMask = data[BULK_LEVELLER_OFFSET + 17]      // V18: bit k = gain applied to input channel k
 
-        // --- Per-Input Preamp (offset 4664, preamp_db[8]) ---
+        // --- Per-Input Preamp (preamp_db[8]) ---
         var preampAll = Array(repeating: Float(0.0), count: MAX_MATRIX_INPUTS)
         for ch in 0..<numInCh {
             preampAll[ch] = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PREAMP_OFFSET + ch * 4, as: Float.self) }
         }
 
-        // --- Master Volume (offset 4696) ---
+        // --- Master Volume ---
         let masterVol: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_MASTER_VOLUME_OFFSET, as: Float.self) }
 
-        // --- Input Config (offset 4712) ---
+        // --- Input Config ---
         let bulkInputSource = Int(data[BULK_INPUT_CONFIG_OFFSET])
         let bulkSpdifRxPin = data[BULK_INPUT_CONFIG_OFFSET + 1]
         let bulkI2SRxPin = data[BULK_INPUT_CONFIG_OFFSET + 2]   // pair 0
@@ -3665,16 +3649,16 @@ extension DSPViewModel {
         let bulkAdatInputClockModeP1 = data[BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET]
 
 
-        // --- LG Sound Sync (offset 4728) — only `enabled` honoured on SET ---
+        // --- LG Sound Sync: only `enabled` honoured on SET ---
         let bulkLgEnabled = data[BULK_LG_OFFSET] != 0
 
-        // --- User Volume (offset 4744) ---
+        // --- User Volume ---
         let bulkUserVolume: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_USER_VOLUME_OFFSET, as: Float.self) }
 
-        // --- DAC Hardware Mute (offset 4760, 16 bytes) ---
+        // --- DAC Hardware Mute (16 bytes) ---
         let bulkDacHwMute = DacHwMuteConfig.fromData(data.subdata(in: BULK_DAC_HW_MUTE_OFFSET..<(BULK_DAC_HW_MUTE_OFFSET + 16))) ?? DacHwMuteConfig()
 
-        // --- Crossover Config (offset 4776, crossovers[17][4]) ---
+        // --- Crossover Config (crossovers[16][4]) ---
         // Input rows (ch < chOut1) come back zeroed; stored as FLAT and hidden.
         var bulkCrossovers = [Int: [FilterParams]]()
         for ch in 0..<numCh {
@@ -3698,14 +3682,14 @@ extension DSPViewModel {
             bulkCrossovers[ch] = bands
         }
 
-        // --- ADAT bulk output config (offset 5864, WireAdatConfig) ---
+        // --- ADAT bulk output config (WireAdatConfig) ---
         // Live config: enabled + data pin (pin 0 => platform default).  RP2040
         // reports zeros; ADAT support is gated on platform below.
         let bulkAdatEnabled = data[BULK_ADAT_OFFSET] != 0
         let bulkAdatPinRaw = data[BULK_ADAT_OFFSET + 1]
         let bulkAdatPin = bulkAdatPinRaw == 0 ? ADAT_PIN_DEFAULT : bulkAdatPinRaw
 
-        // --- Psychoacoustic Bass (offset 5876, WirePsybassParams 24 bytes) ---
+        // --- Psychoacoustic Bass (WirePsybassParams, 24 bytes) ---
         let pbEnabled = data[BULK_PSYBASS_OFFSET] != 0
         let pbOutputMask = UInt16(data[BULK_PSYBASS_OFFSET + 2]) | (UInt16(data[BULK_PSYBASS_OFFSET + 3]) << 8)
         let pbCutoff: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PSYBASS_OFFSET + 4, as: Float.self) }
@@ -3714,21 +3698,21 @@ extension DSPViewModel {
         let pbCharacter: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PSYBASS_OFFSET + 16, as: Float.self) }
         let pbOriginal: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PSYBASS_OFFSET + 20, as: Float.self) }
 
-        // --- Stereo Upmixer: profile 0's base at 5900 (44 bytes), then at 6136
-        // profile 0's extension, profile 1's base and its extension (V35) ---
+        // --- Stereo Upmixer: profile 0's base (44 bytes), then in the v2 section
+        // profile 0's extension, profile 1's base and its extension ---
         var umProfiles = [UpmixProfile](repeating: UpmixProfile(), count: UPMIX_NUM_PROFILES)
         umProfiles[0].decodeBase(data, at: BULK_UPMIX_OFFSET)
         umProfiles[0].decodeExt(data, at: BULK_UPMIX2_OFFSET)
         umProfiles[1].decodeBase(data, at: BULK_UPMIX2_OFFSET + UPMIX_CONFIG_EXT_SIZE)
         umProfiles[1].decodeExt(data, at: BULK_UPMIX2_OFFSET + UPMIX_CONFIG_EXT_SIZE + UPMIX_CONFIG_PACKET_SIZE)
 
-        // --- Stereo Spatializer (offset 6252, WireSpatialParams 32 bytes, V36) ---
+        // --- Stereo Spatializer (WireSpatialParams, 32 bytes) ---
         let spConfig = SpatialConfig(packet: data, at: BULK_SPATIAL_OFFSET)
 
-        // --- AC-3 / DTS decode settings (offset 6284, 8 bytes, V37) ---
+        // --- AC-3 / DTS decode settings (8 bytes) ---
         let decodeCfg = DecodeConfig.fromBulk(data, at: BULK_DECODE_OFFSET)
 
-        // --- Subharmonic Synthesizer (offset 5944, WireSubharmParams 36 bytes) ---
+        // --- Subharmonic Synthesizer (WireSubharmParams, 36 bytes) ---
         // `solo` is deliberately not on the wire, so it is not parsed here and a
         // bulk apply can never switch the program signal off.
         let shEnabled = data[BULK_SUBHARM_OFFSET] != 0
@@ -3739,7 +3723,7 @@ extension DSPViewModel {
         let shSelectMode = min(Int(data[BULK_SUBHARM_OFFSET + 32]), SUBHARM_SELECT_SUSTAINED)
         let shLinkPairs = data[BULK_SUBHARM_OFFSET + 33] != 0
 
-        // --- Tube Modeller (offset 5980, WireTubeParams 48 bytes) ---
+        // --- Tube Modeller (WireTubeParams, 48 bytes) ---
         // Restored verbatim, with no row lookup: a preset saved as a type keeps
         // its stored knobs even if a later firmware retunes that row.
         let tbEnabled = data[BULK_TUBE_OFFSET] != 0
@@ -3751,7 +3735,7 @@ extension DSPViewModel {
         let tbDrive = tbF(8), tbBias = tbF(12), tbAsym = tbF(16), tbHardness = tbF(20), tbSag = tbF(24)
         let tbXfmrDamping = tbF(28), tbXfmrRes = tbF(32), tbMix = tbF(36), tbTrim = tbF(40)
 
-        // --- Output Limiter (offset 6028, WireLimiterParams 108 bytes) ---
+        // --- Output Limiter (WireLimiterParams, 96 bytes) ---
         // One record per wire slot; slots past this device's outputs are zero
         // and are read as defaults rather than as a -0 dBFS, 0 ms limiter.
         var lmOutputs = [LimiterOutputSettings](repeating: LimiterOutputSettings(),
@@ -3833,7 +3817,7 @@ extension DSPViewModel {
             self.spatialEnabled = spConfig.enabled
             self.spatial.load(spConfig)
 
-            // Every V37 image carries the section, on both platforms.
+            // Every current image carries the section, on both platforms.
             self.decodeConfigSupported = true
             if self.decodeConfig != decodeCfg { self.decodeConfig = decodeCfg }
 
@@ -3849,6 +3833,8 @@ extension DSPViewModel {
             self.outputDelayMS = outDelay
 
             self.outputPins = pins
+            self.outputPinsR = pinsR
+            self.pwmLevels = pwmLevels
 
             self.outputSlotTypes = slotTypes
             self.i2sBckPin = bckPin
@@ -4337,8 +4323,8 @@ extension DSPViewModel {
         let off = Int(offset)
         let sz = Int(size)
 
-        // EQ band updates: 17 channels × 12 bands × 16 bytes at the V16 EQ
-        // offset (824).  Firmware sends a full WireBandParams (16 bytes) on any
+        // EQ band updates: 16 channels x 12 bands x 16 bytes at
+        // BULK_EQ_OFFSET.  Firmware sends a full WireBandParams (16 bytes) on any
         // band change, including FILTER.BAND_BYPASS — see band_bypass_spec §6.4.
         // Decode and update channelData so other hosts' edits flow into our
         // UI without a re-poll.
@@ -4383,8 +4369,8 @@ extension DSPViewModel {
             return
         }
 
-        // Crossover band updates: 17 channels × 4 bands × 16 bytes at the V16
-        // crossover offset (BULK_CROSSOVER_OFFSET = 4776).  Layout mirrors PEQ
+        // Crossover band updates: 16 channels x 4 bands x 16 bytes at
+        // BULK_CROSSOVER_OFFSET.  Layout mirrors PEQ
         // but in its own WireCrossoverConfig section.  Input rows (ch < chOut1)
         // come through zeroed and we just store-but-don't-render them.
         let xoverBase = BULK_CROSSOVER_OFFSET
@@ -4419,7 +4405,7 @@ extension DSPViewModel {
             return
         }
 
-        // Channel names: 17 channels × 32 bytes at the V16 offset (4088).
+        // Channel names: 16 channels x 32 bytes at BULK_CHANNEL_NAMES_OFFSET.
         let channelNamesBase = BULK_CHANNEL_NAMES_OFFSET
         let channelNameSize = 32
         if sz == channelNameSize,
@@ -4594,6 +4580,33 @@ extension DSPViewModel {
             self.adatInputStatus.clockMode = mode
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.fetchAdatInputStatus()
+            }
+            return
+        }
+
+        // Output slot pins: data (left) pins, PWM right pins and PWM levels.
+        // A left-pin SET that drags the right pin notifies both.
+        if sz == 1 && payload.count >= 1 && off > BULK_PINS_OFFSET
+            && off < BULK_PWM_LEVELS_OFFSET + WIRE_MAX_PIN_OUTPUTS {
+            if off < BULK_PINS_R_OFFSET {
+                let i = off - BULK_PINS_OFFSET - 1
+                if self.outputPins.indices.contains(i) { self.outputPins[i] = payload[0] }
+            } else if off < BULK_PWM_LEVELS_OFFSET {
+                let i = off - BULK_PINS_R_OFFSET
+                if self.outputPinsR.indices.contains(i) { self.outputPinsR[i] = payload[0] }
+            } else {
+                let i = off - BULK_PWM_LEVELS_OFFSET
+                if self.pwmLevels.indices.contains(i) { self.pwmLevels[i] = min(payload[0], PWM_LEVEL_HIGH) }
+            }
+            return
+        }
+
+        // i2s_config.output_types[0..3]: notified when a TYPE SET is accepted,
+        // against the type the slot will run once the main loop applies it.
+        if off >= BULK_I2S_OFFSET && off < BULK_I2S_OFFSET + 4 && sz == 1 && payload.count >= 1 {
+            let slot = off - BULK_I2S_OFFSET
+            if self.outputSlotTypes.indices.contains(slot), self.outputSlotTypes[slot] != payload[0] {
+                self.outputSlotTypes[slot] = payload[0]
             }
             return
         }

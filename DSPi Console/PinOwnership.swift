@@ -10,7 +10,7 @@ extension DSPViewModel {
 
     /// What the pin map store sweeps for this board.
     var pinMapShape: PinMapShape {
-        PinMapShape(pinOutputs: numOutputSlots + 1,
+        PinMapShape(pinOutputs: numOutputSlots,
                     spdifInputs: inputSourceSupported ? max(1, spdifInputCount) : 0,
                     i2sPairs: i2sInputSupported ? i2sMaxPairs : 0,
                     csTypes: controlSurfacesSupported
@@ -24,7 +24,7 @@ extension DSPViewModel {
         pinMap.requestRefresh(force: force)
     }
 
-    /// The `PinAvailKey` of an `OUTPUT.PIN` index (slots, then PDM).
+    /// The `PinAvailKey` of an `OUTPUT.PIN` index.
     func outputPinKey(_ index: Int) -> PinAvailKey { .output(index) }
 
     // MARK: Names
@@ -35,7 +35,7 @@ extension DSPViewModel {
         guard let fn = claim.function else { return "Function \(claim.functionID)" }
         switch fn {
         case .output: return "Output \(i + 1)"
-        case .pdm: return "Subwoofer"
+        case .pwmOut: return claim.role == 1 ? "Output \(i + 1) PWM R" : "Output \(i + 1) PWM L"
         case .i2sClock:
             let lr = claim.role == 1
             return i == 0 ? (lr ? "I2S LRCLK" : "I2S BCK") : (lr ? "I2S Slave LRCLK" : "I2S Slave BCK")
@@ -109,7 +109,7 @@ extension DSPViewModel {
     // MARK: Starts the user asks for
 
     /// Send a SET that starts something pin-checked (the input source to I2S,
-    /// the I2S clock mode, the PDM output).  A refusal on pins names who holds
+    /// the I2S clock mode).  A refusal on pins names who holds
     /// them; any other refusal is reported like `send`.  Either way the view
     /// model re-reads the device, so the optimistic UI springs back.
     func sendStart(_ command: VendorCommand, value: UInt16 = 0, data: Data, what: String,
@@ -153,7 +153,7 @@ extension DSPViewModel {
     static func functionTitle(_ fn: PinFunction) -> String {
         switch fn {
         case .output: return "outputs"
-        case .pdm: return "subwoofer"
+        case .pwmOut: return "PWM outputs"
         case .i2sClock: return "I2S clocks"
         case .mck: return "MCK"
         case .adatTx: return "ADAT output"

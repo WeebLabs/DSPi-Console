@@ -19,13 +19,8 @@ final class I2sSlaveWireTests: XCTestCase {
     /// changing the section or total size.  V28 moved it to +12: bytes +8/+9/+10
     /// are the optional SPDIF 2/3/4 pins and +11 their enable mask.
     func testWireFormatSizing() {
-        // V22 (Linkwitz Transform) reuses each WireBandParams' reserved bytes
-        // for qp; sizes and this section's offsets are unchanged from V21.
-        // V23 (Psychoacoustic Bass) appends a 24-byte section, growing the flat
-        // layout 5876 -> 5900; this section's offsets are unchanged.
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 37)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6292)
-        XCTAssertEqual(WIRE_BULK_PARAMS_V19_SIZE, 5876)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 38)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 5920)
         // The clock-mode byte is byte +12 within the 16-byte WireInputConfig.
         // V28 widened spdif_rx_pin_ext from 2 to 3 entries for the fourth S/PDIF
         // input, pushing this byte and the ADAT fields below it down one.

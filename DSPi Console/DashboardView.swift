@@ -31,10 +31,9 @@ struct DashboardOverview: View {
 
     private var cards: [CardItem] {
         var items: [CardItem] = [.input]
-        // SPDIF stereo pairs (RP2040: 2 pairs, RP2350: 4 pairs); a pair with
+        // One stereo pair per output slot (RP2040: 2, RP2350: 4); a pair with
         // one side disabled shows the other side alone.
-        let spdifPairs = (vm.numOutputChannels - 1) / 2
-        for pairIdx in 0..<spdifPairs {
+        for pairIdx in 0..<vm.numOutputSlots {
             let leftIdx = pairIdx * 2
             let rightIdx = leftIdx + 1
             switch (vm.outputEnabled[leftIdx], vm.outputEnabled[rightIdx]) {
@@ -44,8 +43,6 @@ struct DashboardOverview: View {
             case (false, false): break
             }
         }
-        // PDM (always mono)
-        if vm.outputEnabled[vm.pdmOutputIndex] { items.append(.output(vm.pdmOutputIndex)) }
         return items
     }
 

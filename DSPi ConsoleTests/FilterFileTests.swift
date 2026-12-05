@@ -263,21 +263,22 @@ final class FilterFileTests: XCTestCase {
     }
 
     func testWindowsChannelHeadersResolve() {
-        // PDM's output index is platform-dependent, so it is passed in.
-        XCTAssertEqual(FilterFile.windowsChannel(header: "Master L", pdmOutput: 8), .input(0))
-        XCTAssertEqual(FilterFile.windowsChannel(header: "Master R", pdmOutput: 8), .input(1))
-        XCTAssertEqual(FilterFile.windowsChannel(header: "Input 5", pdmOutput: 8), .input(4))
-        XCTAssertEqual(FilterFile.windowsChannel(header: "SPDIF 1 L", pdmOutput: 8), .output(0))
-        XCTAssertEqual(FilterFile.windowsChannel(header: "SPDIF 2 R", pdmOutput: 8), .output(3))
-        XCTAssertEqual(FilterFile.windowsChannel(header: "SPDIF 4 L", pdmOutput: 8), .output(6))
-        XCTAssertEqual(FilterFile.windowsChannel(header: "PDM", pdmOutput: 8), .output(8))
-        XCTAssertEqual(FilterFile.windowsChannel(header: "PDM", pdmOutput: 4), .output(4))
+        XCTAssertEqual(FilterFile.windowsChannel(header: "Master L"), .input(0))
+        XCTAssertEqual(FilterFile.windowsChannel(header: "Master R"), .input(1))
+        XCTAssertEqual(FilterFile.windowsChannel(header: "Input 5"), .input(4))
+        XCTAssertEqual(FilterFile.windowsChannel(header: "SPDIF 1 L"), .output(0))
+        XCTAssertEqual(FilterFile.windowsChannel(header: "SPDIF 2 R"), .output(3))
+        XCTAssertEqual(FilterFile.windowsChannel(header: "SPDIF 4 L"), .output(6))
+        // Default names follow the slot type.
+        XCTAssertEqual(FilterFile.windowsChannel(header: "I2S 2 L"), .output(2))
+        XCTAssertEqual(FilterFile.windowsChannel(header: "PWM 3 R"), .output(5))
 
         // This app's own headers and anything else are left to the index parser.
-        XCTAssertNil(FilterFile.windowsChannel(header: "Input 0: USB L", pdmOutput: 8))
-        XCTAssertNil(FilterFile.windowsChannel(header: "Input 2", pdmOutput: 8))   // 1-based: no such input
-        XCTAssertNil(FilterFile.windowsChannel(header: "Sub", pdmOutput: 8))
-        XCTAssertNil(FilterFile.windowsChannel(header: "SPDIF 2", pdmOutput: 8))
+        XCTAssertNil(FilterFile.windowsChannel(header: "Input 0: USB L"))
+        XCTAssertNil(FilterFile.windowsChannel(header: "Input 2"))   // 1-based: no such input
+        XCTAssertNil(FilterFile.windowsChannel(header: "PDM"))        // output removed from the firmware
+        XCTAssertNil(FilterFile.windowsChannel(header: "Sub"))
+        XCTAssertNil(FilterFile.windowsChannel(header: "SPDIF 2"))
     }
 
     /// The dialect additions must not change what this app writes: an export

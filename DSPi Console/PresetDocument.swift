@@ -681,8 +681,13 @@ struct PresetDocument: Codable {
     /// its own block because it describes a board, not a listening setup - the
     /// same split the firmware makes with output_config_mode.
     struct IoBlock: Codable {
-        var outputPins: [UInt8] = [6, 7, 8, 9, 10]
-        var outputSlotTypes: [UInt8] = [0, 0, 0, 0]     // 0=S/PDIF, 1=I2S
+        /// By slot.  Documents from before PWM carry a fifth entry, the removed
+        /// PDM pin (third on RP2040, after its two slots); readers take one per slot.
+        var outputPins: [UInt8] = OUTPUT_PIN_DEFAULTS
+        var outputSlotTypes: [UInt8] = [0, 0, 0, 0]     // 0=S/PDIF, 1=I2S, 2=PWM
+        /// additive: PWM right pins and levels by slot.  When absent, the device's are kept.
+        var outputPinsR: [UInt8]?
+        var pwmLevels: [UInt8]?
 
         var i2sBckPin: UInt8 = 14
         var mckEnabled = false
@@ -747,8 +752,10 @@ struct PresetDocument: Codable {
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            outputPins = c.value(.outputPins, [6, 7, 8, 9, 10])
+            outputPins = c.value(.outputPins, OUTPUT_PIN_DEFAULTS)
             outputSlotTypes = c.value(.outputSlotTypes, [0, 0, 0, 0])
+            outputPinsR = c.value(.outputPinsR, nil)
+            pwmLevels = c.value(.pwmLevels, nil)
             i2sBckPin = c.value(.i2sBckPin, 14)
             mckEnabled = c.value(.mckEnabled, false)
             mckPin = c.value(.mckPin, 13)
@@ -826,7 +833,7 @@ private extension KeyedDecodingContainer {
 /// Which channel a document block refers to, in this app's terms.
 enum PresetChannelRef: Hashable {
     case input(Int)     // wire input index 0..7
-    case output(Int)    // matrix output index 0..8
+    case output(Int)    // matrix output index 0..7
 }
 
 /// Translation between this app's V16 unified channel numbering and the Windows
@@ -835,22 +842,19 @@ enum PresetChannelRef: Hashable {
 /// The two schemes disagree because they grew differently: this app numbers
 /// inputs 0..7 and puts outputs above them at `chOut1`, while the Windows ids
 /// were laid down when there were two inputs and grew outputs in the middle
-/// (inputs 0/1 and 11..16, outputs 2..10).  On RP2040 the Windows id 6 is PDM
-/// rather than S/PDIF 3 L, which is why every conversion needs the platform.
+/// (inputs 0/1 and 11..16, outputs 2..9).  Id 10 belonged to the removed PDM
+/// output and now resolves to nothing; the platform still bounds the outputs.
 enum PresetChannelID {
 
     /// Windows ids for the extra unified-model inputs 3..8.
     private static let extraInputBase = 11
-    /// Windows id of the first output (S/PDIF 1 L).
+    /// Windows id of the first output (output 1 L).
     private static let outputBase = 2
-    /// Windows id of the PDM output on RP2350.  On RP2040 PDM is the fifth
-    /// output and lands at id 6 by the ordinary arithmetic.
-    private static let pdmIDRp2350 = 10
 
     static func isRp2040(_ platform: String) -> Bool { platform == "RP2040" }
 
     /// Number of outputs on a platform, without needing a live view model.
-    static func outputCount(platform: String) -> Int { isRp2040(platform) ? 5 : 9 }
+    static func outputCount(platform: String) -> Int { isRp2040(platform) ? 4 : WIRE_MAX_OUTPUT_CHANNELS }
 
     /// Windows channel id for a wire input index.
     static func id(forInput input: Int) -> Int {
@@ -859,11 +863,7 @@ enum PresetChannelID {
 
     /// Windows channel id for a matrix output index.
     static func id(forOutput output: Int, platform: String) -> Int {
-        // RP2350's PDM is the ninth output but sits at id 10, above S/PDIF 4 R.
-        if !isRp2040(platform) && output == outputCount(platform: platform) - 1 {
-            return pdmIDRp2350
-        }
-        return outputBase + output
+        outputBase + output
     }
 
     /// Resolve a Windows channel id against a platform.  Returns nil for an id
@@ -874,7 +874,6 @@ enum PresetChannelID {
             return .input(BASE_MATRIX_INPUTS + (id - extraInputBase))
         }
         let outputs = outputCount(platform: platform)
-        if !isRp2040(platform) && id == pdmIDRp2350 { return .output(outputs - 1) }
         let output = id - outputBase
         return (output >= 0 && output < outputs) ? .output(output) : nil
     }

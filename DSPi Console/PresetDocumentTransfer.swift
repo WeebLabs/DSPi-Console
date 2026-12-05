@@ -193,8 +193,10 @@ extension PresetDocument {
 
     private static func ioBlock(vm: DSPViewModel) -> IoBlock {
         var io = IoBlock()
-        io.outputPins = vm.outputPins
+        io.outputPins = Array(vm.outputPins.prefix(vm.numOutputSlots))
         io.outputSlotTypes = vm.outputSlotTypes
+        io.outputPinsR = Array(vm.outputPinsR.prefix(vm.numOutputSlots))
+        io.pwmLevels = Array(vm.pwmLevels.prefix(vm.numOutputSlots))
         io.i2sBckPin = vm.i2sBckPin
         io.mckEnabled = vm.mckEnabled
         io.mckPin = vm.mckPin
@@ -317,9 +319,8 @@ enum PresetDocumentApply {
 
         var steps: [Step] = []
 
-        // With hardware IO applied, the input source and the PDM enable go
-        // with the pins: both are pin-checked starts, so they come after the
-        // pins they need (see PinIOApply).
+        // With hardware IO applied, the input source goes with the pins: it is
+        // a pin-checked start, so it comes after the pins it needs (see PinIOApply).
         let ioOwnsStarts = options.hardwareIO
         if options.audioProcessing {
             steps += audioSteps(doc, vm: vm, byRef: byRef, report: report, ioOwnsStarts: ioOwnsStarts)
@@ -328,9 +329,8 @@ enum PresetDocumentApply {
             steps.append(Step(blocking: false) { applyVolumes(doc, vm: vm, report: report) })
         }
         if options.hardwareIO {
-            let pdmEnabled = options.audioProcessing ? byRef[.output(vm.pdmOutputIndex)]?.enabled : nil
-            steps.append(Step(blocking: true) { applyIO(doc, vm: vm, pdmEnabled: pdmEnabled,
-                                                                applySource: options.audioProcessing, report: report) })
+            steps.append(Step(blocking: true) { applyIO(doc, vm: vm, applySource: options.audioProcessing,
+                                                                report: report) })
             steps.append(Step(blocking: false) { applyLimiters(byRef, vm: vm, report: report) })
             steps.append(Step(blocking: false) { applyDecode(doc, vm: vm, report: report) })
         }
@@ -403,22 +403,11 @@ enum PresetDocumentApply {
             }
         })
 
-        // Output enable: disable pass, then enable pass.  An enable can conflict
-        // with an output the document is about to switch off (PDM against the
-        // Core 1 EQ workers), so freeing first is what makes the pair land.
+        // Output enables.  None is pin-checked, so no ordering is needed.
         steps.append(Step(blocking: false) {
-            for enabling in [false, true] {
-                for output in 0..<vm.numOutputChannels {
-                    guard let block = byRef[.output(output)], block.enabled == enabling else { continue }
-                    guard vm.outputEnabled[output] != block.enabled else { continue }
-                    // PDM's start is pin-checked; the hardware IO step owns it.
-                    if ioOwnsStarts && output == vm.pdmOutputIndex && block.enabled { continue }
-                    if block.enabled && vm.outputEnableWouldConflict(output) {
-                        report.skip("\(block.name) could not be enabled (conflicts with another output)")
-                        continue
-                    }
-                    vm.setOutputEnable(output: output, enabled: block.enabled)
-                }
+            for output in 0..<vm.numOutputChannels {
+                guard let block = byRef[.output(output)], vm.outputEnabled[output] != block.enabled else { continue }
+                vm.setOutputEnable(output: output, enabled: block.enabled)
             }
         })
 
@@ -745,7 +734,7 @@ enum PresetDocumentApply {
     /// runs on a background queue.  Refusals are collected rather than thrown:
     /// the setters answer with a PIN_CONFIG_* status, and a GPIO that is already
     /// in use is otherwise refused silently, which surfaces later as no audio.
-    private static func applyIO(_ doc: PresetDocument, vm: DSPViewModel, pdmEnabled: Bool?,
+    private static func applyIO(_ doc: PresetDocument, vm: DSPViewModel,
                                 applySource: Bool, report: PresetApplyReport) {
         let io = doc.io
         let generation = vm.transport.generation
@@ -757,11 +746,14 @@ enum PresetDocumentApply {
         let slots = vm.numOutputSlots
         target.slotTypes = (0..<slots).map { $0 < io.outputSlotTypes.count ? io.outputSlotTypes[$0] : 0 }
         if let cur = current.outputPins {
-            let pdm = vm.pdmPinIndex
             target.outputPins = (0..<slots).map { $0 < io.outputPins.count ? io.outputPins[$0] : cur[$0] }
-                + [pdm < io.outputPins.count ? io.outputPins[pdm] : cur[slots]]
         }
-        target.pdmEnabled = pdmEnabled
+        if let cur = current.outputPinsR, let pins = io.outputPinsR {
+            target.outputPinsR = (0..<slots).map { $0 < pins.count ? pins[$0] : cur[$0] }
+        }
+        if let cur = current.pwmLevels, let levels = io.pwmLevels {
+            target.pwmLevels = (0..<slots).map { $0 < levels.count ? min(levels[$0], PWM_LEVEL_HIGH) : cur[$0] }
+        }
         if current.bckPins != nil {
             target.bckPins = [io.i2sBckPin, vm.i2sClockPinModeSupported ? io.i2sBckPinSlave : vm.i2sBckPinSlave]
             target.mckEnabled = io.mckEnabled

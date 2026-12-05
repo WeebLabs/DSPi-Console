@@ -321,13 +321,11 @@ struct OutputLimiterSettings: View {
         return "Linked with \(list)."
     }
 
-    /// Outputs 1+2 in group 1, 3+4 in group 2 and so on, as far as the four
-    /// groups go.  The PDM sub is left unlinked: it is the odd output out on
-    /// both platforms.
+    /// Outputs 1+2 in group 1, 3+4 in group 2 and so on, as far as the four groups go.
     private var stereoPairGroups: [Int] {
         (0..<outputCount).map { out in
             let pair = out / 2 + 1
-            return out < vm.pdmOutputIndex && pair <= LIMITER_LINK_GROUP_MAX ? pair : 0
+            return pair <= LIMITER_LINK_GROUP_MAX ? pair : 0
         }
     }
 }

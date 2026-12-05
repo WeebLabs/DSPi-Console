@@ -128,6 +128,8 @@ struct OutputLatencyOption: Equatable, Identifiable {
     var effectiveUs: UInt16
 
     var streamOnly: Bool { flags & OUTPUT_LATENCY_FLAG_STREAM_ONLY != 0 }
+    /// Refused by the device while any output slot is PWM.
+    var notPWM: Bool { flags & OUTPUT_LATENCY_FLAG_NOT_PWM != 0 }
     /// False when the active source runs this option as a different one.
     var available: Bool { flags & OUTPUT_LATENCY_WIRE_AVAILABLE != 0 }
 
@@ -1399,27 +1401,30 @@ class DSPViewModel: ObservableObject {
     @Published var spatialEnabled: Bool = false
     let spatial = SpatialParameters()
 
-    // Matrix mixer state (up to 8 inputs x 9 outputs).  Backing arrays are
+    // Matrix mixer state (up to 8 inputs x 8 outputs).  Backing arrays are
     // always MAX_MATRIX_INPUTS rows so crosspoint bindings for inputs 2-7 are
     // always valid; the UI renders only `numMatrixInputs` of them.  Rows 2-7
     // stay all-false / 0 dB on stereo-only firmware.
-    @Published var matrixRouting = Array(repeating: Array(repeating: false, count: 9), count: MAX_MATRIX_INPUTS)
-    @Published var matrixGain = Array(repeating: Array(repeating: Float(0.0), count: 9), count: MAX_MATRIX_INPUTS)
-    @Published var matrixInvert = Array(repeating: Array(repeating: false, count: 9), count: MAX_MATRIX_INPUTS)
-    @Published var outputEnabled = Array(repeating: false, count: 9)
-    @Published var outputGainDB = Array(repeating: Float(0.0), count: 9)
-    @Published var outputMuted = Array(repeating: false, count: 9)
-    @Published var outputDelayMS = Array(repeating: Float(0.0), count: 9)
+    @Published var matrixRouting = Array(repeating: Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS), count: MAX_MATRIX_INPUTS)
+    @Published var matrixGain = Array(repeating: Array(repeating: Float(0.0), count: WIRE_MAX_OUTPUT_CHANNELS), count: MAX_MATRIX_INPUTS)
+    @Published var matrixInvert = Array(repeating: Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS), count: MAX_MATRIX_INPUTS)
+    @Published var outputEnabled = Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS)
+    @Published var outputGainDB = Array(repeating: Float(0.0), count: WIRE_MAX_OUTPUT_CHANNELS)
+    @Published var outputMuted = Array(repeating: false, count: WIRE_MAX_OUTPUT_CHANNELS)
+    @Published var outputDelayMS = Array(repeating: Float(0.0), count: WIRE_MAX_OUTPUT_CHANNELS)
     @Published var channelNames: [String] = DSPViewModel.defaultChannelNames(for: "")
-    @Published var core1Mode: Int = 0  // 0=IDLE, 1=PDM, 2=EQ_WORKER
-    @Published var outputPins: [UInt8] = [6, 7, 8, 9, 10]  // GPIO pins for SPDIF 1-4 + PDM
+    /// By output slot: the data pin (a PWM slot's left pin), the PWM right pin
+    /// and the PWM quality level.  Right pins and levels are kept for every type.
+    @Published var outputPins: [UInt8] = OUTPUT_PIN_DEFAULTS
+    @Published var outputPinsR: [UInt8] = OUTPUT_PIN_R_DEFAULTS
+    @Published var pwmLevels: [UInt8] = Array(repeating: PWM_LEVEL_DEFAULT, count: WIRE_MAX_PIN_OUTPUTS)
 
     // Volume Leveller state (firmware factory defaults, overwritten on connect)
     @Published var levellerEnabled: Bool = false
     let leveller = LevellerParameters()
 
     // I2S configuration state
-    @Published var outputSlotTypes: [UInt8] = [0, 0, 0, 0]  // Per-slot: 0=S/PDIF, 1=I2S
+    @Published var outputSlotTypes: [UInt8] = [0, 0, 0, 0]  // Per-slot OUTPUT_TYPE_*
     @Published var i2sBckPin: UInt8 = 14      // BCK GPIO (LRCLK = BCK + 1)
     @Published var mckEnabled: Bool = false
     @Published var mckPin: UInt8 = 13
@@ -1971,7 +1976,7 @@ class DSPViewModel: ObservableObject {
     /// 8 on RP2350, 2 on RP2040.  Output EQ channel = output index + chOut1.
     var chOut1: Int { platformName == "RP2040" ? BASE_MATRIX_INPUTS : MAX_MATRIX_INPUTS }
 
-    /// Unified EQ/channel index for a matrix output index (0-8).
+    /// Unified EQ/channel index for a matrix output index.
     func eqChannel(forOutput output: Int) -> Int { output + chOut1 }
 
     /// Effective input channel count for layout (>= 2, <= chOut1).  The count is
@@ -2190,20 +2195,6 @@ class DSPViewModel: ObservableObject {
         }
     }
 
-    /// True when enabling this output would collide with something already on.
-    /// PDM and the Core 1 EQ workers share the same core, so only one side can
-    /// run at a time; the firmware refuses the second one rather than choosing.
-    func outputEnableWouldConflict(_ output: Int) -> Bool {
-        let eqRange = eqWorkerRange
-        if output == pdmOutputIndex {
-            return eqRange.contains(where: { outputEnabled[$0] })
-        }
-        if eqRange.contains(output) {
-            return outputEnabled[pdmOutputIndex]
-        }
-        return false
-    }
-
     /// Per-output loudness mask (cmds 0xFA/0xFB) shipped in wire format V19.
     /// Gate the mask UI on this so older firmware (which applies loudness to
     /// everything) never shows the selector.
@@ -2256,6 +2247,8 @@ class DSPViewModel: ObservableObject {
     /// Stereo Spatializer (FX 0xB0-0xBA) shipped in wire format V36 and runs
     /// on both platforms.
     var firmwareSupportsSpatializer: Bool { firmwareWireFormatVersion >= 36 }
+    /// PWM output slot type (and the PDM output's removal) arrived with wire V38.
+    var firmwareSupportsPWM: Bool { firmwareWireFormatVersion >= 38 }
 
     /// The upmixer profile whose routes claim outputs at the current input
     /// count, judged from the config rather than the live status so routing
@@ -2360,16 +2353,12 @@ class DSPViewModel: ObservableObject {
 
     // Platform-aware layout (platformName is set once at connection, safe to read from poll queue).
     // V16 unified channel model: inputs 0..chOut1-1, outputs chOut1..numChannels-1.
-    var numChannels: Int { chOut1 + numOutputChannels }   // 7 (RP2040) / 17 (RP2350)
-    var numOutputChannels: Int { platformName == "RP2040" ? 5 : 9 }
-    var pdmOutputIndex: Int { numOutputChannels - 1 }     // matrix output index (4 / 8)
-    /// Index of the PDM output in `outputPins` (the physical-output index used
-    /// by OUTPUT.PIN), distinct from its matrix index above.
-    var pdmPinIndex: Int { platformName == "RP2040" ? 2 : 4 }
-    // EQ-worker outputs that share Core 1 with the PDM sub (matrix output indices).
-    var eqWorkerRange: ClosedRange<Int> { platformName == "RP2040" ? 2...3 : 2...7 }
+    var numChannels: Int { chOut1 + numOutputChannels }   // 6 (RP2040) / 16 (RP2350)
+    var numOutputChannels: Int { numOutputSlots * 2 }
     var numOutputSlots: Int { platformName == "RP2040" ? 2 : 4 }
-    var anySlotIsI2S: Bool { outputSlotTypes.prefix(numOutputSlots).contains(1) }
+    var anySlotIsI2S: Bool { outputSlotTypes.prefix(numOutputSlots).contains(OUTPUT_TYPE_I2S) }
+    /// The firmware refuses NOT_PWM latency options while this holds.
+    var anySlotIsPWM: Bool { outputSlotTypes.prefix(numOutputSlots).contains(OUTPUT_TYPE_PWM) }
     private(set) var isOverviewMode: Bool = true
     @Published var activeEqChannel: Int? = nil {
         // Opening a channel page starts its spectrum on its own channel.
@@ -2552,7 +2541,7 @@ class DSPViewModel: ObservableObject {
             channelData[ch] = Array(repeating: FilterParams(), count: 10)
             channelVisibility[ch] = true
         }
-        for outputIdx in 0..<9 {
+        for outputIdx in 0..<WIRE_MAX_OUTPUT_CHANNELS {
             let eqCh = eqChannel(forOutput: outputIdx)
             channelData[eqCh] = Array(repeating: FilterParams(), count: 10)
             // Crossover bands default to FLAT (= bypassed) per spec §7.
@@ -3240,14 +3229,10 @@ class DSPViewModel: ObservableObject {
 
     /// Default channel names for the V16 unified model: inputs first, then
     /// outputs.  Matches firmware get_default_channel_name(): inputs are
-    /// "USB L"/"USB R" then "USB 3".."USB 8"; outputs are "<type> N L/R" with
-    /// the PDM sub last.  Returns one entry per channel for the platform.
+    /// "USB L"/"USB R" then "USB 3".."USB 8"; outputs are "<type> N L/R".
+    /// Returns one entry per channel for the platform.
     static func defaultChannelNames(for platform: String, slotTypes: [UInt8]) -> [String] {
-        func slotName(_ slot: Int) -> String {
-            slot < slotTypes.count && slotTypes[slot] == 1 ? "I2S" : "SPDIF"
-        }
         let inputCount = platform == "RP2040" ? BASE_MATRIX_INPUTS : MAX_MATRIX_INPUTS
-        let outputCount = platform == "RP2040" ? 5 : 9
         var names: [String] = []
         // Inputs 0..inputCount-1
         for ch in 0..<inputCount {
@@ -3257,16 +3242,7 @@ class DSPViewModel: ObservableObject {
             default: names.append("USB \(ch + 1)")
             }
         }
-        // Outputs: stereo S/PDIF (or I2S) pairs, PDM sub last.
-        for out in 0..<outputCount {
-            if out == outputCount - 1 {
-                names.append("PDM")
-            } else {
-                let slot = out / 2
-                let side = out % 2 == 0 ? "L" : "R"
-                names.append("\(slotName(slot)) \(slot + 1) \(side)")
-            }
-        }
+        names += MatrixOutput.visible(for: platform, slotTypes: slotTypes).map(\.name)
         return names
     }
 }

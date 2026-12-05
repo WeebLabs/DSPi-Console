@@ -15,7 +15,10 @@ final class ViewModelPinIODevice: PinIODevice {
         switch op {
         case .slotType(let s, let t): return vm.setOutputSlotType(slot: s, type: t)
         case .outputPin(let i, let p): return vm.setOutputPin(output: i, pin: p)
-        case .pdmEnable(let on): return vm.setOutputEnableAndWait(output: vm.pdmOutputIndex, enabled: on)
+        case .outputPinR(let i, let p): return vm.setOutputPinR(slot: i, pin: p)
+        case .pwmLevel(let i, let l):
+            vm.setPwmLevel(slot: i, level: l)
+            return PIN_CONFIG_SUCCESS
         case .bckPin(let r, let p): return vm.setI2SBckPin(p, role: UInt8(r))
         case .clockPinMode(let m): return vm.setI2SClockPinMode(m)
         case .clockMode(let m): return vm.setI2SClockModeAndWait(m)
@@ -62,28 +65,6 @@ final class ViewModelPinIODevice: PinIODevice {
         return false
     }
 
-    /// PDM keeps its pin through a fade-out after the disable.  Its
-    /// availability status reads VC_ERR_STATE until it has stopped.
-    func waitForPdmStop() -> Bool {
-        let deadline = Date().addingTimeInterval(2)
-        while Date() < deadline {
-            switch vm.transport.get(VC.OUTPUT.PIN_AVAIL, value: UInt16(vm.pdmPinIndex),
-                                    length: PinAvailability.maxReplySize) {
-            case .success(let data):
-                guard let a = PinAvailability.decode(data) else { return false }
-                if a.status != VC_ERR_STATE_STATUS && a.status != VC_ERR_BUSY_STATUS { return true }
-            case .failure(.vcUnknown):
-                // Firmware without the query: allow the fade its usual time.
-                Thread.sleep(forTimeInterval: 0.3)
-                return true
-            case .failure:
-                return false
-            }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        return false
-    }
-
     private func free(_ command: VendorCommand, _ value: Int) -> UInt64? {
         guard case .success(let data) = vm.transport.get(command, value: UInt16(value), length: PinAvailability.maxReplySize),
               let a = PinAvailability.decode(data) else { return nil }
@@ -112,10 +93,9 @@ extension DSPViewModel {
         var c = PinIOConfig()
         let slots = numOutputSlots
         c.slotTypes = Array(outputSlotTypes.prefix(slots))
-        if outputPins.count > pdmPinIndex {
-            c.outputPins = Array(outputPins.prefix(slots)) + [outputPins[pdmPinIndex]]
-        }
-        c.pdmEnabled = outputEnabled.indices.contains(pdmOutputIndex) ? outputEnabled[pdmOutputIndex] : nil
+        c.outputPins = Array(outputPins.prefix(slots))
+        c.outputPinsR = Array(outputPinsR.prefix(slots))
+        c.pwmLevels = Array(pwmLevels.prefix(slots))
         if !platformName.hasPrefix("STM32") {
             c.bckPins = [i2sBckPin, i2sBckPinSlave]
             c.mckEnabled = mckEnabled
@@ -151,10 +131,9 @@ extension DSPViewModel {
 
     /// Reach `target` from the current configuration.  Blocking; call off main.
     /// `current` is captured on main by the caller.
-    func applyPinIO(current: PinIOConfig, target: PinIOConfig, interactive: Bool = false) -> PinIOApply {
+    func applyPinIO(current: PinIOConfig, target: PinIOConfig) -> PinIOApply {
         let generation = transport.generation
-        let routine = PinIOApply(device: ViewModelPinIODevice(self), current: current, target: target,
-                                 restoreRefusedPdm: interactive)
+        let routine = PinIOApply(device: ViewModelPinIODevice(self), current: current, target: target)
         routine.stillCurrent = { [weak self] in self?.transport.generation == generation }
         routine.run()
         DispatchQueue.main.async { self.refreshPinMap() }

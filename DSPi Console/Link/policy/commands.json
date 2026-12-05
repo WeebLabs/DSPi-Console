@@ -19,7 +19,6 @@
     {"id": 321, "name": "SYS.USB_AUDIO_STATUS", "classes": {"get": "read"}},
     {"id": 322, "name": "SYS.BUFFER_STATS", "classes": {"get": "read"}},
     {"id": 323, "name": "SYS.PIPELINE_STATS", "classes": {"get": "read"}},
-    {"id": 324, "name": "SYS.PDM_STATS", "classes": {"get": "read"}},
     {"id": 325, "name": "SYS.SPDIF_TX_STATS", "classes": {"get": "read"}},
     {"id": 335, "name": "SYS.STATS_RESET", "classes": {"set": "control"}, "note": "replaces 0xB1 RESET_BUFFER_STATS"},
     {"id": 336, "name": "SYS.PIN_STATE", "classes": {"get": "read"}, "note": "pin availability query (firmware pin_availability_query_spec.md section 8), a pure read"},
@@ -63,6 +62,9 @@
     {"id": 1040, "name": "OUTPUT.TYPE", "classes": {"get": "read", "set": "config"}, "note": "replaces 0xC0 SET_OUTPUT_TYPE"},
     {"id": 1041, "name": "OUTPUT.PIN", "classes": {"get": "read", "set": "config"}, "note": "replaces 0x7C SET_OUTPUT_PIN"},
     {"id": 1042, "name": "OUTPUT.PIN_AVAIL", "classes": {"get": "read"}, "note": "pin availability query (firmware pin_availability_query_spec.md section 8), a pure read"},
+    {"id": 1043, "name": "OUTPUT.PIN_R", "classes": {"get": "read", "set": "config"}, "note": "PWM right pin; no 1.1.6 opcode, classed like OUTPUT.PIN"},
+    {"id": 1044, "name": "OUTPUT.PWM_PIN_AVAIL", "classes": {"get": "read"}, "note": "pin availability query (firmware pin_availability_query_spec.md section 8), a pure read"},
+    {"id": 1045, "name": "OUTPUT.PWM_LEVEL", "classes": {"get": "read", "set": "config"}, "note": "PWM quality level; no 1.1.6 opcode, restarts the slot like OUTPUT.TYPE"},
     {"id": 1056, "name": "OUTPUT.LATENCY", "classes": {"get": "read", "set": "config"}, "note": "replaces 0x03 OUTPUT_LATENCY; a device-global flash write followed by a muted output restart"},
     {"id": 1057, "name": "OUTPUT.LATENCY_STATUS", "classes": {"get": "read"}},
     {"id": 1058, "name": "OUTPUT.LATENCY_OPTIONS", "classes": {"get": "read"}},
@@ -261,6 +263,7 @@
     {"id": 61537, "name": "DIAG.AC3_BENCH_RESULT", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
     {"id": 61538, "name": "DIAG.DTS_PROF", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
     {"id": 61539, "name": "DIAG.DTS_PROF_INFO", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
-    {"id": 61540, "name": "DIAG.DTS_PROF_RESET", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"}
+    {"id": 61540, "name": "DIAG.DTS_PROF_RESET", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
+    {"id": 61541, "name": "DIAG.DTS_PROF_IRQ", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"}
   ]
 }

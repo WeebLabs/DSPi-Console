@@ -472,7 +472,7 @@ struct SpatializerView: View {
                 ForEach(0..<pairCount, id: \.self) { p in pairChip(p) }
             }
 
-            Text("Runs on the stereo pairs selected, after the matrix and before crossfeed. The mono sub is never processed.")
+            Text("Runs on the stereo pairs selected, after the matrix and before crossfeed.")
                 .font(.system(size: 9))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

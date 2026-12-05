@@ -15,7 +15,8 @@ import Foundation
 //                and break a swap through a temporary pin
 //   4. start     switch things on again, checking every answer
 //
-// It works from the device's answers, so it needs no copy of the pin rules.
+// It works from the device's answers.  The one pin rule it copies is the PWM
+// pair (`pwmPinsPair`), to track the right pin a left-pin SET moves.
 // Input blocks (S/PDIF, I2S, ADAT) hold their pins while on, selected or not,
 // so the input source itself never needs a pin; it only steps aside when the
 // target switches its block off.
@@ -24,9 +25,11 @@ import Foundation
 /// as the current state, nil means "this board does not have it".
 struct PinIOConfig: Equatable {
     var slotTypes: [UInt8]?
-    /// By `OUTPUT.PIN` index: the slots, then PDM.
+    /// By slot: the data pin, which is also a PWM slot's left pin.
     var outputPins: [UInt8]?
-    var pdmEnabled: Bool?
+    /// By slot: the PWM right pin, stored for every slot type.
+    var outputPinsR: [UInt8]?
+    var pwmLevels: [UInt8]?
     /// Index 0 the master or unified pair, 1 the slave pair.
     var bckPins: [UInt8]?
     var clockPinMode: UInt8?
@@ -57,7 +60,8 @@ struct PinIOConfig: Equatable {
 enum PinIOOp: Equatable {
     case slotType(Int, UInt8)
     case outputPin(Int, UInt8)
-    case pdmEnable(Bool)
+    case outputPinR(Int, UInt8)
+    case pwmLevel(Int, UInt8)
     case bckPin(role: Int, UInt8)
     case clockPinMode(UInt8)
     case clockMode(UInt8)
@@ -88,8 +92,6 @@ protocol PinIODevice: AnyObject {
     /// reads back.  The firmware compares later SETs with the live value, so
     /// the routine must not go on while the switch is still queued.
     func waitForApply(_ op: PinIOOp) -> Bool
-    /// Wait (bounded) until PDM has stopped after a disable, including its fade-out.
-    func waitForPdmStop() -> Bool
     /// The fresh free mask of an output pin index, for choosing a temporary pin.
     func freeMask(outputIndex: Int) -> UInt64?
     func freeMask(spdifInput: Int) -> UInt64?
@@ -105,16 +107,12 @@ final class PinIOApply {
     private var cur: PinIOConfig
     private let orig: PinIOConfig
     private let tgt: PinIOConfig
-    /// Interactive paths (the Hardware tab picker, Reset Pins) undo a PDM pin
-    /// move whose re-enable is refused, so one pick cannot leave the
-    /// subwoofer off on a pin it cannot start on.
-    private let restoreRefusedPdm: Bool
     private(set) var problems: [String] = []
     private(set) var notes: [String] = []
     /// Abort when this returns false (a device switch mid-apply).
     var stillCurrent: () -> Bool = { true }
 
-    init(device: PinIODevice, current: PinIOConfig, target: PinIOConfig, restoreRefusedPdm: Bool = false) {
+    init(device: PinIODevice, current: PinIOConfig, target: PinIOConfig) {
         self.device = device
         self.cur = current
         self.orig = current
@@ -137,7 +135,6 @@ final class PinIOApply {
             }
         }
         self.tgt = t
-        self.restoreRefusedPdm = restoreRefusedPdm
         if let kept { notes.append("\(kept) stayed on because it is the input source") }
     }
 
@@ -145,10 +142,10 @@ final class PinIOApply {
 
     private func name(_ op: PinIOOp) -> String {
         switch op {
-        case .slotType(let s, _): return "Output \(s + 1) type"
-        case .outputPin(let i, _):
-            return i == (cur.outputPins?.count ?? 0) - 1 ? "Subwoofer GPIO" : "Output \(i + 1) GPIO"
-        case .pdmEnable: return "Subwoofer output"
+        case .slotType(let s, let t): return t == OUTPUT_TYPE_PWM ? "Output \(s + 1) switch to PWM" : "Output \(s + 1) type"
+        case .outputPin(let i, _): return "Output \(i + 1) GPIO"
+        case .outputPinR(let i, _): return "Output \(i + 1) PWM right GPIO"
+        case .pwmLevel(let i, _): return "Output \(i + 1) PWM level"
         case .bckPin(let r, _): return r == 0 ? "I2S BCK pin" : "I2S slave BCK pin"
         case .clockPinMode: return "I2S clock pin mode"
         case .clockMode: return "I2S clock mode"
@@ -171,7 +168,15 @@ final class PinIOApply {
         }
     }
 
-    private static func describe(_ status: UInt8) -> String {
+    private static func describe(_ status: UInt8, op: PinIOOp) -> String {
+        if case .slotType(_, OUTPUT_TYPE_PWM) = op {
+            switch status {
+            case PIN_CONFIG_OUTPUT_ACTIVE: return "needs an output latency of 3 ms or more at a rate PWM supports"
+            case PIN_CONFIG_INVALID_PIN: return "its two pins are not one PWM slice"
+            default: break
+            }
+        }
+        if case .outputPinR = op, status == PIN_CONFIG_INVALID_PIN { return "not the PWM partner of the left pin" }
         switch status {
         case PIN_CONFIG_INVALID_PIN:    return "invalid pin"
         case PIN_CONFIG_PIN_IN_USE:     return "pin already in use"
@@ -191,7 +196,7 @@ final class PinIOApply {
         let status = device.perform(op)
         guard status == PIN_CONFIG_SUCCESS else {
             if !quiet {
-                var text = "\(name(op)) rejected by the device (\(Self.describe(status)))"
+                var text = "\(name(op)) rejected by the device (\(Self.describe(status, op: op)))"
                 if status == PIN_CONFIG_PIN_IN_USE, let who = device.conflictText(op, pins: pinsNeeded(op)) {
                     text += ": \(who)"
                 }
@@ -223,8 +228,10 @@ final class PinIOApply {
         case .outputPin(_, let p), .spdifPin(_, let p), .i2sRxPin(_, let p), .mckPin(let p),
              .adatPin(let p), .adatInPin(let p):
             return [p]
+        case .outputPinR(_, let p): return [p]
         case .bckPin(_, let p): return [p, p &+ 1]
-        case .pdmEnable: return cur.outputPins.map { [$0[pdmIndex]] } ?? []
+        case .slotType(let s, OUTPUT_TYPE_PWM):
+            return [cur.outputPins, cur.outputPinsR].compactMap { $0.flatMap { s < $0.count ? $0[s] : nil } }
         case .mckEnable: return cur.mckPin.map { [$0] } ?? []
         case .spdifEnable: return spdifPins(0..<(cur.spdifCount ?? 1))
         case .spdifCount(let n):
@@ -250,8 +257,12 @@ final class PinIOApply {
     private func apply(_ op: PinIOOp) {
         switch op {
         case .slotType(let s, let t): cur.slotTypes?[s] = t
-        case .outputPin(let i, let p): cur.outputPins?[i] = p
-        case .pdmEnable(let e): cur.pdmEnabled = e
+        case .outputPin(let i, let p):
+            cur.outputPins?[i] = p
+            // The device moves the right pin to the new pin's partner when the pair breaks.
+            if let r = cur.outputPinsR?[i], !pwmPinsPair(p, r) { cur.outputPinsR?[i] = p ^ 1 }
+        case .outputPinR(let i, let p): cur.outputPinsR?[i] = p
+        case .pwmLevel(let i, let l): cur.pwmLevels?[i] = l
         case .bckPin(let r, let p): cur.bckPins?[r] = p
         case .clockPinMode(let m): cur.clockPinMode = m
         case .clockMode(let m): cur.clockMode = m
@@ -285,7 +296,7 @@ final class PinIOApply {
         return t[i]
     }
 
-    private var anyI2SSlot: Bool { cur.slotTypes?.contains(1) ?? false }
+    private var anyI2SSlot: Bool { cur.slotTypes?.contains(OUTPUT_TYPE_I2S) ?? false }
     private var i2sBlockOn: Bool { cur.i2sEnabled == true }
 
     /// The clock pair the running clocks use (firmware `outputs_clock_pair`).
@@ -296,7 +307,11 @@ final class PinIOApply {
     private func bckInUse(_ role: Int) -> Bool { (anyI2SSlot || i2sBlockOn) && role == activeClockPair }
     private func i2sPairInUse(_ p: Int) -> Bool { i2sBlockOn && p < (cur.i2sChannels ?? 2) / 2 }
     private func spdifInUse(_ i: Int) -> Bool { cur.spdifEnabled == true && i < (cur.spdifCount ?? 1) }
-    private var pdmIndex: Int { (cur.outputPins?.count ?? 1) - 1 }
+
+    /// Whether a slot's left or right pin changes in this apply.
+    private func slotPinsMove(_ s: Int) -> Bool {
+        element(tgt.outputPins, cur.outputPins, s) != nil || element(tgt.outputPinsR, cur.outputPinsR, s) != nil
+    }
 
     // MARK: Run
 
@@ -310,10 +325,8 @@ final class PinIOApply {
         start()
     }
 
-    /// Slots switched to S/PDIF only so their clock pair could move.
-    private var parkedSlots: [Int] = []
-    /// Where PDM ran before it was stopped to move its pin.
-    private var pdmPinBefore: UInt8?
+    /// Slots switched to S/PDIF only so their pins could move, with the type they had.
+    private var parkedSlots: [Int: UInt8] = [:]
 
     /// Whether `source` can be selected with the input blocks in `c`.  The
     /// device refuses a source whose block is off (VC_ERR_STATE), and refuses to
@@ -356,43 +369,39 @@ final class PinIOApply {
         if let n = change(tgt.i2sChannels, cur.i2sChannels), n < cur.i2sChannels! {
             send(.i2sChannels(n))
         }
-        // Slots that end as S/PDIF.
+        // Slots that end as another type go through S/PDIF.
         if let types = cur.slotTypes {
-            for s in types.indices where types[s] == 1 && element(tgt.slotTypes, cur.slotTypes, s) == 0 {
-                send(.slotType(s, 0))
+            for s in types.indices where types[s] != OUTPUT_TYPE_SPDIF && element(tgt.slotTypes, cur.slotTypes, s) != nil {
+                send(.slotType(s, OUTPUT_TYPE_SPDIF))
+            }
+        }
+        // A PWM pair moves as S/PDIF and switches back at start, so no
+        // half-moved pair is ever checked as a running unit.
+        if let types = cur.slotTypes {
+            for s in types.indices where cur.slotTypes![s] == OUTPUT_TYPE_PWM && slotPinsMove(s) {
+                if send(.slotType(s, OUTPUT_TYPE_SPDIF), quiet: true) { parkedSlots[s] = OUTPUT_TYPE_PWM }
+                else { problems.append("Output \(s + 1) could not be switched to S/PDIF to move its PWM pins") }
             }
         }
         // The pair the I2S outputs run on cannot move under them
         // (VC_ERR_STATE), so they are parked on S/PDIF until start.
         let pair = activeClockPair
         if anyI2SSlot, element(tgt.bckPins, cur.bckPins, pair) != nil, let types = cur.slotTypes {
-            for s in types.indices where types[s] == 1 {
-                if send(.slotType(s, 0), quiet: true) { parkedSlots.append(s) }
+            for s in types.indices where types[s] == OUTPUT_TYPE_I2S {
+                if send(.slotType(s, OUTPUT_TYPE_SPDIF), quiet: true) { parkedSlots[s] = OUTPUT_TYPE_I2S }
                 else { problems.append("Output \(s + 1) type could not be switched to S/PDIF to move the clock pins") }
             }
         }
-        // Enables that end off.  MCK and PDM also stop to move their pin;
-        // the others move while running.
+        // Enables that end off.  MCK also stops to move its pin; the others
+        // move while running.
         if cur.mckEnabled == true, tgt.mckEnabled == false || change(tgt.mckPin, cur.mckPin) != nil {
             send(.mckEnable(false))
         }
         if cur.adatEnabled == true, tgt.adatEnabled == false { send(.adatEnable(false)) }
         if cur.adatInEnabled == true, tgt.adatInEnabled == false { send(.adatInEnable(false)) }
-        if cur.pdmEnabled == true, cur.outputPins != nil {
-            let moving = element(tgt.outputPins, cur.outputPins, pdmIndex) != nil
-            if tgt.pdmEnabled == false || moving {
-                if send(.pdmEnable(false)) {
-                    if moving { pdmPinBefore = cur.outputPins?[pdmIndex] }
-                    if !device.waitForPdmStop() { notes.append("The subwoofer output was slow to stop") }
-                }
-            }
-        }
     }
 
     private func store() {
-        if cur.pdmEnabled != true, let p = element(tgt.outputPins, cur.outputPins, pdmIndex) {
-            send(.outputPin(pdmIndex, p))
-        }
         for role in 0..<2 where !bckInUse(role) {
             if let p = element(tgt.bckPins, cur.bckPins, role) { send(.bckPin(role: role, p)) }
         }
@@ -446,9 +455,7 @@ final class PinIOApply {
 
     private func pendingMoves() -> [Mover] {
         var all: [Mover] = []
-        let slots = max(0, (cur.outputPins?.count ?? 0) - 1)
-        all += (0..<slots).map { .output($0) }
-        if cur.pdmEnabled == true { all.append(.output(pdmIndex)) }
+        all += (0..<(cur.outputPins?.count ?? 0)).map { .output($0) }
         if let pins = cur.spdifPins { all += pins.indices.filter { spdifInUse($0) }.map { .spdif($0) } }
         if let pins = cur.i2sRxPins { all += pins.indices.filter { i2sPairInUse($0) }.map { .i2sRx($0) } }
         all += (0..<2).filter { bckInUse($0) }.map { .bck($0) }
@@ -509,7 +516,7 @@ final class PinIOApply {
 
     private func moverName(_ m: Mover) -> String {
         switch m {
-        case .output(let i): return i == pdmIndex ? "Subwoofer" : "Output \(i + 1)"
+        case .output(let i): return "Output \(i + 1)"
         case .spdif(let i): return i == 0 ? "S/PDIF input" : "S/PDIF input \(i + 1)"
         case .i2sRx(let p): return "I2S serial data \(p + 1)"
         case .bck: return "I2S clock pins"
@@ -544,7 +551,7 @@ final class PinIOApply {
         guard !members.isEmpty else { return nil }
         let targets = Set(pendingMoves().compactMap { pin(of: $0, in: tgt) })
             .union([tgt.mckPin, tgt.adatPin, tgt.adatInPin].compactMap { $0 })
-            .union(tgt.outputPins ?? []).union(tgt.spdifPins ?? []).union(tgt.i2sRxPins ?? [])
+            .union(tgt.outputPins ?? []).union(tgt.outputPinsR ?? []).union(tgt.spdifPins ?? []).union(tgt.i2sRxPins ?? [])
             .union(tgt.bckPins.map { $0.flatMap { [$0, $0 &+ 1] } } ?? [])
         let ordered = members.filter(\.isInput) + members.filter { !$0.isInput }
         let claimed = device.claimedPins()
@@ -575,10 +582,31 @@ final class PinIOApply {
         for role in 0..<2 where !bckInUse(role) {
             if let p = element(tgt.bckPins, cur.bckPins, role) { send(.bckPin(role: role, p)) }
         }
+        // Right pins after the left pins settled (each must pair with its left pin),
+        // then types: a PWM switch claims both pins as one unit.
+        if let pinsR = tgt.outputPinsR, let have = cur.outputPinsR {
+            for s in pinsR.indices where s < have.count {
+                // A moved left pin may have dragged the right one; resend rather than trust the model.
+                // An unchanged right pin that no longer pairs with the moved left pin is
+                // stale: the device's dragged partner stands.
+                let leftMoved = element(cur.outputPins, orig.outputPins, s) != nil
+                let pairs = cur.outputPins.map { s < $0.count && pwmPinsPair($0[s], pinsR[s]) } ?? true
+                let stale = !pairs && pinsR[s] == orig.outputPinsR.flatMap { s < $0.count ? $0[s] : nil }
+                if pinsR[s] != have[s] || leftMoved, !stale {
+                    send(.outputPinR(s, pinsR[s]))
+                }
+            }
+        }
         if let types = cur.slotTypes {
             for s in types.indices {
-                let want = tgt.slotTypes.map { s < $0.count ? $0[s] : types[s] } ?? (parkedSlots.contains(s) ? 1 : types[s])
-                if want == 1, cur.slotTypes![s] != 1 { send(.slotType(s, 1)) }
+                let tgtType = tgt.slotTypes.flatMap { s < $0.count ? $0[s] : nil }
+                let want = tgtType ?? parkedSlots[s] ?? types[s]
+                if want != OUTPUT_TYPE_SPDIF, cur.slotTypes![s] != want { send(.slotType(s, want)) }
+            }
+        }
+        if let levels = tgt.pwmLevels, let have = cur.pwmLevels {
+            for s in levels.indices where s < have.count && levels[s] != have[s] {
+                send(.pwmLevel(s, levels[s]))
             }
         }
         if let n = change(tgt.i2sChannels, cur.i2sChannels), n > cur.i2sChannels! { send(.i2sChannels(n)) }
@@ -603,18 +631,6 @@ final class PinIOApply {
                 send(.inputSource(src))
             } else {
                 notes.append("The input source stayed on \(now == INPUT_SOURCE_USB ? "USB" : "source \(now)") because its input is now switched off")
-            }
-        }
-
-        let pdmOn = tgt.pdmEnabled ?? orig.pdmEnabled
-        if pdmOn == true, cur.pdmEnabled == false {
-            if !send(.pdmEnable(true)), restoreRefusedPdm, let old = pdmPinBefore {
-                // Put the pin back where PDM ran, and run it again there.
-                if device.waitForPdmStop(), send(.outputPin(pdmIndex, old), quiet: true), send(.pdmEnable(true), quiet: true) {
-                    notes.append("The subwoofer stayed on GPIO \(old)")
-                } else {
-                    problems.append("The subwoofer output could not be restarted; check its pin")
-                }
             }
         }
     }
