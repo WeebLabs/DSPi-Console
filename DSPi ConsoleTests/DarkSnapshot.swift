@@ -12,7 +12,7 @@ enum DarkSnapshot {
     }()
 
     @MainActor
-    static func write<V: View>(_ view: V, name: String, size: CGSize,
+    static func write<V: View>(_ view: V, name: String, size: CGSize, settle: TimeInterval = 0.15,
                                file: StaticString = #filePath, line: UInt = #line) {
         let host = NSHostingView(rootView: view.preferredColorScheme(.dark)
             .frame(width: size.width, height: size.height)
@@ -24,7 +24,7 @@ enum DarkSnapshot {
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         // Let SwiftUI settle one runloop turn so async layout lands.
-        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        RunLoop.current.run(until: Date().addingTimeInterval(settle))
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
             return XCTFail("no bitmap for \(name)", file: file, line: line)
         }

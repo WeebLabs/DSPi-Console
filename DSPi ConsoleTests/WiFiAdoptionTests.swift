@@ -638,12 +638,12 @@ final class WiFiAdoptionTests: XCTestCase {
     }
 
     func testForgetPairingsAvailability() {
-        XCTAssertFalse(WirelessSettingsView.canForgetPairings(bonds: 0, locked: false))
-        XCTAssertTrue(WirelessSettingsView.canForgetPairings(bonds: 1, locked: false))
-        XCTAssertFalse(WirelessSettingsView.canForgetPairings(bonds: 3, locked: true))
-        XCTAssertEqual(WirelessSettingsView.pairedText(0), "No phones paired")
-        XCTAssertEqual(WirelessSettingsView.pairedText(1), "1 phone paired")
-        XCTAssertEqual(WirelessSettingsView.pairedText(3), "3 phones paired")
+        XCTAssertFalse(BluetoothInputSection.canForgetPairings(bonds: 0, locked: false))
+        XCTAssertTrue(BluetoothInputSection.canForgetPairings(bonds: 1, locked: false))
+        XCTAssertFalse(BluetoothInputSection.canForgetPairings(bonds: 3, locked: true))
+        XCTAssertEqual(BluetoothInputSection.pairedText(0), "No phones paired")
+        XCTAssertEqual(BluetoothInputSection.pairedText(1), "1 phone paired")
+        XCTAssertEqual(BluetoothInputSection.pairedText(3), "3 phones paired")
         for reset in [WirelessReset.bluetoothPairings, .everything] {
             let c = WirelessSettingsView.confirmation(reset)
             XCTAssertFalse((c.title + c.message + c.action).contains("\u{2014}"))

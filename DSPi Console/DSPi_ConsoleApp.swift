@@ -72,6 +72,15 @@ class AppState: ObservableObject {
     @MainActor lazy var wifiDiscovery = WiFiDiscovery()
     @MainActor lazy var linkStatusFeeder = DeviceLinkStatusFeeder(status: linkStatus, transport: transport, hub: linkHub)
 
+    /// One radio settings model pair for the Wireless and Inputs pages, so a
+    /// change made on either shows on the other.
+    lazy var wifiAdoption = WiFiAdoption(transport: transport, isLocalUSB: WirelessSettingsTab.isLocalUSB)
+    lazy var wirelessSwitches: WirelessSwitches = {
+        let switches = WirelessSwitches(transport: transport, canWrite: WirelessSettingsTab.isLocalUSB)
+        switches.follow(wifiAdoption)
+        return switches
+    }()
+
     /// The path to the selected device, for the status row and for disabling
     /// wired-only controls.  Fed by the transports.
     let linkStatus = DeviceLinkStatus()
@@ -393,7 +402,8 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     func isAvailable(_ vm: DSPViewModel) -> Bool {
         switch self {
         case .i2sConfig:         return vm.platformName != "STM32H723"
-        case .spdifInput:        return vm.inputSourceSupported
+        // A radio build keeps this page for its Bluetooth input even if the source probe failed.
+        case .spdifInput:        return vm.inputSourceSupported || BluetoothInputSection.isSupported(vm)
         case .controlInterfaces: return vm.controlInterfacesSupported
         // Radio builds only: the board lists the RADIO page.
         case .wireless:          return vm.isDeviceConnected && vm.transport.implements(VC.RADIO.STATUS, set: false) == true
@@ -8280,6 +8290,21 @@ struct HardwareSettingsTab: View {
     /// bookkeeping.
     enum Page { case outputs, i2s, spdif }
     var section: Page = .outputs
+    /// Tests pass a section on fake radio models; nil shows the app's own on radio builds.
+    private var bluetoothOverride: BluetoothInputSection?
+
+    init(section: Page = .outputs, bluetoothOverride: BluetoothInputSection? = nil) {
+        self.section = section
+        self.bluetoothOverride = bluetoothOverride
+    }
+
+    private var bluetoothSection: BluetoothInputSection? {
+        if let bluetoothOverride { return bluetoothOverride }
+        guard BluetoothInputSection.isSupported(vm) else { return nil }
+        return BluetoothInputSection(adoption: AppState.shared.wifiAdoption,
+                                     switches: AppState.shared.wirelessSwitches,
+                                     readOnly: !WirelessSettingsTab.isLocalUSB())
+    }
 
     @ObservedObject private var vm = AppState.shared.viewModel
     @ObservedObject private var linkStatus = AppState.shared.linkStatus
@@ -8771,7 +8796,17 @@ struct HardwareSettingsTab: View {
                     vm.fetchAdatInputConfig()
                 }
             }
+            if bluetoothDevice != nil { AppState.shared.wirelessSwitches.refresh() }
         }
+        .onChange(of: bluetoothDevice) { _, device in
+            if device != nil { AppState.shared.wirelessSwitches.refresh() }
+        }
+    }
+
+    /// The selected board while this page shows the app's own Bluetooth section; a change re-reads it.
+    private var bluetoothDevice: String? {
+        guard section == .spdif, bluetoothOverride == nil, BluetoothInputSection.isSupported(vm) else { return nil }
+        return vm.selectedDevice?.serial ?? ""
     }
 
     // I2S Configuration / S/PDIF Input still use the standard grouped form.
@@ -9569,6 +9604,9 @@ struct HardwareSettingsTab: View {
                         .foregroundColor(.secondary)
                 }
             }
+
+            // MARK: Bluetooth Input
+            if section == .spdif, let bluetoothSection { bluetoothSection }
 
             // MARK: Source Names
             if section == .spdif && vm.inputSourceNamesSupported {

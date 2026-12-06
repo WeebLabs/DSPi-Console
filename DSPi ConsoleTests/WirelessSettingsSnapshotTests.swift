@@ -2,8 +2,9 @@
 //  WirelessSettingsSnapshotTests.swift
 //  DSPi ConsoleTests
 //
-//  Renders Settings > Wireless in each adoption state, dark, at the Settings
-//  detail pane size, against an in-process fake RADIO page.  No USB, no network.
+//  Renders Settings > Wireless and the Bluetooth section of Settings > Inputs,
+//  dark, at the Settings detail pane width, against an in-process fake RADIO
+//  page.  No USB, no network.
 //
 
 import XCTest
@@ -293,16 +294,34 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         radio.btConfig = 0x07; radio.btFlags = 0x01 | (connected ? 0x08 : 0); radio.btBonds = bonds
     }
 
+    /// Settings > Inputs with the shared models' Bluetooth section, on the real page.
+    private func renderInputs(_ m: WiFiAdoption, _ s: WirelessSwitches, _ name: String, readOnly: Bool = false) {
+        let vm = AppState.shared.viewModel
+        let supported = vm.inputSourceSupported
+        vm.inputSourceSupported = true
+        defer { vm.inputSourceSupported = supported }
+        let section = BluetoothInputSection(adoption: m, switches: s, readOnly: readOnly)
+        DarkSnapshot.write(HardwareSettingsTab(section: .spdif, bluetoothOverride: section),
+                           name: "inputs_\(name)", size: CGSize(width: pane.width, height: 1500))
+    }
+
     func testPairings() {
         for (bonds, connected) in [(UInt8(0), false), (1, true), (3, false)] {
             pairedRadio(bonds: bonds, connected: connected)
             let m = model()
-            m.refresh(); finish(m)
             let s = switches()
             spin(until: { s.bluetoothLive.bonds == Int(bonds) && s.bluetooth != nil })
             XCTAssertEqual(s.bluetoothLive.bonds, Int(bonds))
-            render(m, s, "pairings_\(bonds)", fullHeight: true)
+            renderInputs(m, s, "bluetooth_pairings_\(bonds)")
         }
+    }
+
+    func testBluetoothHeldElsewhere() {
+        pairedRadio(bonds: 1)
+        radio.btFlags = 0x01 | 0x40
+        let s = switches()
+        spin(until: { s.bluetoothLive.memoryHeldElsewhere })
+        renderInputs(model(), s, "bluetooth_held_elsewhere")
     }
 
     func testForgetPairingsLands() {
@@ -310,19 +329,43 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         let m = model()
         m.refresh(); finish(m)
         let s = switches()
+        s.follow(m)
         spin(until: { s.bluetoothLive.bonds == 3 })
         m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
-        s.refresh()
         spin(until: { s.bluetoothLive.bonds == 0 })
-        XCTAssertEqual(s.bluetoothLive.bonds, 0)
+        XCTAssertEqual(s.bluetoothLive.bonds, 0, "the shared switches re-read without the page asking")
         XCTAssertNotNil(m.snapshot?.ssid, "the network stays")
+        renderInputs(m, s, "bluetooth_pairings_forgotten")
+    }
+
+    /// A reset started on the Wireless page shows on the Inputs page through the shared switches.
+    func testWirelessResetReachesInputsPage() {
+        pairedRadio(bonds: 2)
+        let m = model()
+        m.refresh(); finish(m)
+        let s = switches()
+        s.follow(m)
+        spin(until: { s.bluetooth?.sink == true && s.bluetoothLive.bonds == 2 })
+        m.requestReset(.everything); m.confirmReset(); finish(m)
+        spin(until: { s.bluetooth?.sink == false && s.bluetoothLive.bonds == 0 })
+        XCTAssertEqual(s.bluetooth?.sink, false)
+        XCTAssertEqual(s.bluetoothLive.bonds, 0)
+        renderInputs(m, s, "bluetooth_after_wireless_reset")
     }
 
     func testBluetoothSectionWithSinkOffAndNoPairingsHasNoPairingRow() {
         joinedRadio()
-        let m = model()
-        m.refresh(); finish(m)
-        render(m, switches(), "bluetooth_off_no_pairings", fullHeight: true)
+        let s = switches()
+        spin(until: { s.bluetooth != nil })
+        renderInputs(model(), s, "bluetooth_off_no_pairings")
+    }
+
+    func testBluetoothOverWiFiIsDisabled() {
+        pairedRadio(bonds: 2)
+        let m = model(usb: false)
+        let s = switches(usb: false)
+        spin(until: { s.bluetoothLive.bonds == 2 })
+        renderInputs(m, s, "bluetooth_over_wifi", readOnly: true)
     }
 
     func testResetsOverWiFiAreDisabled() {
@@ -342,7 +385,20 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         spin(until: { s.bluetoothLive.bonds == 2 })
         m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
         XCTAssertEqual(m.state, .failed(.deviceRefused(.vcBusy)))
-        render(m, s, "forget_pairings_busy", fullHeight: true)
+        renderInputs(m, s, "bluetooth_forget_pairings_busy")
+        render(m, s, "forget_pairings_busy_not_shown", fullHeight: true)
+    }
+
+    /// A board without the radio: the Inputs page has no Bluetooth section.
+    func testInputsPageWithoutRadio() {
+        XCTAssertFalse(BluetoothInputSection.isSupported(AppState.shared.viewModel))
+        let vm = AppState.shared.viewModel
+        let supported = vm.inputSourceSupported
+        vm.inputSourceSupported = true
+        defer { vm.inputSourceSupported = supported }
+        // No model publishes here to force a second layout, so give the form longer to fill.
+        DarkSnapshot.write(HardwareSettingsTab(section: .spdif), name: "inputs_no_radio",
+                           size: CGSize(width: pane.width, height: 1500), settle: 1)
     }
 
     func testResetLands() {

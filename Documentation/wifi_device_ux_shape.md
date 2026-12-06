@@ -15,6 +15,7 @@ Dark mode only. Nothing here introduces a new visual world. It extends the incum
 | Inline error line `Label(text, systemImage: "exclamationmark.triangle.fill")` | `NetworkingSettingsView.headerSection` |
 | "Configured over USB only" explanation as a closing caption | `ControlInterfacesSettingsTab` closing section |
 | Page appears only when the device supports it | `SettingsCategory.isAvailable` in `SettingsView` |
+| Bluetooth input section: enable switch with icon and caption, live state row with a dot, header `Label`, footer caption | S/PDIF, I2S and ADAT input sections of `HardwareSettingsTab(section: .spdif)` (Settings > Inputs) |
 | Connection dot, device picker, short orange notices | `ConnectionStatusIndicator` (`Components.swift`) |
 | Route submenu "via USB (Direct)" and the "Reached ..." tooltip | `DevicePickerButton` and `DSPiDevice.routeLabel` (`USBDevice.swift`) |
 
@@ -29,6 +30,7 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 - Sidebar group **System**, after **Control Interfaces** would fit too, but the radio is closer to transport than to hardware. Assumption: put it in **Control**, after Control Interfaces, titled **Wireless**, SF Symbol `wifi`. Open question for the owner.
 - Shown only when the connected build has the RADIO page (`SYS.PAGE_LIST` contains 0x0D). Hidden for every other board, as Control Interfaces is hidden today.
 - Editable only over USB. Over Wi-Fi every control is read-only and a banner says why (state W).
+- Bluetooth audio is an input, so its settings live on Settings > Inputs (section 2.3), not here. The reset below still covers Bluetooth. The sidebar title stays **Wireless**: the page holds the Wi-Fi settings and a reset that clears the whole radio, Bluetooth included. *Updated 2026-12-06.*
 
 ```
 +------------------------------------------------------------------+
@@ -43,11 +45,9 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 |  [key]      Access token     Set on this Mac        [Regenerate]  |
 |  [number]   Port             43715 (default)                      |
 |                                                                   |
-| [bluetooth] Bluetooth Audio                 ( Active )   [ (o) ]  |
-|  [eye]      Discoverable                                [ (o) ]   |
-|  [link]     Connectable                                 [ (o) ]   |
-|  [iphone]   Paired phones    2                       [Forget...]  |
-|                                                [Revert] [Apply]   |
+|  [reset]    Reset Wireless Settings                    [Reset...] |
+|             Removes the network, turns off Wi-Fi control and the  |
+|             Bluetooth input, and forgets every Bluetooth pairing. |
 |                                                                   |
 | Wireless settings change only over USB. Over Wi-Fi this page is   |
 | read-only, so a setting can never cut off the link it travels on. |
@@ -84,6 +84,34 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 - A board known on both links is one row with the existing route submenu: "via USB (Direct)" and "via Wi-Fi". USB is the default route. Picking "via Wi-Fi" while the cable is in is allowed and sticks until the user picks USB again. Open question: the core today always prefers USB; a sticky Wi-Fi choice needs a small core change.
 - The connection dot keeps green and red and adds amber for degraded.
 
+### 2.3 Settings > Inputs: Bluetooth Input
+
+*Added 2026-12-06.* One more input section on the Inputs page, after ADAT Input and before Source Names, laid out as the other inputs: an enable switch with the `power` icon and a caption, then the rows that only matter while it is on.
+
+```
++------------------------------------------------------------------+
+| [radiowaves] Bluetooth Input                                      |
+|  [cable]    Connect over USB to change these settings. (not USB)  |
+|  [power]    Enable Bluetooth Input                     [ (o) ]    |
+|             Lets phones play audio to the device over Bluetooth.  |
+|  [waves]    Status                                    * Active    |
+|  [eye]      Discoverable                               [ (o) ]    |
+|  [link]     Connectable                                [ (o) ]    |
+|  [iphone]   Paired Phones                                         |
+|             2 phones paired     [Forget Bluetooth Pairings...]    |
+|                                              Revert  [Apply]      |
+|  Phones pair with the device as a Bluetooth speaker. These        |
+|  settings change only over USB.                                   |
++------------------------------------------------------------------+
+```
+
+- Shown only when the connected build implements `RADIO.BT_CONFIG`. The Inputs page itself is listed when the device answers the input source probe or implements `RADIO.BT_CONFIG`, so a radio build never loses its Bluetooth settings to a hidden page.
+- Writes go over local USB only. Over Wi-Fi or through a hub the section keeps showing the device's values, every control is disabled with the tooltip "Available over USB only.", and the section opens with the caption "Connect over USB to change these settings."
+- The live state, shown as a pill on the old Wireless page, is a Status row with a coloured dot, as the I2S and ADAT lock rows show theirs.
+- The section and the Wireless page share one `WiFiAdoption` and one `WirelessSwitches` (`AppState`). The switches re-read the Bluetooth state when a pairing or wireless reset ends, whichever page started it.
+- The Forget Bluetooth Pairings confirmation is a modal `NSAlert`, as the I2S clock mode switch on the same page uses.
+- The input source picker does not offer Bluetooth (firmware source 7) yet; the section only configures the sink.
+
 ## 3. States and copy
 
 ### Wireless page
@@ -108,13 +136,24 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Regenerate confirm | Standard `NSAlert` (the one destructive action here) | Title "Replace the access token?" Body "Any other Mac using the current token loses Wi-Fi access to this device until it is set up again over USB." Buttons **Replace** / **Cancel** |
 | Control on, Wi-Fi not joined | Pill **Inactive** | "Inactive until the device joins a network." |
 | Applying | Apply row spinner, as Control Interfaces | "Saving to the device..." |
-| Bluetooth off | Pill **Disabled**, sub-rows hidden | "Lets phones play audio to the device over Bluetooth." |
-| Bluetooth on, other input holds memory | Pill **Inactive** | "Inactive while another wireless input is in use." |
-| Paired phones row | Shown while Bluetooth is on or any pairing is stored; button **Forget Bluetooth Pairings...**, disabled with none stored | "No phones paired", "1 phone paired", "3 phones paired" (", one connected now" while one is) |
-| Forget pairings confirm (WIFI_FORGET scope 2) | Alert | Title "Forget all Bluetooth pairings?" Body "Every paired phone is removed from the device, and a phone connected now is disconnected. Before a phone can pair again, forget the device in that phone's Bluetooth settings." Buttons **Forget Pairings** / **Cancel** |
-| Reset row (WIFI_FORGET scope 1) | Last section before the closing caption, button **Reset...** | "Removes the network, turns off Wi-Fi control and forgets every Bluetooth pairing." |
-| Reset confirm | Alert | Title "Reset wireless settings?" Body names the network, Wi-Fi control, Bluetooth audio, pairings and country, then that this Mac cannot reach the device over Wi-Fi until control is on again and that each phone must forget the device. Buttons **Reset** / **Cancel**. Once the device accepts it, Console drops its token and Wi-Fi record for the device. |
+| Reset row (WIFI_FORGET scope 1) | Last section before the closing caption, button **Reset...** | "Removes the network, turns off Wi-Fi control and the Bluetooth input, and forgets every Bluetooth pairing." |
+| Reset confirm | Alert | Title "Reset wireless settings?" Body names the network, Wi-Fi control, the Bluetooth input, pairings and country, then that this Mac cannot reach the device over Wi-Fi until control is on again and that each phone must forget the device. Buttons **Reset** / **Cancel**. Once the device accepts it, Console drops its token and Wi-Fi record for the device. |
 | Reached over Wi-Fi (state W) | Every control disabled, a banner row at the top | "Connect the device over USB to change wireless settings. Changes made over Wi-Fi could cut off the connection they travel on." |
+
+### Inputs page, Bluetooth Input section
+
+*Updated 2026-12-06: moved here from the Wireless page.*
+
+| State | What shows | Copy |
+|---|---|---|
+| Bluetooth off | Switch off, Status, Discoverable and Connectable rows hidden | "Lets phones play audio to the device over Bluetooth." |
+| Bluetooth on and running | Status row, green dot | **Active** |
+| Bluetooth on, other input holds memory | Status row, orange dot, orange line under the title | **Inactive**, "Inactive while another wireless input is in use." |
+| Paired phones row | Shown while Bluetooth is on or any pairing is stored; button **Forget Bluetooth Pairings...**, disabled with none stored | "No phones paired", "1 phone paired", "3 phones paired" (", one connected now" while one is) |
+| Forget pairings confirm (WIFI_FORGET scope 2) | `NSAlert` | Title "Forget all Bluetooth pairings?" Body "Every paired phone is removed from the device, and a phone connected now is disconnected. Before a phone can pair again, forget the device in that phone's Bluetooth settings." Buttons **Forget Pairings** / **Cancel** |
+| Pairings forgotten | Green line in the section | "Pairings forgotten. Forget the device on each phone before pairing it again." |
+| Edits not yet applied | Apply row | "Unapplied changes", then "Saved to the device" or the refusal in orange |
+| Not on local USB | Caption at the top, every control disabled | "Connect over USB to change these settings." Tooltip "Available over USB only." |
 
 ### Device picker and status row
 
@@ -150,13 +189,13 @@ The two access messages are the strings in `WiFiAccessProblem.userMessage` (`WiF
 
 ## 5. Scope and anti-goals
 
-- In: the Wireless page, the join sheet, the picker glyph and route, dot states, notices, wired-only disabling.
+- In: the Wireless page, the Bluetooth Input section of the Inputs page, the join sheet, the picker glyph and route, dot states, notices, wired-only disabling.
 - Out: AirPlay settings (the registry has `RADIO.AIRPLAY_CONFIG`; a third section later), Wi-Fi scan list, a per-device Wi-Fi diagnostics view (the bench counters in `RADIO.CTRL_STATUS`), multi-device hubs.
 - Never: show or copy the token, keep the password, offer firmware install over Wi-Fi, render light mode.
 
 ## 6. Open decisions for the owner
 
-1. Sidebar placement and title (Control > Wireless assumed).
+1. Sidebar placement and title (Control > Wireless assumed). Bluetooth moved to Settings > Inputs on 2026-12-06 by owner decision; the title stays Wireless.
 2. Whether picking "via Wi-Fi" while USB is plugged in should stick (needs a core change: USB currently always wins).
 3. Forget paired phones: resolved 2026-12-06. `RADIO.WIFI_FORGET` scope 2 clears only the pairings; scope 1 is offered separately as Reset Wireless Settings.
 4. Whether a Wi-Fi scan list belongs in the first version of the join sheet.
