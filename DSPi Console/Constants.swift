@@ -740,7 +740,10 @@ let INPUT_SOURCE_ADAT: Int   = 3
 let INPUT_SOURCE_SPDIF2: Int = 4
 let INPUT_SOURCE_SPDIF3: Int = 5
 let INPUT_SOURCE_SPDIF4: Int = 6
-let INPUT_SOURCE_MAX: Int    = INPUT_SOURCE_SPDIF4
+let INPUT_SOURCE_MAX: Int    = INPUT_SOURCE_SPDIF4   // highest wired source
+// The Bluetooth sink, radio builds only.  It sits past INPUT_SOURCE_MAX so the
+// S/PDIF sources stay contiguous; selectable only while RADIO.BT_CONFIG has it on.
+let INPUT_SOURCE_BLUETOOTH: Int = 7
 
 // S/PDIF input inventory: input 1 is always present; inputs 2/3/4 are optional
 // and disabled by default.  Default RX GPIOs are 5 / 20 / 21 / 22.  This is the

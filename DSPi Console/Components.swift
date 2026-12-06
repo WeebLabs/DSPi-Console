@@ -472,6 +472,8 @@ struct ConnectionStatusIndicator: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(message)
+            } else if let message = refusalNotice.message, refusalNotice.lines > 1 {
+                noticeLabel(message, icon: "exclamationmark.triangle.fill", tint: .orange, lines: refusalNotice.lines)
             } else if let message = refusalNotice.message {
                 // A write the device turned down; the view model re-reads the
                 // device, so the control springs back to what it really holds.

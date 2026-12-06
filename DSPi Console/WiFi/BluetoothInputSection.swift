@@ -15,41 +15,42 @@ struct BluetoothInputSection: View {
     @ObservedObject var switches: WirelessSwitches
     /// True when the device is not on local USB: values show, every write is disabled.
     var readOnly: Bool
+    /// Bluetooth is the selected input source, so the firmware refuses turning it off.
+    var isInputSource = false
 
     /// Radio builds with the Bluetooth sink list RADIO.BT_CONFIG.
     static func isSupported(_ vm: DSPViewModel) -> Bool {
         vm.isDeviceConnected && vm.transport.implements(VC.RADIO.BT_CONFIG, set: false) == true
     }
 
-    /// "No phones paired", "1 phone paired", "3 phones paired".
+    /// "No devices paired", "1 device paired", "3 devices paired".
     static func pairedText(_ bonds: Int) -> String {
         switch bonds {
-        case 0: return "No phones paired"
-        case 1: return "1 phone paired"
-        default: return "\(bonds) phones paired"
+        case 0: return "No devices paired"
+        case 1: return "1 device paired"
+        default: return "\(bonds) devices paired"
         }
     }
 
     static func canForgetPairings(bonds: Int, locked: Bool) -> Bool { bonds > 0 && !locked }
 
-    /// Edits are kept only while the device still holds the value they started from.
-    @State private var edits: (base: WirelessSwitches.Bluetooth, value: WirelessSwitches.Bluetooth)?
+    /// Under the switch while it is held on, and the refused-write line for the same case.
+    static let inputSourceHoldsMessage = "Bluetooth is the input source. Choose another source before turning this input off."
+
     @State private var applyStatus: (message: String, isError: Bool)?
 
     private var locked: Bool { readOnly || adoption.isWorking || switches.busy || adoption.pendingReset != nil }
 
-    private var draft: WirelessSwitches.Bluetooth {
-        guard let stored = switches.bluetooth else { return WirelessSwitches.Bluetooth() }
-        if let edits, edits.base == stored { return edits.value }
-        return stored
-    }
+    private var draft: WirelessSwitches.Bluetooth { switches.bluetoothDraft }
+
+    /// The firmware keeps the sink on while it is the source (RADIO.BT_CONFIG answers VC_ERR_STATE).
+    private var sinkHeld: Bool { isInputSource && switches.bluetooth?.sink == true }
 
     private func binding(_ key: WritableKeyPath<WirelessSwitches.Bluetooth, Bool>) -> Binding<Bool> {
         Binding(get: { draft[keyPath: key] }, set: { on in
-            guard let stored = switches.bluetooth else { return }
             var value = draft
             value[keyPath: key] = on
-            edits = value == stored ? nil : (stored, value)
+            switches.editBluetooth(value)
             applyStatus = nil
         })
     }
@@ -57,7 +58,7 @@ struct BluetoothInputSection: View {
     var body: some View {
         let stored = switches.bluetooth
         let live = switches.bluetoothLive
-        let dirty = stored != nil && draft != stored
+        let dirty = switches.bluetoothDirty
         Section {
             if readOnly { WiredOnlyCaption() }
 
@@ -70,23 +71,28 @@ struct BluetoothInputSection: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Enable Bluetooth Input")
                             .font(.body)
-                        Text("Lets phones play audio to the device over Bluetooth.")
+                        Text("Lets Bluetooth devices play audio to this DSPi. Turn it on, then choose Bluetooth as the input source.")
                             .font(.caption)
                             .foregroundColor(.secondary)
+                        if sinkHeld {
+                            Label(Self.inputSourceHoldsMessage, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundColor(.orange)
+                        }
                     }
                 }
             }
             .toggleStyle(.switch)
             .padding(.vertical, 4)
-            .disabled(locked || stored == nil)
-            .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
+            .disabled(locked || stored == nil || (sinkHeld && draft.sink))
+            .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : (sinkHeld ? Self.inputSourceHoldsMessage : ""))
 
             if stored?.sink == true { statusRow(live) }
 
             if draft.sink {
                 Toggle(isOn: binding(\.discoverable)) {
                     RadioRows.settingLabel(title: "Discoverable", icon: "eye") {
-                        RadioRows.detailText("Phones nearby can find the device to pair.")
+                        RadioRows.detailText("Devices nearby can find this DSPi to pair.")
                     }
                 }
                 .toggleStyle(.switch)
@@ -95,7 +101,7 @@ struct BluetoothInputSection: View {
 
                 Toggle(isOn: binding(\.connectable)) {
                     RadioRows.settingLabel(title: "Connectable", icon: "link") {
-                        RadioRows.detailText("Paired phones can connect.")
+                        RadioRows.detailText("Paired devices can connect.")
                     }
                 }
                 .toggleStyle(.switch)
@@ -105,8 +111,8 @@ struct BluetoothInputSection: View {
 
             // Pairings outlive the sink switch, so the row stays while any are stored.
             if draft.sink || live.bonds > 0 {
-                RadioRows.settingRow(title: "Paired Phones", icon: "iphone") {
-                    RadioRows.detailText(Self.pairedText(live.bonds) + (live.phoneConnected ? ", one connected now" : ""))
+                RadioRows.settingRow(title: "Paired Devices", icon: "iphone") {
+                    RadioRows.detailText(Self.pairedText(live.bonds) + (live.deviceConnected ? ", one connected now" : ""))
                 } control: {
                     HStack(spacing: 8) {
                         if adoption.state == .forgettingPairings { ProgressView().controlSize(.small) }
@@ -121,7 +127,7 @@ struct BluetoothInputSection: View {
                 RadioRows.errorRow(line)
             }
             if adoption.lastReset == .bluetoothPairings, case .ready = adoption.state {
-                RadioRows.statusLine("Pairings forgotten. Forget the device on each phone before pairing it again.",
+                RadioRows.statusLine("Pairings forgotten. On each device, forget this DSPi before pairing it again.",
                                      isError: false)
             }
 
@@ -129,16 +135,25 @@ struct BluetoothInputSection: View {
         } header: {
             Label("Bluetooth Input", systemImage: "dot.radiowaves.left.and.right")
         } footer: {
-            Text("Phones pair with the device as a Bluetooth speaker. These settings change only over USB.")
+            Text("Devices pair with this DSPi as a Bluetooth speaker. These settings change only over USB.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
         }
     }
 
-    /// Live state from BT_AUDIO_STATUS, laid out as the ADAT and I2S lock rows.
+    /// The pill as the ADAT and I2S lock rows show it; while Bluetooth is the source, its playout.
+    static func statusPill(_ live: WirelessSwitches.BluetoothLive) -> (word: String, color: Color, detail: String?) {
+        if live.isInputSource {
+            guard live.playing else { return ("Waiting", .yellow, "Input source, no audio yet") }
+            let rate = live.rateHz > 0 ? String(format: ", %.1f kHz", Double(live.rateHz) / 1000) : ""
+            return ("Playing", .green, "Input source" + rate)
+        }
+        let (word, color) = WirelessSettingsView.pill(live: live.on && !live.memoryHeldElsewhere, configEnabled: true)
+        return (word, color, nil)
+    }
+
     private func statusRow(_ live: WirelessSwitches.BluetoothLive) -> some View {
-        let active = live.on && !live.memoryHeldElsewhere
-        let (word, color) = WirelessSettingsView.pill(live: active, configEnabled: true)
+        let pill = Self.statusPill(live)
         return HStack {
             Image(systemName: "dot.radiowaves.left.and.right")
                 .font(.system(size: 12))
@@ -147,18 +162,21 @@ struct BluetoothInputSection: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("Status")
                     .font(.body)
-                if live.memoryHeldElsewhere {
-                    Text("Inactive while another wireless input is in use.")
+                if let detail = pill.detail {
+                    RadioRows.detailText(detail)
+                } else if live.memoryHeldElsewhere {
+                    Text("Inactive while the current input source or AirPlay needs its memory. Choosing Bluetooth as the source starts it.")
                         .font(.caption2)
                         .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer()
             HStack(spacing: 4) {
                 Circle()
-                    .fill(color)
+                    .fill(pill.color)
                     .frame(width: 6, height: 6)
-                Text(word)
+                Text(pill.word)
                     .font(.body)
                     .foregroundColor(.secondary)
             }
@@ -175,7 +193,7 @@ struct BluetoothInputSection: View {
             Spacer(minLength: 8)
             if switches.busy { ProgressView().controlSize(.small) }
             Button("Revert") {
-                edits = nil
+                switches.revertBluetooth()
                 applyStatus = nil
             }
             .buttonStyle(.plain)
@@ -187,7 +205,7 @@ struct BluetoothInputSection: View {
                     applyStatus = switches.bluetoothError.map { ($0, true) } ?? ("Saved to the device", false)
                 }
             }
-            .disabled(!dirty || locked)
+            .disabled(!dirty || locked || (sinkHeld && !draft.sink))
             .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
         }
     }

@@ -93,14 +93,15 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | [radiowaves] Bluetooth Input                                      |
 |  [cable]    Connect over USB to change these settings. (not USB)  |
 |  [power]    Enable Bluetooth Input                     [ (o) ]    |
-|             Lets phones play audio to the device over Bluetooth.  |
+|             Lets Bluetooth devices play audio to this DSPi.       |
+|             Turn it on, then choose Bluetooth as the input source.|
 |  [waves]    Status                                    * Active    |
 |  [eye]      Discoverable                               [ (o) ]    |
 |  [link]     Connectable                                [ (o) ]    |
-|  [iphone]   Paired Phones                                         |
-|             2 phones paired     [Forget Bluetooth Pairings...]    |
+|  [iphone]   Paired Devices                                        |
+|             2 devices paired    [Forget Bluetooth Pairings...]    |
 |                                              Revert  [Apply]      |
-|  Phones pair with the device as a Bluetooth speaker. These        |
+|  Devices pair with this DSPi as a Bluetooth speaker. These        |
 |  settings change only over USB.                                   |
 +------------------------------------------------------------------+
 ```
@@ -110,7 +111,9 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 - The live state, shown as a pill on the old Wireless page, is a Status row with a coloured dot, as the I2S and ADAT lock rows show theirs.
 - The section and the Wireless page share one `WiFiAdoption` and one `WirelessSwitches` (`AppState`). The switches re-read the Bluetooth state when a pairing or wireless reset ends, whichever page started it.
 - The Forget Bluetooth Pairings confirmation is a modal `NSAlert`, as the I2S clock mode switch on the same page uses.
-- The input source picker does not offer Bluetooth (firmware source 7) yet; the section only configures the sink.
+- *Updated 2026-12-06.* Bluetooth is input source 7. It is listed wherever the other sources are (sidebar Source picker, Source Names, the Statistics window's active source, preset apply) on boards that answer `RADIO.BT_CONFIG`, and the picker offers it only while the sink switch is on, as it offers a wired source only while its input block is on. Bluetooth is stereo, so the input strips follow the two-channel layout.
+- Copy calls the unit "this DSPi" wherever it meets the Bluetooth devices that pair with it, so "device" always means the phone, tablet or computer.
+- Unapplied edits live in the shared `WirelessSwitches`, not the view. A refresh never drops them; a confirmed pairing or wireless reset that the device carried out, a device switch or a reconnect does, and so does a refresh that finds the device already holds them.
 
 ## 3. States and copy
 
@@ -137,7 +140,7 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Control on, Wi-Fi not joined | Pill **Inactive** | "Inactive until the device joins a network." |
 | Applying | Apply row spinner, as Control Interfaces | "Saving to the device..." |
 | Reset row (WIFI_FORGET scope 1) | Last section before the closing caption, button **Reset...** | "Removes the network, turns off Wi-Fi control and the Bluetooth input, and forgets every Bluetooth pairing." |
-| Reset confirm | Alert | Title "Reset wireless settings?" Body names the network, Wi-Fi control, the Bluetooth input, pairings and country, then that this Mac cannot reach the device over Wi-Fi until control is on again and that each phone must forget the device. Buttons **Reset** / **Cancel**. Once the device accepts it, Console drops its token and Wi-Fi record for the device. |
+| Reset confirm | Alert | Title "Reset wireless settings?" Body names the network, Wi-Fi control, the Bluetooth input, pairings and country, then that this Mac cannot reach the device over Wi-Fi until control is on again and that each Bluetooth device must forget this DSPi. Buttons **Reset** / **Cancel**. Once the device accepts it, Console drops its token and Wi-Fi record for the device. |
 | Reached over Wi-Fi (state W) | Every control disabled, a banner row at the top | "Connect the device over USB to change wireless settings. Changes made over Wi-Fi could cut off the connection they travel on." |
 
 ### Inputs page, Bluetooth Input section
@@ -146,12 +149,15 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 
 | State | What shows | Copy |
 |---|---|---|
-| Bluetooth off | Switch off, Status, Discoverable and Connectable rows hidden | "Lets phones play audio to the device over Bluetooth." |
+| Bluetooth off | Switch off, Status, Discoverable and Connectable rows hidden | "Lets Bluetooth devices play audio to this DSPi. Turn it on, then choose Bluetooth as the input source." |
 | Bluetooth on and running | Status row, green dot | **Active** |
-| Bluetooth on, other input holds memory | Status row, orange dot, orange line under the title | **Inactive**, "Inactive while another wireless input is in use." |
-| Paired phones row | Shown while Bluetooth is on or any pairing is stored; button **Forget Bluetooth Pairings...**, disabled with none stored | "No phones paired", "1 phone paired", "3 phones paired" (", one connected now" while one is) |
-| Forget pairings confirm (WIFI_FORGET scope 2) | `NSAlert` | Title "Forget all Bluetooth pairings?" Body "Every paired phone is removed from the device, and a phone connected now is disconnected. Before a phone can pair again, forget the device in that phone's Bluetooth settings." Buttons **Forget Pairings** / **Cancel** |
-| Pairings forgotten | Green line in the section | "Pairings forgotten. Forget the device on each phone before pairing it again." |
+| Bluetooth on, other input holds memory | Status row, orange dot, orange line under the title | **Inactive**, "Inactive while the current input source or AirPlay needs its memory. Choosing Bluetooth as the source starts it." |
+| Bluetooth is the input source | Status row with the playout from `BT_AUDIO_STATUS` byte 169 and the rate at 228 | **Playing**, green, "Input source, 44.1 kHz"; **Waiting**, yellow, "Input source, no audio yet" |
+| Turning it off while it is the source | Switch disabled, orange line under its caption, Apply disabled if the edit was made before the switch | "Bluetooth is the input source. Choose another source before turning this input off." The same text if the device refuses the write (`VC_ERR_STATE`). |
+| Bluetooth picked as source while its input is off | Status row notice (the picker only offers it while on, so this follows another console or a reset) | "Bluetooth input is off. Turn it on in Settings > Inputs." on up to two lines, so the recovery step is not truncated |
+| Paired Devices row | Shown while Bluetooth is on or any pairing is stored; button **Forget Bluetooth Pairings...**, disabled with none stored | "No devices paired", "1 device paired", "3 devices paired" (", one connected now" while one is) |
+| Forget pairings confirm (WIFI_FORGET scope 2) | `NSAlert` | Title "Forget all Bluetooth pairings?" Body "Every paired device is removed from this DSPi, and a device connected now is disconnected. Before a device can pair again, forget this DSPi in that device's Bluetooth settings." Buttons **Forget Pairings** / **Cancel** |
+| Pairings forgotten | Green line in the section | "Pairings forgotten. On each device, forget this DSPi before pairing it again." |
 | Edits not yet applied | Apply row | "Unapplied changes", then "Saved to the device" or the refusal in orange |
 | Not on local USB | Caption at the top, every control disabled | "Connect over USB to change these settings." Tooltip "Available over USB only." |
 
@@ -197,7 +203,7 @@ The two access messages are the strings in `WiFiAccessProblem.userMessage` (`WiF
 
 1. Sidebar placement and title (Control > Wireless assumed). Bluetooth moved to Settings > Inputs on 2026-12-06 by owner decision; the title stays Wireless.
 2. Whether picking "via Wi-Fi" while USB is plugged in should stick (needs a core change: USB currently always wins).
-3. Forget paired phones: resolved 2026-12-06. `RADIO.WIFI_FORGET` scope 2 clears only the pairings; scope 1 is offered separately as Reset Wireless Settings.
+3. Forget paired devices: resolved 2026-12-06. `RADIO.WIFI_FORGET` scope 2 clears only the pairings; scope 1 is offered separately as Reset Wireless Settings.
 4. Whether a Wi-Fi scan list belongs in the first version of the join sheet.
 5. Signal word thresholds (good / fair / weak).
 6. Whether informational notices may share the orange notice slot in a neutral colour.

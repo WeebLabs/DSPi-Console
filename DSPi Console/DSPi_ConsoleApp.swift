@@ -78,8 +78,15 @@ class AppState: ObservableObject {
     lazy var wirelessSwitches: WirelessSwitches = {
         let switches = WirelessSwitches(transport: transport, canWrite: WirelessSettingsTab.isLocalUSB)
         switches.follow(wifiAdoption)
+        // The source picker offers Bluetooth only while its stored switch is on.
+        bluetoothSourceSync = switches.$bluetooth.compactMap { $0?.sink }
+            .sink { [weak self] on in
+                guard let vm = self?.viewModel, vm.bluetoothInputEnabled != on else { return }
+                vm.bluetoothInputEnabled = on
+            }
         return switches
     }()
+    private var bluetoothSourceSync: AnyCancellable?
 
     /// The path to the selected device, for the status row and for disabling
     /// wired-only controls.  Fed by the transports.
@@ -8261,6 +8268,7 @@ private struct InputSourceNameRow: View {
         case INPUT_SOURCE_USB:  return "laptopcomputer"
         case INPUT_SOURCE_I2S:  return "waveform.path"
         case INPUT_SOURCE_ADAT: return "fibrechannel"
+        case INPUT_SOURCE_BLUETOOTH: return "dot.radiowaves.left.and.right"
         default:                return "arrow.down.to.line"
         }
     }
@@ -8270,6 +8278,7 @@ private struct InputSourceNameRow: View {
         switch source {
         case INPUT_SOURCE_USB:  return "Audio from the computer"
         case INPUT_SOURCE_I2S:  return "External I2S device"
+        case INPUT_SOURCE_BLUETOOTH: return "From paired devices"
         case INPUT_SOURCE_ADAT:
             // 0xFF is the firmware's "no pin assigned" sentinel, not a GPIO.
             return vm.adatInputPin == ADAT_INPUT_PIN_UNSET
@@ -8303,7 +8312,8 @@ struct HardwareSettingsTab: View {
         guard BluetoothInputSection.isSupported(vm) else { return nil }
         return BluetoothInputSection(adoption: AppState.shared.wifiAdoption,
                                      switches: AppState.shared.wirelessSwitches,
-                                     readOnly: !WirelessSettingsTab.isLocalUSB())
+                                     readOnly: !WirelessSettingsTab.isLocalUSB(),
+                                     isInputSource: vm.inputSource == INPUT_SOURCE_BLUETOOTH)
     }
 
     @ObservedObject private var vm = AppState.shared.viewModel
@@ -8799,7 +8809,12 @@ struct HardwareSettingsTab: View {
             if bluetoothDevice != nil { AppState.shared.wirelessSwitches.refresh() }
         }
         .onChange(of: bluetoothDevice) { _, device in
-            if device != nil { AppState.shared.wirelessSwitches.refresh() }
+            if device != nil { AppState.shared.wirelessSwitches.refresh(discardingEdits: true) }
+        }
+        // The playout status reads differently once Bluetooth is or stops being the source.
+        .onChange(of: vm.inputSource) { old, new in
+            guard bluetoothDevice != nil, old == INPUT_SOURCE_BLUETOOTH || new == INPUT_SOURCE_BLUETOOTH else { return }
+            AppState.shared.wirelessSwitches.refresh()
         }
     }
 

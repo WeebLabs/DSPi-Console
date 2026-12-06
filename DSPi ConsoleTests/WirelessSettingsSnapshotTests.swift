@@ -28,6 +28,11 @@ private final class SnapshotRadio: DeviceTransport {
     var btConfig: UInt8 = 0
     var btFlags: UInt8 = 0
     var btBonds: UInt8 = 0
+    /// BT_AUDIO_STATUS from 168: Bluetooth is the input source, playing at `btRate`.
+    var btSelected = false, btPlaying = false
+    var btRate: UInt32 = 0
+    /// As the firmware: the sink cannot go off while Bluetooth is the source.
+    var btIsSource = false
     /// Statuses for the next WIFI_FORGET SETs, in order, instead of applying one.
     var forgetScript: [LinkStatus] = []
     private var staged: [UInt8] = []
@@ -87,6 +92,10 @@ private final class SnapshotRadio: DeviceTransport {
             out[0] = btConfig
         case VC.RADIO.BT_AUDIO_STATUS.id:
             out[0] = btFlags; out[25] = btBonds
+            if btSelected, out.count >= 232 {
+                out[169] = 0x01 | (btPlaying ? 0x02 : 0)
+                for i in 0..<4 { out[228 + i] = UInt8(truncatingIfNeeded: btRate >> (8 * i)) }
+            }
         default:
             break
         }
@@ -103,6 +112,9 @@ private final class SnapshotRadio: DeviceTransport {
         case VC.RADIO.WIFI_COMMIT.id: ssid = staged; state = 2; reason = 0; commitPolls = 1
         case VC.RADIO.CTRL_TOKEN.id: deviceToken = !b.allSatisfy { $0 == 0 }
         case VC.RADIO.CTRL_CONFIG.id: ctrlBits = b[0]
+        case VC.RADIO.BT_CONFIG.id:
+            if btIsSource && b[0] & 0x01 == 0 { lock.unlock(); completion(.vcState); return }
+            btConfig = b[0]
         case VC.RADIO.WIFI_FORGET.id:
             if !forgetScript.isEmpty {
                 let st = forgetScript.removeFirst()
@@ -295,12 +307,13 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
     }
 
     /// Settings > Inputs with the shared models' Bluetooth section, on the real page.
-    private func renderInputs(_ m: WiFiAdoption, _ s: WirelessSwitches, _ name: String, readOnly: Bool = false) {
+    private func renderInputs(_ m: WiFiAdoption, _ s: WirelessSwitches, _ name: String, readOnly: Bool = false,
+                              isInputSource: Bool = false) {
         let vm = AppState.shared.viewModel
         let supported = vm.inputSourceSupported
         vm.inputSourceSupported = true
         defer { vm.inputSourceSupported = supported }
-        let section = BluetoothInputSection(adoption: m, switches: s, readOnly: readOnly)
+        let section = BluetoothInputSection(adoption: m, switches: s, readOnly: readOnly, isInputSource: isInputSource)
         DarkSnapshot.write(HardwareSettingsTab(section: .spdif, bluetoothOverride: section),
                            name: "inputs_\(name)", size: CGSize(width: pane.width, height: 1500))
     }
@@ -351,6 +364,128 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         XCTAssertEqual(s.bluetooth?.sink, false)
         XCTAssertEqual(s.bluetoothLive.bonds, 0)
         renderInputs(m, s, "bluetooth_after_wireless_reset")
+    }
+
+    // MARK: Unapplied edits
+
+    private func editedSwitches(_ change: (inout WirelessSwitches.Bluetooth) -> Void) -> (WirelessSwitches, WirelessSwitches.Bluetooth) {
+        let s = switches()
+        spin(until: { s.bluetooth != nil })
+        var edit = s.bluetoothDraft
+        change(&edit)
+        s.editBluetooth(edit)
+        XCTAssertTrue(s.bluetoothDirty)
+        return (s, edit)
+    }
+
+    /// The stored value changing underneath (another console, the page re-appearing) keeps the edits.
+    func testRefreshKeepsUnappliedEdits() {
+        pairedRadio(bonds: 1)
+        let (s, edit) = editedSwitches { $0.discoverable = false }
+        radio.btConfig = 0x03   // connectable went off elsewhere; the edit turned discoverable off
+        s.refresh()
+        spin(until: { s.bluetooth?.raw == 0x03 })
+        XCTAssertEqual(s.bluetooth?.raw, 0x03)
+        XCTAssertEqual(s.bluetoothDraft, edit, "a refresh never discards dirty edits")
+        XCTAssertTrue(s.bluetoothDirty)
+        renderInputs(model(), s, "bluetooth_edits_kept")
+    }
+
+    func testEditsTheDeviceAlreadyHoldsAreNotDirty() {
+        pairedRadio(bonds: 1)
+        let (s, edit) = editedSwitches { $0.connectable = false }
+        radio.btConfig = edit.raw
+        s.refresh()
+        spin(until: { s.bluetoothEdits == nil })
+        XCTAssertFalse(s.bluetoothDirty)
+        XCTAssertEqual(s.bluetoothDraft, edit)
+    }
+
+    func testAnotherConnectionDropsEdits() {
+        pairedRadio(bonds: 1)
+        let (s, _) = editedSwitches { $0.discoverable = false }
+        radio.generation = 2
+        s.refresh()
+        spin(until: { s.bluetoothEdits == nil })
+        XCTAssertNil(s.bluetoothEdits)
+    }
+
+    func testConfirmedPairingResetReplacesEdits() {
+        pairedRadio(bonds: 2)
+        let m = model()
+        m.refresh(); finish(m)
+        let (s, _) = editedSwitches { $0.connectable = false }
+        s.follow(m)
+        m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
+        spin(until: { s.bluetoothLive.bonds == 0 && s.bluetoothEdits == nil })
+        XCTAssertNil(s.bluetoothEdits)
+        XCTAssertEqual(s.bluetoothDraft.raw, 0x07, "the device's state shows")
+    }
+
+    func testConfirmedWirelessResetReplacesEdits() {
+        pairedRadio(bonds: 2)
+        let m = model()
+        m.refresh(); finish(m)
+        let (s, _) = editedSwitches { $0.discoverable = false }
+        s.follow(m)
+        m.requestReset(.everything); m.confirmReset(); finish(m)
+        spin(until: { s.bluetooth?.sink == false && s.bluetoothEdits == nil })
+        XCTAssertNil(s.bluetoothEdits)
+        XCTAssertEqual(s.bluetoothDraft.sink, false)
+    }
+
+    func testRefusedResetKeepsEdits() {
+        pairedRadio(bonds: 2)
+        radio.forgetScript = Array(repeating: .vcBusy, count: 500)
+        let m = model()
+        m.refresh(); finish(m)
+        let (s, edit) = editedSwitches { $0.discoverable = false }
+        s.follow(m)
+        m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
+        XCTAssertEqual(m.state, .failed(.deviceRefused(.vcBusy)))
+        spin(until: { false }, timeout: 0.3)
+        XCTAssertEqual(s.bluetoothDraft, edit)
+        XCTAssertTrue(s.bluetoothDirty)
+    }
+
+    // MARK: Bluetooth as the input source
+
+    func testPlayoutStatusParsed() {
+        pairedRadio(bonds: 1, connected: true)
+        radio.btSelected = true; radio.btPlaying = true; radio.btRate = 44100
+        let s = switches()
+        spin(until: { s.bluetoothLive.isInputSource })
+        XCTAssertTrue(s.bluetoothLive.playing)
+        XCTAssertEqual(s.bluetoothLive.rateHz, 44100)
+        XCTAssertEqual(BluetoothInputSection.statusPill(s.bluetoothLive).word, "Playing")
+        XCTAssertEqual(BluetoothInputSection.statusPill(s.bluetoothLive).detail, "Input source, 44.1 kHz")
+        var waiting = s.bluetoothLive
+        waiting.playing = false
+        XCTAssertEqual(BluetoothInputSection.statusPill(waiting).word, "Waiting")
+    }
+
+    /// The switch is held on while Bluetooth is the source, with the reason under it.
+    func testSinkHeldWhileItIsTheSource() {
+        pairedRadio(bonds: 1, connected: true)
+        radio.btSelected = true; radio.btPlaying = true; radio.btRate = 44100; radio.btIsSource = true
+        let s = switches()
+        spin(until: { s.bluetoothLive.isInputSource })
+        renderInputs(model(), s, "bluetooth_is_source", isInputSource: true)
+    }
+
+    /// A turn-off the device refuses because Bluetooth became the source in between.
+    func testTurnOffRefusedWhileSource() {
+        pairedRadio(bonds: 1)
+        radio.btIsSource = true
+        let s = switches()
+        spin(until: { s.bluetooth != nil })
+        var off = s.bluetoothDraft
+        off.sink = false
+        var done = false
+        s.setBluetooth(off) { done = true }
+        spin(until: { done })
+        XCTAssertEqual(s.bluetoothError, BluetoothInputSection.inputSourceHoldsMessage)
+        XCTAssertEqual(radio.btConfig, 0x07)
     }
 
     func testBluetoothSectionWithSinkOffAndNoPairingsHasNoPairingRow() {

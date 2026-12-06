@@ -31,16 +31,49 @@ final class WirelessSwitches: ObservableObject {
         var raw: UInt8 { (sink ? 1 : 0) | (discoverable ? 2 : 0) | (connectable ? 4 : 0) }
     }
 
-    /// From RADIO.BT_AUDIO_STATUS byte 0 and the bond count at byte 25.
+    /// From RADIO.BT_AUDIO_STATUS: byte 0, the bond count at 25, and from 168
+    /// the playout, which is zero unless Bluetooth is the input source.
     struct BluetoothLive: Equatable {
         var on = false
-        var phoneConnected = false
+        var deviceConnected = false
         var memoryHeldElsewhere = false
         var bonds = 0
+        var isInputSource = false
+        var playing = false
+        var rateHz = 0
+
+        init() {}
+
+        init(on: Bool, deviceConnected: Bool = false, memoryHeldElsewhere: Bool = false, bonds: Int = 0,
+             isInputSource: Bool = false, playing: Bool = false, rateHz: Int = 0) {
+            self.on = on
+            self.deviceConnected = deviceConnected
+            self.memoryHeldElsewhere = memoryHeldElsewhere
+            self.bonds = bonds
+            self.isInputSource = isInputSource
+            self.playing = playing
+            self.rateHz = rateHz
+        }
+
+        init?(status d: Data) {
+            guard d.count > 25 else { return nil }
+            let b = [UInt8](d)
+            self.init(on: b[0] & 0x01 != 0, deviceConnected: b[0] & 0x08 != 0,
+                      memoryHeldElsewhere: b[0] & 0x40 != 0, bonds: Int(b[25]))
+            if b.count >= 232 {
+                isInputSource = b[169] & 0x01 != 0
+                playing = b[169] & 0x02 != 0
+                rateHz = Int(b[228]) | Int(b[229]) << 8 | Int(b[230]) << 16 | Int(b[231]) << 24
+            }
+        }
     }
 
     @Published private(set) var bluetooth: Bluetooth?
     @Published private(set) var bluetoothLive = BluetoothLive()
+    /// Unapplied Bluetooth edits.  A refresh keeps them; only a confirmed
+    /// pairing or wireless reset, or another device, replaces them.
+    @Published private(set) var bluetoothEdits: Bluetooth?
+    private var editsGeneration: UInt64 = 0
     @Published private(set) var busy = false
     /// Split by switch, so each page shows only its own write's failure.
     @Published private(set) var wifiError: String?
@@ -56,28 +89,43 @@ final class WirelessSwitches: ObservableObject {
         self.canWrite = canWrite
     }
 
-    /// Re-reads after a pairing or wireless reset ends, whichever page started it.
+    /// Re-reads after a pairing or wireless reset ends, whichever page started
+    /// it.  Both run only once the user confirmed, so the device's new state
+    /// replaces unapplied edits unless the device refused the reset.
     func follow(_ adoption: WiFiAdoption) {
         var previous = adoption.state
         resetWatch = adoption.$state.sink { [weak self] new in
             defer { previous = new }
             guard previous != new, previous == .forgettingPairings || previous == .resettingWireless else { return }
-            self?.refresh()
+            if case .failed = new { self?.refresh() } else { self?.refresh(discardingEdits: true) }
         }
     }
 
-    func refresh() {
+    /// What the Bluetooth controls show: the edits, else the stored config.
+    var bluetoothDraft: Bluetooth { bluetoothEdits ?? bluetooth ?? Bluetooth() }
+    var bluetoothDirty: Bool { bluetooth != nil && bluetoothEdits != nil }
+
+    func editBluetooth(_ value: Bluetooth) {
+        guard let stored = bluetooth else { return }
+        bluetoothEdits = value == stored ? nil : value
+        editsGeneration = transport.generation
+    }
+
+    func revertBluetooth() { bluetoothEdits = nil }
+
+    func refresh(discardingEdits: Bool = false) {
         queue.async { [self] in
+            let generation = transport.generation
             let config = transport.getData(VC.RADIO.BT_CONFIG, length: 4).flatMap { $0.first }.map(Bluetooth.init(raw:))
-            var live = BluetoothLive()
-            if let d = transport.getData(VC.RADIO.BT_AUDIO_STATUS, length: 256), d.count > 25 {
-                let b = [UInt8](d)
-                live = BluetoothLive(on: b[0] & 0x01 != 0, phoneConnected: b[0] & 0x08 != 0,
-                                     memoryHeldElsewhere: b[0] & 0x40 != 0, bonds: Int(b[25]))
-            }
+            let live = transport.getData(VC.RADIO.BT_AUDIO_STATUS, length: 256).flatMap(BluetoothLive.init(status:))
             DispatchQueue.main.async {
                 self.bluetooth = config
-                self.bluetoothLive = live
+                self.bluetoothLive = live ?? BluetoothLive()
+                // Edits made for another connection, or now matching the device, are no edits.
+                if discardingEdits || config == nil || self.editsGeneration != generation
+                    || self.bluetoothEdits == config {
+                    self.bluetoothEdits = nil
+                }
             }
         }
     }
@@ -87,11 +135,15 @@ final class WirelessSwitches: ObservableObject {
     }
 
     func setBluetooth(_ config: Bluetooth, then done: @escaping () -> Void) {
-        write(VC.RADIO.BT_CONFIG, Data([config.raw]), error: \.bluetoothError, then: { [self] in refresh(); done() })
+        write(VC.RADIO.BT_CONFIG, Data([config.raw]), error: \.bluetoothError,
+              refusal: { config.sink ? nil : ($0 == .vcState ? BluetoothInputSection.inputSourceHoldsMessage : nil) },
+              then: { [self] in refresh(); done() })
     }
 
+    /// `refusal` words a refusal this write expects; nil falls back to the generic text.
     private func write(_ command: VendorCommand, _ data: Data,
                        error: ReferenceWritableKeyPath<WirelessSwitches, String?>,
+                       refusal: @escaping (LinkStatus) -> String? = { _ in nil },
                        then done: @escaping () -> Void) {
         guard !busy, canWrite() else { return }
         busy = true
@@ -101,7 +153,7 @@ final class WirelessSwitches: ObservableObject {
             DispatchQueue.main.async {
                 self.busy = false
                 if status != .ok {
-                    self[keyPath: error] = WiFiAdoptionError.deviceRefused(status).userMessage
+                    self[keyPath: error] = refusal(status) ?? WiFiAdoptionError.deviceRefused(status).userMessage
                 }
                 done()
             }
@@ -169,12 +221,12 @@ struct WirelessSettingsView: View {
         case .bluetoothPairings:
             return Confirmation(
                 title: "Forget all Bluetooth pairings?",
-                message: "Every paired phone is removed from the device, and a phone connected now is disconnected. Before a phone can pair again, forget the device in that phone's Bluetooth settings.",
+                message: "Every paired device is removed from this DSPi, and a device connected now is disconnected. Before a device can pair again, forget this DSPi in that device's Bluetooth settings.",
                 action: "Forget Pairings")
         case .everything:
             return Confirmation(
                 title: "Reset wireless settings?",
-                message: "This removes the stored Wi-Fi network, turns off Wi-Fi control and the Bluetooth input, forgets every Bluetooth pairing and sets the country back to automatic.\n\nThis Mac can no longer reach the device over Wi-Fi until Wi-Fi control is turned on again over USB. Each phone must also forget the device in its own Bluetooth settings before it can pair again.",
+                message: "This removes the stored Wi-Fi network, turns off Wi-Fi control and the Bluetooth input, forgets every Bluetooth pairing and sets the country back to automatic.\n\nThis Mac can no longer reach this DSPi over Wi-Fi until Wi-Fi control is turned on again over USB. Each Bluetooth device must also forget this DSPi in its own Bluetooth settings before it can pair again.",
                 action: "Reset")
         }
     }

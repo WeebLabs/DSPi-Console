@@ -746,33 +746,7 @@ struct ContentView: View {
 
                         // Input Source Picker (hidden if firmware doesn't support it)
                         if vm.inputSourceSupported {
-                            HStack {
-                                Text("Source").font(.caption2).foregroundColor(.secondary)
-                                Spacer()
-                                BorderlessPopUpButton(
-                                    items: vm.inputSourceOptions,
-                                    titleForItem: { vm.inputSourceTitle($0) },
-                                    selection: Binding(
-                                        get: { vm.inputSource },
-                                        set: { source in
-                                            guard source != vm.inputSource else { return }
-                                            vm.setInputSource(source)
-                                        }
-                                    ),
-                                    contextMenu: { sourceContextMenu() }
-                                )
-                                .frame(minWidth: 80)
-                                .overlay(alignment: .trailing) {
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 8, weight: .bold))
-                                        .foregroundColor(.secondary)
-                                        .padding(.trailing, 4)
-                                        .allowsHitTesting(false)
-                                }
-                                .fixedSize()
-                                .opacity(vm.isDeviceConnected ? 1.0 : 0.4)
-                                .allowsHitTesting(vm.isDeviceConnected)
-                            }
+                            InputSourcePicker(vm: vm, contextMenu: { sourceContextMenu() })
                         }
 
                         // Volume control — always drives the firmware's
@@ -1132,6 +1106,43 @@ enum OutputChannelTab: Hashable {
 fileprivate func availableCrossoverTypes(vm: DSPViewModel) -> [FilterType] {
     // FLAT is included so the user can disarm a band by picking "Off".
     [.flat] + FilterType.allCases.filter { $0.isCrossover }
+}
+
+/// The sidebar Source row.  Lists the sources the device would accept now
+/// (`inputSourceOptions`), so a source whose input is off is never offered.
+struct InputSourcePicker: View {
+    @ObservedObject var vm: DSPViewModel
+    var contextMenu: () -> NSMenu? = { nil }
+
+    var body: some View {
+        HStack {
+            Text("Source").font(.caption2).foregroundColor(.secondary)
+            Spacer()
+            BorderlessPopUpButton(
+                items: vm.inputSourceOptions,
+                titleForItem: { vm.inputSourceTitle($0) },
+                selection: Binding(
+                    get: { vm.inputSource },
+                    set: { source in
+                        guard source != vm.inputSource else { return }
+                        vm.setInputSource(source)
+                    }
+                ),
+                contextMenu: contextMenu
+            )
+            .frame(minWidth: 80)
+            .overlay(alignment: .trailing) {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundColor(.secondary)
+                    .padding(.trailing, 4)
+                    .allowsHitTesting(false)
+            }
+            .fixedSize()
+            .opacity(vm.isDeviceConnected ? 1.0 : 0.4)
+            .allowsHitTesting(vm.isDeviceConnected)
+        }
+    }
 }
 
 struct OutputChannelDetail: View {

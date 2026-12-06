@@ -583,6 +583,8 @@ enum PresetDocumentApply {
             let src = doc.global.inputSource
             if vm.inputSource != src, vm.inputSourceSelectable(src) {
                 vm.setInputSource(src)
+            } else if vm.inputSource != src, let reason = bluetoothSourceSkip(src, vm: vm) {
+                report.skip(reason)
             } else if vm.inputSource != src {
                 report.skip("Input source \(vm.builtInInputSourceTitle(src)) (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)")
             }
@@ -779,7 +781,12 @@ enum PresetDocumentApply {
             }
             // The source belongs to the audio processing option; with it
             // ticked it is applied here, after the pins it needs.
-            if applySource { target.inputSource = doc.global.inputSource }
+            // Bluetooth has no block in the pin routine, so its switch is checked here.
+            if applySource, let reason = bluetoothSourceSkip(doc.global.inputSource, vm: vm) {
+                report.skip(reason)
+            } else if applySource {
+                target.inputSource = doc.global.inputSource
+            }
         } else if applySource && doc.global.inputSource != INPUT_SOURCE_USB {
             report.skip("Input source (not supported by this firmware)")
         }
@@ -820,6 +827,14 @@ enum PresetDocumentApply {
 
     /// The S/PDIF pin a document holds for an input index, or nil when the
     /// document predates that input.  Index 3 lives in the additive field.
+    /// Why a Bluetooth source in the document cannot be selected here, or nil.
+    static func bluetoothSourceSkip(_ source: Int, vm: DSPViewModel) -> String? {
+        guard source == INPUT_SOURCE_BLUETOOTH, !vm.inputSourceSelectable(source) else { return nil }
+        return vm.bluetoothInputSupported
+            ? "Input source Bluetooth (the Bluetooth input is off; turn it on in Settings > Inputs)"
+            : "Input source Bluetooth (this device has no Bluetooth input)"
+    }
+
     private static func documentSpdifPin(_ io: PresetDocument.IoBlock, index: Int) -> UInt8? {
         if index == 3 { return io.spdifRxPin4 }
         return index < io.spdifRxPins.count ? io.spdifRxPins[index] : nil

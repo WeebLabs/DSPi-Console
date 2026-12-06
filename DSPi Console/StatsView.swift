@@ -98,6 +98,8 @@ struct SpdifRxStatus {
         case INPUT_SOURCE_SPDIF3: return "S/PDIF 3"
         case INPUT_SOURCE_SPDIF4: return "S/PDIF 4"
         case INPUT_SOURCE_I2S:    return "I2S"
+        case INPUT_SOURCE_ADAT:   return "ADAT"
+        case INPUT_SOURCE_BLUETOOTH: return "Bluetooth"
         default: return "USB"
         }
     }

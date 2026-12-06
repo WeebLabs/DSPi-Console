@@ -517,7 +517,7 @@ final class WiFiAdoptionTests: XCTestCase {
 
     // MARK: Resets (WIFI_FORGET scopes 1 and 2)
 
-    /// Adopted with control on, a network joined and two phones paired.
+    /// Adopted with control on, a network joined and two devices paired.
     private func adoptedModel() -> WiFiAdoption {
         fake.bonds = 2
         fake.btConfig = 0x07
@@ -641,9 +641,9 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertFalse(BluetoothInputSection.canForgetPairings(bonds: 0, locked: false))
         XCTAssertTrue(BluetoothInputSection.canForgetPairings(bonds: 1, locked: false))
         XCTAssertFalse(BluetoothInputSection.canForgetPairings(bonds: 3, locked: true))
-        XCTAssertEqual(BluetoothInputSection.pairedText(0), "No phones paired")
-        XCTAssertEqual(BluetoothInputSection.pairedText(1), "1 phone paired")
-        XCTAssertEqual(BluetoothInputSection.pairedText(3), "3 phones paired")
+        XCTAssertEqual(BluetoothInputSection.pairedText(0), "No devices paired")
+        XCTAssertEqual(BluetoothInputSection.pairedText(1), "1 device paired")
+        XCTAssertEqual(BluetoothInputSection.pairedText(3), "3 devices paired")
         for reset in [WirelessReset.bluetoothPairings, .everything] {
             let c = WirelessSettingsView.confirmation(reset)
             XCTAssertFalse((c.title + c.message + c.action).contains("\u{2014}"))

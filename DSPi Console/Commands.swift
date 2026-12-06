@@ -91,6 +91,7 @@ extension DSPViewModel {
         rta.fetchCaps()
         fetchAdatConfig()
         fetchAdatInputConfig()
+        fetchBluetoothInputConfig()
         fetchDecodeConfig()
         guard transport.generation == generation else { return }
 
@@ -2083,6 +2084,18 @@ extension DSPViewModel {
         }
     }
 
+    /// RADIO.BT_CONFIG: answered only by radio builds, so a successful read is
+    /// the Bluetooth source's feature gate, and bit 0 is its block switch.
+    func fetchBluetoothInputConfig() {
+        let generation = transport.generation
+        let raw = transport.getData(VC.RADIO.BT_CONFIG, length: 4).flatMap { $0.first }
+        DispatchQueue.main.async {
+            guard self.transport.generation == generation else { return }
+            self.bluetoothInputSupported = raw != nil
+            self.bluetoothInputEnabled = (raw ?? 0) & 0x01 != 0
+        }
+    }
+
     /// Refresh only the live 20-byte AdatInputStatusPacket (lock state, counts,
     /// detected/measured rate) for the settings lock indicator.  Also re-syncs the
     /// configured enable / pin / clock mode the packet carries.
@@ -2191,7 +2204,9 @@ extension DSPViewModel {
     func fetchInputSourceNames() {
         var names = Array(repeating: "", count: INPUT_SOURCE_NAME_SLOTS)
         var supported = false
-        for source in 0...INPUT_SOURCE_MAX {
+        // Bluetooth's slot exists only on radio builds; a build without it skips the read.
+        let bluetooth = transport.implements(VC.RADIO.BT_CONFIG, set: false) != false
+        for source in Array(0...INPUT_SOURCE_MAX) + (bluetooth ? [INPUT_SOURCE_BLUETOOTH] : []) {
             let d = transport.getData(VC.INPUT.SOURCE_NAME, value: UInt16(source), length: UInt16(INPUT_SOURCE_NAME_LEN))
             let ok = d?.count == INPUT_SOURCE_NAME_LEN
             if source == 0 {
@@ -2210,7 +2225,8 @@ extension DSPViewModel {
     /// device writes flash on its main loop and echoes the stored name back as
     /// NOTIFY_EVT_INPUT_SOURCE_NAME.
     func setInputSourceName(source: Int, name: String) {
-        guard inputSourceNamesSupported, (0...INPUT_SOURCE_MAX).contains(source) else { return }
+        guard inputSourceNamesSupported,
+              (0...INPUT_SOURCE_MAX).contains(source) || source == INPUT_SOURCE_BLUETOOTH else { return }
         let ascii = DSPViewModel.sanitizeInputSourceName(name)
         var payload = Data(count: INPUT_SOURCE_NAME_LEN)
         payload.replaceSubrange(0..<ascii.utf8.count, with: Data(ascii.utf8))
@@ -2296,14 +2312,20 @@ extension DSPViewModel {
 
         // An input block that is on already holds its pins, so the switch runs
         // no pin check.  It is refused (VC_ERR_STATE) only when the source's
-        // block is off; the refusal notice resyncs the picker.
-        transport.send(VC.INPUT.SOURCE, data: byte)
-
-        // No follow-up fetch here — the firmware emits an
-        // `input_config.input_source` notification at the end of its
-        // deferred switch handler (main.c:1662).  applyNotifiedParamChange
-        // catches that and triggers fetchUserVolume() at the right
-        // moment instead of guessing a sleep duration.
+        // block is off; the refusal notice resyncs the picker.  No follow-up
+        // fetch: the firmware notifies input_config.input_source once the
+        // deferred switch completes (applyNotifiedParamChange).
+        guard source == INPUT_SOURCE_BLUETOOTH else {
+            transport.send(VC.INPUT.SOURCE, data: byte)
+            return
+        }
+        transport.set(VC.INPUT.SOURCE, data: byte) { [weak self] status in
+            DeviceRefusal.notice.post(VendorRefusal(command: VC.INPUT.SOURCE, value: 0, status: status))
+            guard status == .vcState else { return }
+            // Bluetooth was switched off since the picker offered it (another console, a reset).
+            DeviceRefusal.notice.show(DSPViewModel.bluetoothSourceOffMessage, lines: 2)
+            DispatchQueue.global(qos: .userInitiated).async { self?.fetchBluetoothInputConfig() }
+        }
     }
 
     /// Reads a single S/PDIF input's GPIO pin (default index 0 = input 1).

@@ -1563,10 +1563,9 @@ class DSPViewModel: ObservableObject {
     var anyOptionalSpdifEnabled: Bool { spdifRxCount > 1 }
 
     /// The list of selectable input-source values for the current device config,
-    /// in menu order: USB, the S/PDIF inputs in the block, I2S, then ADAT.  The
-    /// firmware refuses a source whose block is off (VC_ERR_STATE), so those
-    /// are never offered.  The live source is kept in the list whatever its
-    /// block says, so the picker always shows what is playing.
+    /// in menu order: USB, S/PDIF, I2S, ADAT, Bluetooth.  The firmware refuses
+    /// a source whose block is off (VC_ERR_STATE), so those are never offered.
+    /// The live source stays listed so the picker always shows what is playing.
     var inputSourceOptions: [Int] {
         allInputSources.filter { inputSourceSelectable($0) || $0 == inputSource }
     }
@@ -1578,8 +1577,16 @@ class DSPViewModel: ObservableObject {
         all += (0..<(multiSpdifSupported ? spdifInputCount : 1)).map(spdifSource(forIndex:))
         if i2sInputSupported { all.append(INPUT_SOURCE_I2S) }
         if adatInputSupported { all.append(INPUT_SOURCE_ADAT) }
+        if bluetoothInputSupported { all.append(INPUT_SOURCE_BLUETOOTH) }
         return all
     }
+
+    /// Radio builds answer RADIO.BT_CONFIG (see fetchBluetoothInputConfig()).
+    @Published var bluetoothInputSupported: Bool = false
+    /// The stored Bluetooth sink switch, the Bluetooth source's "block".
+    @Published var bluetoothInputEnabled: Bool = false
+    /// Shown when the device refuses Bluetooth as the source because its input is off.
+    static let bluetoothSourceOffMessage = "Bluetooth input is off. Turn it on in Settings > Inputs."
 
     /// Whether the device would accept `source` now (firmware
     /// input_source_selectable): its block is on and, for S/PDIF, within the
@@ -1589,6 +1596,7 @@ class DSPViewModel: ObservableObject {
         case INPUT_SOURCE_USB: return true
         case INPUT_SOURCE_I2S: return i2sInputSupported && i2sInputEnabled
         case INPUT_SOURCE_ADAT: return adatInputSupported && adatInputEnabled && adatInputPin != ADAT_INPUT_PIN_UNSET
+        case INPUT_SOURCE_BLUETOOTH: return bluetoothInputSupported && bluetoothInputEnabled
         default:
             guard let idx = spdifIndex(forSource: source) else { return false }
             let count = multiSpdifSupported ? min(spdifRxCount, spdifInputCount) : 1
@@ -1660,6 +1668,7 @@ class DSPViewModel: ObservableObject {
         case INPUT_SOURCE_SPDIF4: return "S/PDIF 4"
         case INPUT_SOURCE_I2S:    return "I2S"
         case INPUT_SOURCE_ADAT:   return "ADAT"
+        case INPUT_SOURCE_BLUETOOTH: return "Bluetooth"
         default: return "Source \(source)"
         }
     }
@@ -1997,6 +2006,8 @@ class DSPViewModel: ObservableObject {
             base = i2sInputChannels
         case INPUT_SOURCE_ADAT:
             base = 8   // ADAT is always 8 channels (input channels 0..7)
+        case INPUT_SOURCE_BLUETOOTH:
+            base = BASE_MATRIX_INPUTS   // A2DP is stereo
         default:   // USB (or firmware without input switching, which reports USB)
             base = hostConfiguredInputChannels ?? activeInputChannels
         }

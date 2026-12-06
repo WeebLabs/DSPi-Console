@@ -317,6 +317,8 @@ struct VendorRefusal: Equatable {
 final class DeviceRefusalNotice: ObservableObject {
     @Published private(set) var message: String?
     @Published private(set) var detail: String?
+    /// 2 for a message whose recovery step must be read, not truncated.
+    @Published private(set) var lines = 1
     let refusals = PassthroughSubject<VendorRefusal, Never>()
     private var clearWork: DispatchWorkItem?
 
@@ -332,11 +334,12 @@ final class DeviceRefusalNotice: ObservableObject {
     }
 
     /// Main thread.
-    fileprivate func setMessage(_ message: String, detail: String?, seconds: TimeInterval) {
+    fileprivate func setMessage(_ message: String, detail: String?, seconds: TimeInterval, lines: Int = 1) {
         self.message = message
         self.detail = detail
+        self.lines = lines
         clearWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.message = nil; self?.detail = nil }
+        let work = DispatchWorkItem { [weak self] in self?.message = nil; self?.detail = nil; self?.lines = 1 }
         clearWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
@@ -346,8 +349,8 @@ extension DeviceRefusalNotice {
     /// Show `message` in the same place, for an outcome that is not one
     /// refused write: a revert that could not restore everything, pins a
     /// restore replaced.  `detail` is the hover text.  Main thread or not.
-    func show(_ message: String, detail: String? = nil, seconds: TimeInterval = 8) {
-        DispatchQueue.main.async { self.setMessage(message, detail: detail, seconds: seconds) }
+    func show(_ message: String, detail: String? = nil, seconds: TimeInterval = 8, lines: Int = 1) {
+        DispatchQueue.main.async { self.setMessage(message, detail: detail, seconds: seconds, lines: lines) }
     }
 }
 
