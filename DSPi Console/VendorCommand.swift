@@ -66,12 +66,14 @@ struct VendorCommandFlags: OptionSet, Hashable, Sendable {
     static let flash      = VendorCommandFlags(rawValue: 1 << 4)
     static let restart    = VendorCommandFlags(rawValue: 1 << 5)
     static let keepalive  = VendorCommandFlags(rawValue: 1 << 6)
+    /// A SET a wireless source may not send (radio builds answer VC_ERR_BLOCKED).
+    static let wiredOnly  = VendorCommandFlags(rawValue: 1 << 7)
 
     /// Registry spelling, in the registry's canonical order.
     static let registryNames: [(String, VendorCommandFlags)] = [
         ("USB_ONLY", .usbOnly), ("SET_USB_ONLY", .setUsbOnly), ("BULK", .bulk),
         ("DEFERRED", .deferred), ("FLASH", .flash), ("RESTART", .restart),
-        ("KEEPALIVE", .keepalive),
+        ("KEEPALIVE", .keepalive), ("WIRED_ONLY", .wiredOnly),
     ]
 }
 

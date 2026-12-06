@@ -1,0 +1,507 @@
+//
+//  WiFiAdoptionTests.swift
+//  DSPi ConsoleTests
+//
+//  Adoption against an in-process fake of a radio build's RADIO page.  No
+//  USB, no network.  Keychain items and defaults use test-only names.
+//
+
+import XCTest
+import Combine
+@testable import DSPi_Console
+
+/// Answers the RADIO page like firmware with DSPI_RADIO, from in-memory
+/// state, and records every SET.  Deferred writes show as pending for a few reads.
+private final class FakeRadioDevice: DeviceTransport {
+    struct SetRecord { let command: UInt16; let value: UInt16; let data: Data }
+    enum JoinOutcome {
+        case joins(addressAfterPolls: Int?)
+        case fails(reason: UInt8)
+        case retries(reason: UInt8)
+    }
+
+    private let lock = NSLock()
+    var radioPresent = true
+    /// false: a missing RADIO page shows only as VC_ERR_UNKNOWN, not via PAGE_COMMANDS.
+    var pageListKnown = true
+    var serial = "0123456789ABCDEF"
+    var mac: [UInt8] = [0x02, 0, 0, 0, 0, 0x01]
+    var ip: [UInt8] = [192, 0, 2, 10]
+    var outcome = JoinOutcome.joins(addressAfterPolls: 1)
+    var deviceToken: Data?
+    var ctrlBits: UInt8 = 0
+    var storedPort: UInt16 = 0
+    /// Statuses to answer SETs of a command with, in order, before applying one.
+    var setScript: [UInt16: [LinkStatus]] = [:]
+
+    private var staged: [UInt8] = []
+    private var ssid: [UInt8] = []
+    private var state: UInt8 = 0, reason: UInt8 = 0
+    private var joins: UInt16 = 0, attempts: UInt16 = 0
+    private var committed = false
+    private var joinPollsLeft = 0
+    private var pendingReads = 0
+    private var netPolls = 0
+    private var _sets: [SetRecord] = []
+    private var _reads = 0
+
+    var sets: [SetRecord] { lock.lock(); defer { lock.unlock() }; return _sets }
+    var reads: Int { lock.lock(); defer { lock.unlock() }; return _reads }
+    func sets(of command: VendorCommand) -> [SetRecord] { sets.filter { $0.command == command.id } }
+
+    // MARK: DeviceTransport
+
+    var session: LinkSessionID = 1
+    var generation: UInt64 = 1
+    var isConnected: Bool { true }
+    var isConnectedPublisher: AnyPublisher<Bool, Never> { Just(true).eraseToAnyPublisher() }
+    var availableDevices: [DSPiDevice] = []
+    var availableDevicesPublisher: AnyPublisher<[DSPiDevice], Never> { Just([]).eraseToAnyPublisher() }
+    var selectedDevice: DSPiDevice? = nil
+    var selectedDevicePublisher: AnyPublisher<DSPiDevice?, Never> { Just(nil).eraseToAnyPublisher() }
+    var errorMessage: String? = nil
+    var errorMessagePublisher: AnyPublisher<String?, Never> { Just(nil).eraseToAnyPublisher() }
+    var deviceProtocol: DeviceProtocolState { .paged(major: 1, minor: 0) }
+    var deviceProtocolPublisher: AnyPublisher<DeviceProtocolState, Never> {
+        Just(.paged(major: 1, minor: 0)).eraseToAnyPublisher()
+    }
+    func selectDevice(_ device: DSPiDevice) {}
+    func reconnect() {}
+    func disconnect() {}
+    func markDisconnected() {}
+    func sendControlRequest(request: UInt8, value: UInt16, index: UInt16, data: Data) {}
+    func addNotificationObserver(_ handler: @escaping (LinkNotification) -> Void) -> AnyCancellable {
+        AnyCancellable {}
+    }
+
+    func implements(_ command: VendorCommand, set: Bool) -> Bool? {
+        if command.id >> 8 == 0x0D, !radioPresent, pageListKnown { return false }
+        return nil
+    }
+
+    func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
+        let id = (index & 0xFF00) | UInt16(request)
+        lock.lock(); defer { lock.unlock() }
+        _reads += 1
+        if id >> 8 == 0x0D, !radioPresent { return .failure(.vcUnknown) }
+        var out = [UInt8](repeating: 0, count: Int(length))
+        switch id {
+        case VC.SYS.SERIAL.id:
+            for (i, b) in serial.utf8.prefix(out.count).enumerated() { out[i] = b }
+        case VC.RADIO.STATUS.id:
+            out[12..<18] = mac[0..<6]
+        case VC.RADIO.WIFI_STATUS.id:
+            let pending = pendingReads > 0
+            if pending { pendingReads -= 1 } else { stepJoin() }
+            out[0] = state; out[1] = reason; out[2] = 2
+            out[3] = (ssid.isEmpty ? 0 : 0x11) | 0x02 | (pending ? 0x04 : 0)
+            out[4] = UInt8(bitPattern: -50); out[5] = 6
+            put16(&out, 12, attempts); put16(&out, 14, joins)
+        case VC.RADIO.WIFI_SSID.id:
+            out[0] = UInt8(ssid.count)
+            for (i, b) in ssid.enumerated() { out[1 + i] = b }
+        case VC.RADIO.NET_STATUS.id:
+            if state == 3, case .joins(let after?) = outcome {
+                netPolls += 1
+                if netPolls >= after { out[1] = 0x03; out[4..<8] = ip[0..<4] }
+            }
+        case VC.RADIO.CTRL_CONFIG.id:
+            out[0] = ctrlBits
+            out[1] = (deviceToken != nil ? 1 : 0) | (pendingReads > 0 ? 2 : 0) | (ctrlBits & 1 != 0 ? 4 : 0)
+            put16(&out, 2, storedPort)
+            put16(&out, 4, storedPort == 0 ? WiFiTuning.defaultPort : storedPort)
+        default:
+            break
+        }
+        return .success(Data(out))
+    }
+
+    func sendControlResult(request: UInt8, value: UInt16, index: UInt16, data: Data,
+                           completion: @escaping (LinkStatus) -> Void) {
+        let id = (index & 0xFF00) | UInt16(request)
+        lock.lock()
+        _sets.append(SetRecord(command: id, value: value, data: data))
+        if id >> 8 == 0x0D, !radioPresent { lock.unlock(); completion(.vcUnknown); return }
+        if var script = setScript[id], !script.isEmpty {
+            let status = script.removeFirst()
+            setScript[id] = script
+            if status != .ok { lock.unlock(); completion(status); return }
+        }
+        apply(id, data)
+        lock.unlock()
+        completion(.ok)
+    }
+
+    private func apply(_ id: UInt16, _ data: Data) {
+        let b = [UInt8](data)
+        switch id {
+        case VC.RADIO.WIFI_SSID.id: staged = b
+        case VC.RADIO.WIFI_COUNTRY.id: pendingReads = 2
+        case VC.RADIO.WIFI_COMMIT.id:
+            ssid = staged; committed = true; joinPollsLeft = 1; pendingReads = 2; netPolls = 0
+        case VC.RADIO.WIFI_FORGET.id:
+            ssid = []; committed = false; state = 0; reason = 0; pendingReads = 2
+        case VC.RADIO.CTRL_TOKEN.id:
+            deviceToken = b.allSatisfy { $0 == 0 } ? nil : data; pendingReads = 2
+        case VC.RADIO.CTRL_CONFIG.id:
+            ctrlBits = b[0]; storedPort = UInt16(b[2]) | UInt16(b[3]) << 8; pendingReads = 2
+        default: break
+        }
+    }
+
+    private func stepJoin() {
+        guard committed else { return }
+        if joinPollsLeft > 0 { joinPollsLeft -= 1; state = 2; reason = 0; attempts &+= 1; return }
+        switch outcome {
+        case .joins:
+            if state != 3 { state = 3; reason = 0; joins &+= 1 }
+        case .fails(let r):
+            state = 5; reason = r
+        case .retries(let r):
+            state = 4; reason = r; attempts &+= 1
+        }
+    }
+
+    private func put16(_ b: inout [UInt8], _ i: Int, _ v: UInt16) {
+        b[i] = UInt8(truncatingIfNeeded: v); b[i + 1] = UInt8(truncatingIfNeeded: v >> 8)
+    }
+}
+
+final class WiFiAdoptionTests: XCTestCase {
+    private let serial = "0123456789ABCDEF"
+    private var tokens: WiFiTokenStore!
+    private var defaultsSuite: String!
+    private var defaults: UserDefaults!
+    private var records: WiFiDeviceRecords!
+    private var fake: FakeRadioDevice!
+    private var states: [WiFiAdoptionState] = []
+    private var bag = Set<AnyCancellable>()
+
+    private let fast = WiFiAdoptionTiming(setTimeout: 3, writeTimeout: 2, writePoll: 0.005,
+                                          joinTimeout: 2, joinPoll: 0.005, notFoundAttempts: 3,
+                                          addressTimeout: 0.3, addressPoll: 0.01,
+                                          liveTimeout: 1, livePoll: 0.005,
+                                          busyAttempts: 10, busyInterval: 0.01)
+
+    override func setUp() {
+        super.setUp()
+        tokens = WiFiTokenStore(service: "com.weeblabs.dspi-console.tests.wifi-adoption.\(UUID().uuidString)")
+        defaultsSuite = "com.weeblabs.dspi-console.tests.wifi-records.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: defaultsSuite)
+        records = WiFiDeviceRecords(defaults: defaults)
+        fake = FakeRadioDevice()
+        states = []
+    }
+
+    override func tearDown() {
+        tokens.removeToken(forSerial: serial)
+        defaults.removePersistentDomain(forName: defaultsSuite)
+        bag.removeAll()
+        super.tearDown()
+    }
+
+    private func makeModel(usb: Bool = true) -> WiFiAdoption {
+        let m = WiFiAdoption(transport: fake, isLocalUSB: { usb }, tokens: tokens, records: records, timing: fast)
+        m.$state.sink { [weak self] in self?.states.append($0) }.store(in: &bag)
+        return m
+    }
+
+    /// Runs the main run loop until the action finishes and its state lands.
+    private func finish(_ m: WiFiAdoption, timeout: TimeInterval = 10) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while m.isWorking, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertFalse(m.isWorking, "action did not finish")
+    }
+
+    private func newPassphrase() -> String { "pw-" + UUID().uuidString }   // 39 bytes: both halves
+
+    private func assertNoSecret(_ secret: String, in m: WiFiAdoption, file: StaticString = #filePath, line: UInt = #line) {
+        for s in states {
+            XCTAssertFalse(String(describing: s).contains(secret), file: file, line: line)
+            XCTAssertFalse(String(reflecting: s).contains(secret), file: file, line: line)
+            if case .failed(let e) = s { XCTAssertFalse(e.userMessage.contains(secret), file: file, line: line) }
+        }
+        XCTAssertFalse(String(reflecting: m.snapshot as Any).contains(secret), file: file, line: line)
+        for child in Mirror(reflecting: m).children {
+            XCTAssertFalse(String(reflecting: child.value).contains(secret), file: file, line: line)
+        }
+    }
+
+    // MARK: Happy path
+
+    func testJoinThenEnableControl() throws {
+        let m = makeModel()
+        m.refresh(); finish(m)
+        guard case .ready(let first) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(first.serial, serial)
+        XCTAssertEqual(first.mac, "02:00:00:00:00:01")
+        XCTAssertEqual(first.tokenState, .notSet)
+        XCTAssertNil(first.ipAddress)
+
+        let pass = newPassphrase()
+        m.join(ssid: "ExampleNet", passphrase: pass, security: .wpa2, country: "gb"); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertTrue(states.contains(.joining(.settingCountry)))
+        XCTAssertEqual(m.snapshot?.ipAddress, "192.0.2.10")
+        XCTAssertEqual(m.snapshot?.ssid, "ExampleNet")
+        XCTAssertEqual(m.snapshot?.rssi, -50)
+        XCTAssertEqual(m.snapshot?.channel, 6)
+
+        let order = fake.sets.map { $0.command }
+        XCTAssertEqual(order, [VC.RADIO.WIFI_COUNTRY.id, VC.RADIO.WIFI_SSID.id, VC.RADIO.WIFI_PASSPHRASE.id,
+                               VC.RADIO.WIFI_PASSPHRASE.id, VC.RADIO.WIFI_COMMIT.id])
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_COUNTRY).first?.data, Data("GB".utf8))
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_SSID).first?.data, Data("ExampleNet".utf8))
+        let halves = fake.sets(of: VC.RADIO.WIFI_PASSPHRASE)
+        XCTAssertEqual(halves.map { $0.value }, [0, 1])
+        XCTAssertEqual(halves[0].data, Data(pass.utf8.prefix(32)))
+        XCTAssertEqual(halves[1].data, Data(pass.utf8.dropFirst(32)))
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_COMMIT).first?.data, Data([2]))
+
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .controlOn)
+        let tokenSet = try XCTUnwrap(fake.sets(of: VC.RADIO.CTRL_TOKEN).first)
+        XCTAssertEqual(tokenSet.data.count, 8)
+        XCTAssertEqual(tokenSet.data, tokens.token(forSerial: serial))
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).map { $0.data }, [Data([1, 0, 0, 0])])
+        XCTAssertEqual(m.snapshot?.tokenState, .setOnThisMac)
+        XCTAssertEqual(m.snapshot?.controlLive, true)
+
+        let rec = try XCTUnwrap(records.record(forSerial: serial))
+        XCTAssertEqual(rec.mac, "02:00:00:00:00:01")
+        XCTAssertEqual(rec.port, WiFiTuning.defaultPort)
+        XCTAssertEqual(rec.lastHost, "192.0.2.10")
+        XCTAssertEqual(records.record(forMAC: "02:00:00:00:00:01")?.serial, serial)
+        XCTAssertNil(defaults.dictionaryRepresentation().values.first { "\($0)".contains(tokenSet.data.base64EncodedString()) })
+
+        assertNoSecret(pass, in: m)
+    }
+
+    func testCustomPortAndDisableKeepsIt() {
+        let m = makeModel()
+        m.enableControl(port: 50000); finish(m)
+        XCTAssertEqual(m.state, .controlOn)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([1, 0, 0x50, 0xC3]))
+        XCTAssertEqual(records.record(forSerial: serial)?.port, 50000)
+
+        m.disableControl(); finish(m)
+        guard case .ready(let snap) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0, 0, 0x50, 0xC3]))
+        XCTAssertFalse(snap.controlEnabled)
+        XCTAssertTrue(tokens.hasToken(forSerial: serial))
+    }
+
+    func testForgetNetwork() {
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        m.forgetNetwork(); finish(m)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_FORGET).map { $0.data }, [Data([0])])
+        guard case .ready(let snap) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertNil(snap.ssid)
+    }
+
+    // MARK: Join failures
+
+    func testWrongPassphrase() {
+        for reason: UInt8 in [2, 3] {   // AUTH_FAILED, HANDSHAKE
+            fake = FakeRadioDevice()
+            fake.outcome = .fails(reason: reason)
+            let m = makeModel()
+            let pass = newPassphrase()
+            m.join(ssid: "ExampleNet", passphrase: pass, security: .wpa2); finish(m)
+            XCTAssertEqual(m.state, .failed(.wrongPassphrase))
+            assertNoSecret(pass, in: m)
+        }
+    }
+
+    func testNetworkNotFound() {
+        fake.outcome = .retries(reason: 1)
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.networkNotFound))
+    }
+
+    func testOtherJoinFailure() {
+        fake.outcome = .fails(reason: 8)
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.joinFailed(.badConfig)))
+    }
+
+    func testJoinedButNoAddress() {
+        fake.outcome = .joins(addressAfterPolls: nil)
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.noAddress))
+    }
+
+    func testInvalidInputWritesNothing() {
+        let m = makeModel()
+        m.join(ssid: "", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.invalidSSID))
+        m.join(ssid: "ExampleNet", passphrase: "short", security: .wpa2); finish(m)
+        XCTAssertEqual(m.state, .failed(.invalidPassphrase))
+        m.join(ssid: "ExampleNet", passphrase: "", security: .wpa3); finish(m)
+        XCTAssertEqual(m.state, .failed(.invalidPassphrase))
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase(), country: "G1"); finish(m)
+        XCTAssertEqual(m.state, .failed(.invalidCountry))
+        m.enableControl(port: 80); finish(m)
+        XCTAssertEqual(m.state, .failed(.invalidPort))
+        XCTAssertTrue(fake.sets.isEmpty)
+    }
+
+    func testOpenNetworkSendsNoPassphrase() {
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: "ignored-for-open", security: .open); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertTrue(fake.sets(of: VC.RADIO.WIFI_PASSPHRASE).isEmpty)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_COMMIT).first?.data, Data([1]))
+    }
+
+    // MARK: Radio and transport
+
+    func testRadioAbsentFromPageList() {
+        fake.radioPresent = false
+        let m = makeModel()
+        m.refresh(); finish(m)
+        XCTAssertEqual(m.state, .radioAbsent)
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.radioAbsent))
+        XCTAssertTrue(fake.sets.isEmpty)
+    }
+
+    func testRadioAbsentFromUnknownResult() {
+        fake.radioPresent = false
+        fake.pageListKnown = false
+        let m = makeModel()
+        m.refresh(); finish(m)
+        XCTAssertEqual(m.state, .radioAbsent)
+    }
+
+    func testNotOverUSBRefusesEveryChangeButStillReads() {
+        let m = makeModel(usb: false)
+        m.refresh(); finish(m)
+        guard case .ready = m.state else { return XCTFail("refresh is GETs only: \(m.state)") }
+        let readsAfterRefresh = fake.reads
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.notOverUSB))
+        m.enableControl(); finish(m)
+        m.disableControl(); finish(m)
+        m.forgetNetwork(); finish(m)
+        m.regenerateToken(); finish(m)
+        XCTAssertEqual(m.state, .failed(.notOverUSB))
+        XCTAssertEqual(fake.reads, readsAfterRefresh)
+        XCTAssertTrue(fake.sets.isEmpty)
+        XCTAssertFalse(tokens.hasToken(forSerial: serial))
+    }
+
+    // MARK: Token
+
+    func testTokenFromAnotherMacNeedsConfirmation() throws {
+        fake.deviceToken = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        fake.ctrlBits = 1
+        let m = makeModel()
+        m.refresh(); finish(m)
+        guard case .ready(let snap) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(snap.tokenState, .setByAnotherMac)
+
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .needsTokenReplaceConfirmation)
+        XCTAssertTrue(fake.sets.isEmpty)
+        XCTAssertFalse(tokens.hasToken(forSerial: serial))
+
+        m.confirmReplaceToken(); finish(m)
+        XCTAssertEqual(m.state, .controlOn)
+        let sent = try XCTUnwrap(fake.sets(of: VC.RADIO.CTRL_TOKEN).first)
+        XCTAssertEqual(sent.data, tokens.token(forSerial: serial))
+        XCTAssertNotEqual(sent.data, Data([1, 2, 3, 4, 5, 6, 7, 8]))
+    }
+
+    func testDecliningTheReplaceWritesNothing() {
+        fake.deviceToken = Data([1, 2, 3, 4, 5, 6, 7, 8])
+        let m = makeModel()
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .needsTokenReplaceConfirmation)
+        m.declineReplaceToken()
+        XCTAssertEqual(m.state, .failed(.tokenUnknownHere))
+        XCTAssertTrue(fake.sets.isEmpty)
+    }
+
+    func testFailedTokenWriteRestoresTheKeychain() {
+        let previous = tokens.makeToken()
+        tokens.store(previous, forSerial: serial)
+        fake.setScript[VC.RADIO.CTRL_TOKEN.id] = [.vcState]
+        let m = makeModel()
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .failed(.deviceRefused(.vcState)))
+        XCTAssertEqual(tokens.token(forSerial: serial), previous)
+        XCTAssertTrue(fake.sets(of: VC.RADIO.CTRL_CONFIG).isEmpty)
+        XCTAssertNil(records.record(forSerial: serial))
+    }
+
+    func testFailedTokenWriteWithNoPreviousTokenLeavesNone() {
+        fake.setScript[VC.RADIO.CTRL_TOKEN.id] = [.vcValue]
+        let m = makeModel()
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .failed(.deviceRefused(.vcValue)))
+        XCTAssertFalse(tokens.hasToken(forSerial: serial))
+    }
+
+    func testBusyTokenWriteIsRetried() {
+        fake.setScript[VC.RADIO.CTRL_TOKEN.id] = Array(repeating: .vcBusy, count: 6)
+        let m = makeModel()
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .controlOn)
+        let writes = fake.sets(of: VC.RADIO.CTRL_TOKEN)
+        XCTAssertEqual(writes.count, 7)
+        XCTAssertEqual(Set(writes.map { $0.data }).count, 1, "every resend carries the same token")
+        XCTAssertEqual(writes.last?.data, tokens.token(forSerial: serial))
+    }
+
+    func testRegenerateReplacesTheTokenAndKeepsThePort() {
+        let m = makeModel()
+        m.enableControl(port: 50000); finish(m)
+        let first = tokens.token(forSerial: serial)
+        m.regenerateToken(); finish(m)
+        XCTAssertEqual(m.state, .controlOn)
+        XCTAssertNotEqual(tokens.token(forSerial: serial), first)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_TOKEN).last?.data, tokens.token(forSerial: serial))
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([1, 0, 0x50, 0xC3]))
+    }
+
+    func testRefreshUpdatesTheRecordedMAC() {
+        records.save(WiFiDeviceRecord(serial: serial, mac: "02:00:00:00:00:02", port: WiFiTuning.defaultPort,
+                                      lastHost: nil, adoptedAt: Date()))
+        let m = makeModel()
+        m.refresh(); finish(m)
+        XCTAssertEqual(records.record(forSerial: serial)?.mac, "02:00:00:00:00:01")
+        XCTAssertNil(records.record(forMAC: "02:00:00:00:00:02"))
+    }
+
+    // MARK: Records and wording
+
+    func testRecordsLookupAndRemove() {
+        records.save(WiFiDeviceRecord(serial: serial, mac: "02:00:00:00:00:0A", port: 50000,
+                                      lastHost: "192.0.2.20", adoptedAt: Date()))
+        XCTAssertEqual(records.record(forMAC: "02:00:00:00:00:0a")?.serial, serial)
+        XCTAssertEqual(records.record(forSerial: serial)?.mac, "02:00:00:00:00:0a")
+        let reloaded = WiFiDeviceRecords(defaults: defaults)
+        XCTAssertEqual(reloaded.record(forSerial: serial)?.port, 50000)
+        records.remove(serial: serial)
+        XCTAssertNil(records.record(forSerial: serial))
+        XCTAssertTrue(records.all.isEmpty)
+    }
+
+    func testErrorMessagesArePlain() {
+        let all: [WiFiAdoptionError] = [.wrongPassphrase, .networkNotFound, .noAddress, .joinFailed(.ioctl),
+                                        .radioAbsent, .tokenUnknownHere, .deviceRefused(.vcState), .timedOut,
+                                        .notOverUSB, .invalidSSID, .invalidPassphrase, .invalidCountry,
+                                        .invalidPort, .keychainUnavailable]
+        for e in all {
+            XCTAssertFalse(e.userMessage.isEmpty)
+            XCTAssertFalse(e.userMessage.contains("\u{2014}"), "\(e)")
+        }
+    }
+}

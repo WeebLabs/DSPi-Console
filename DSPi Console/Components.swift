@@ -351,17 +351,63 @@ struct CpuSection: View {
 // the picker to force a USB reconnect.
 struct ConnectionStatusIndicator: View {
     @ObservedObject var vm: DSPViewModel
+    @ObservedObject var link: DeviceLinkStatus
     @ObservedObject private var lockNotice = DeviceLock.notice
     @ObservedObject private var refusalNotice = DeviceRefusal.notice
+
+    init(vm: DSPViewModel, link: DeviceLinkStatus = AppState.shared.linkStatus) {
+        self.vm = vm
+        self.link = link
+    }
+
+    /// Liveness and access problems describe this Mac's own Wi-Fi link only;
+    /// a hub's link to the device is the hub's to report.
+    private var ownWiFi: Bool { link.link == .wifi && !link.viaHub }
+    private var wifiLost: Bool { ownWiFi && (link.accessProblem != nil || link.liveness == .offline) }
+
+    private var dotColor: Color {
+        if wifiLost { return .red }
+        if ownWiFi && link.liveness == .degraded { return .orange }
+        return vm.isDeviceConnected ? .green : .red
+    }
+
+    private var dotHelp: String {
+        if ownWiFi {
+            if let problem = link.accessProblem { return problem.userMessage }
+            switch link.liveness {
+            case .offline: return LinkHub.wifiLostMessage
+            case .degraded: return "The device is slow to answer over Wi-Fi"
+            default: if vm.isDeviceConnected { return "Connected over Wi-Fi" }
+            }
+        }
+        return vm.isDeviceConnected
+            ? "Connected"
+            : (vm.connectionError ?? "Not connected. Right-click the device name to retry.")
+    }
+
+    /// Nil on USB, which keeps today's look.
+    private var linkGlyph: String? {
+        guard link.link == .wifi else { return nil }
+        guard ownWiFi else { return "wifi" }
+        if wifiLost { return "wifi.slash" }
+        return link.liveness == .degraded ? "wifi.exclamationmark" : "wifi"
+    }
+
+    private var linkGlyphHelp: String {
+        if !ownWiFi {
+            return "\(vm.remoteHubName ?? "The hub") reaches this device over Wi-Fi"
+        }
+        return link.wifiHost.map { "Reached over Wi-Fi (\($0))" } ?? "Reached over Wi-Fi"
+    }
+
     var body: some View {
         HStack(spacing: 6) {
 
             Circle()
-                .fill(vm.isDeviceConnected ? Color.green : Color.red)
+                .fill(dotColor)
                 .frame(width: 6, height: 6)
-                .help(vm.isDeviceConnected
-                      ? "Connected"
-                      : (vm.connectionError ?? "Not connected. Right-click the device name to retry."))
+                .help(dotHelp)
+                .animation(.easeInOut(duration: 0.2), value: dotColor)
 
             if vm.availableDevices.isEmpty {
                 Text("No Devices").font(.caption).foregroundColor(.red)
@@ -383,25 +429,43 @@ struct ConnectionStatusIndicator: View {
                     titleForDevice: { vm.deviceTitle($0) },
                     font: .systemFont(ofSize: NSFont.smallSystemFontSize),
                     onSelect: { vm.switchToDevice($0) },
-                    onRightClick: { vm.transport.reconnect() }
+                    onRightClick: { vm.transport.reconnect() },
+                    // Room for the link glyph inside the face, between name and chevron.
+                    extraTrailingPadding: linkGlyph == nil ? 0 : (pickable ? 17 : 4)
                 )
+                .allowsHitTesting(pickable)
+                // Outside the hit-test gate so the glyph's tooltip works on a lone device.
                 .overlay(alignment: .trailing) {
-                    if pickable {
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                            .foregroundColor(.secondary)
-                            .offset(y: 1)
-                            .padding(.trailing, 4)
-                            .allowsHitTesting(false)
+                    HStack(spacing: 5) {
+                        if let glyph = linkGlyph {
+                            Image(systemName: glyph)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .help(linkGlyphHelp)
+                                .transition(.opacity)
+                        }
+                        if pickable {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundColor(.secondary)
+                                .offset(y: 1)
+                                .allowsHitTesting(false)
+                        }
                     }
+                    .padding(.trailing, 4)
                 }
                 .fixedSize()
-                .allowsHitTesting(pickable)
             }
 
-            // A command or flow refused with LOCKED (spec 7.7) shows here for a
-            // few seconds, rather than through every command's own error path.
-            if let message = lockNotice.message {
+            // Access problems and a lost Wi-Fi link outrank the short notices:
+            // they persist until the user acts, so they must not be hidden.
+            if ownWiFi, let problem = link.accessProblem {
+                noticeLabel(problem.userMessage, icon: "exclamationmark.triangle.fill", tint: .orange, lines: 2)
+            } else if ownWiFi, link.liveness == .offline {
+                noticeLabel(LinkHub.wifiLostMessage, icon: "exclamationmark.triangle.fill", tint: .orange)
+            } else if let message = lockNotice.message {
+                // A command or flow refused with LOCKED (spec 7.7) shows here for a
+                // few seconds, rather than through every command's own error path.
                 Label(message, systemImage: "lock.fill")
                     .font(.caption2)
                     .foregroundColor(.orange)
@@ -417,8 +481,31 @@ struct ConnectionStatusIndicator: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .help(refusalNotice.detail ?? message)
+            } else if let notice = link.notice {
+                // Informational link changes stay secondary so they do not read as warnings.
+                switch notice.kind {
+                case .info:
+                    noticeLabel(notice.text, icon: "arrow.triangle.swap", tint: .secondary)
+                case .warning:
+                    noticeLabel(notice.text, icon: "exclamationmark.triangle.fill", tint: .orange)
+                }
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: linkGlyph)
+        .animation(.easeInOut(duration: 0.2), value: link.notice)
+    }
+
+    /// Two lines only for messages that carry the recovery step the user must read.
+    private func noticeLabel(_ text: String, icon: String, tint: Color, lines: Int = 1) -> some View {
+        Label(text, systemImage: icon)
+            .font(.caption2)
+            .foregroundColor(tint)
+            .lineLimit(lines)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: lines > 1)
+            .frame(maxWidth: lines > 1 ? 300 : nil, alignment: .leading)
+            .help(text)
+            .transition(.opacity)
     }
 }
 
@@ -436,6 +523,7 @@ struct DevicePickerButton: NSViewRepresentable {
     var font: NSFont?
     let onSelect: (DSPiDevice) -> Void
     var onRightClick: (() -> Void)? = nil
+    var extraTrailingPadding: CGFloat = 0
 
     func makeNSView(context: Context) -> NSPopUpButton {
         let button = PaddedPopUpButton(frame: .zero, pullsDown: false)
@@ -448,7 +536,14 @@ struct DevicePickerButton: NSViewRepresentable {
     func updateNSView(_ button: NSPopUpButton, context: Context) {
         context.coordinator.parent = self
         if let font = font { button.font = font }
-        (button as? PaddedPopUpButton)?.onRightClick = onRightClick
+        if let padded = button as? PaddedPopUpButton {
+            padded.onRightClick = onRightClick
+            let trailing = PaddedPopUpButton.defaultTrailingPadding + extraTrailingPadding
+            if padded.trailingPadding != trailing {
+                padded.trailingPadding = trailing
+                padded.invalidateIntrinsicContentSize()
+            }
+        }
 
         // With nothing selected and no local board (only remote devices, none
         // connected, say after a cancelled pairing), the face says so rather
@@ -1840,7 +1935,8 @@ final class ClosureMenuItem: NSMenuItem {
 }
 
 private class PaddedPopUpButton: NSPopUpButton {
-    var trailingPadding: CGFloat = 14
+    static let defaultTrailingPadding: CGFloat = 14
+    var trailingPadding: CGFloat = defaultTrailingPadding
     var onRightClick: (() -> Void)?
     // Without it a right-click falls through to NSView and pops the item list.
     var contextMenu: (() -> NSMenu?)?

@@ -64,6 +64,37 @@ class AppState: ObservableObject {
 
     lazy var viewModel: DSPViewModel = DSPViewModel(transport: transport)
 
+    /// Wi-Fi device links (Documentation/wifi_device_support_plan.md).  Built
+    /// lazily and left stopped: nothing sends a datagram until `startWiFiLinks`.
+    lazy var wifiTokens = WiFiTokenStore()
+    lazy var wifiRecords = WiFiDeviceRecords()
+    lazy var wifiLinks = WiFiLinkCoordinator(records: wifiRecords, tokens: wifiTokens)
+    @MainActor lazy var wifiDiscovery = WiFiDiscovery()
+    @MainActor lazy var linkStatusFeeder = DeviceLinkStatusFeeder(status: linkStatus, transport: transport, hub: linkHub)
+
+    /// The path to the selected device, for the status row and for disabling
+    /// wired-only controls.  Fed by the transports.
+    let linkStatus = DeviceLinkStatus()
+
+    /// Discovery plus failover for adopted devices.  Nothing goes on the
+    /// network for Wi-Fi until a device has been adopted on this Mac.
+    @MainActor func startWiFiLinks() {
+        guard !USBDevice.hardwareDisabled, !wifiRecords.all.isEmpty, !wifiDiscovery.isRunning else { return }
+        wifiDiscovery.knownAddresses = wifiRecords.all.compactMap { record in
+            record.lastHost.map { WiFiAddress(host: $0, port: record.port) }
+        }
+        wifiLinks.follow(wifiDiscovery)
+        linkHub.wifiLinks = wifiLinks
+        wifiDiscovery.start()
+    }
+
+    /// Call after an adoption, a token change or a forget: starts the Wi-Fi
+    /// links on the first adoption and refreshes which devices they cover.
+    @MainActor func wifiAdoptionChanged() {
+        wifiLinks.recordsChanged()
+        startWiFiLinks()
+    }
+
     /// Decodes the device notification stream (from the transport) for the
     /// Interrupt Monitor window and the typed-event handlers.
     lazy var interruptMonitor: InterruptMonitor = InterruptMonitor(transport: transport)
@@ -273,7 +304,7 @@ class AppSettings: ObservableObject {
 private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     case general, softwareUpdate, graphing, spectrum, advanced, networking
     case overview
-    case globalParams, outputAssignment, i2sConfig, spdifInput, controlInterfaces, controlSurfaces
+    case globalParams, outputAssignment, i2sConfig, spdifInput, controlInterfaces, wireless, controlSurfaces
     case channelGroups, macros, auxOutputs
 
     var id: Self { self }
@@ -292,6 +323,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .i2sConfig:        return "I2S Configuration"
         case .spdifInput:       return "Inputs"
         case .controlInterfaces: return "Control Interfaces"
+        case .wireless:         return "Wireless"
         case .controlSurfaces:  return "Control Surfaces"
         case .channelGroups:    return "Channel Groups"
         case .macros:           return "Macros"
@@ -313,6 +345,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .i2sConfig:        return "waveform.path"
         case .spdifInput:       return "arrow.down.to.line"
         case .controlInterfaces: return "cpu"
+        case .wireless:         return "wifi"
         case .controlSurfaces:  return "dial.medium"
         case .channelGroups:    return "rectangle.3.group"
         case .macros:           return "list.number"
@@ -348,6 +381,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         // stay tellable without breaking the family.
         case .controlSurfaces:  return Color(red: 0.514, green: 0.329, blue: 0.627)  // #8354a0
         case .controlInterfaces: return Color(red: 0.561, green: 0.376, blue: 0.678) // #8f60ad
+        case .wireless:         return Color(red: 0.494, green: 0.384, blue: 0.659)  // #7e62a8
         case .channelGroups:    return Color(red: 0.424, green: 0.392, blue: 0.718)  // #6c64b7
         case .macros:           return Color(red: 0.620, green: 0.322, blue: 0.553)  // #9e528d
         case .auxOutputs:       return Color(red: 0.478, green: 0.353, blue: 0.675)  // #7a5aac
@@ -361,6 +395,8 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .i2sConfig:         return vm.platformName != "STM32H723"
         case .spdifInput:        return vm.inputSourceSupported
         case .controlInterfaces: return vm.controlInterfacesSupported
+        // Radio builds only: the board lists the RADIO page.
+        case .wireless:          return vm.isDeviceConnected && vm.transport.implements(VC.RADIO.STATUS, set: false) == true
         // Shown while disconnected too (the page carries its own placeholder);
         // hidden only when a connected device lacks the feature.
         case .controlSurfaces:   return vm.controlSurfacesSupported || !vm.isDeviceConnected
@@ -387,8 +423,17 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         // those reference.  Groups and macros are referenced by many controls
         // rather than owned by one, which is why they are peers here and not
         // nested inside the Control Surfaces page.
-        ("Control",     [.controlSurfaces, .controlInterfaces, .channelGroups, .macros, .auxOutputs]),
+        ("Control",     [.controlSurfaces, .controlInterfaces, .wireless, .channelGroups, .macros, .auxOutputs]),
     ]
+}
+
+/// The caption that heads a section whose writes the device refuses over Wi-Fi.
+struct WiredOnlyCaption: View {
+    var body: some View {
+        Label(DeviceLinkStatus.wiredOnlySectionCaption, systemImage: "cable.connector")
+            .font(.caption)
+            .foregroundColor(.secondary)
+    }
 }
 
 /// A rounded, tinted icon badge with a white SF Symbol — the System-Settings
@@ -638,6 +683,7 @@ struct SettingsView: View {
                                     .onboardingHint("i2s-input")
         case .controlInterfaces: ControlInterfacesSettingsTab()
                                     .onboardingHint("control-interfaces")
+        case .wireless:         WirelessSettingsTab()
         case .controlSurfaces:  ControlSurfacesSettingsTab(section: .controls)
                                     .onboardingHint("control-surfaces")
         case .channelGroups:    ControlSurfacesSettingsTab(section: .groups)
@@ -1623,12 +1669,15 @@ private struct SettingsSaveBar: View {
 
 struct GlobalSettingsTab: View {
     @ObservedObject private var vm = AppState.shared.viewModel
+    @ObservedObject private var linkStatus = AppState.shared.linkStatus
     @ObservedObject private var navigator = SettingsNavigator.shared
     @ObservedObject private var coordinator = SettingsSaveCoordinator.shared
 
     /// Read access to the shared global-params draft. Edits go through
     /// `coordinator.draftBinding(...)` so they're tracked centrally.
     private var draft: GlobalSettingsDraft { coordinator.globalDraft }
+
+    private var muteWiredOnly: Bool { !linkStatus.isAvailable(VC.OUTPUT.DAC_MUTE_CONFIG, set: true) }
 
     private func slotLabel(_ slot: Int) -> String {
         let display = slot + 1
@@ -1698,6 +1747,7 @@ struct GlobalSettingsTab: View {
             // MARK: External Mute Control (DAC Hardware Mute — firmware-gated)
             if vm.dacHwMuteSupported {
                 Section {
+                    if muteWiredOnly { WiredOnlyCaption() }
                     // Changing the pin or polarity retargets/reasserts the mute
                     // line while the DAC is running, which can drive a loud
                     // transient straight into the amplifier.
@@ -1747,6 +1797,7 @@ struct GlobalSettingsTab: View {
                     }
                     .toggleStyle(.switch)
                     .watchesPinMap(vm)
+                    .disabled(muteWiredOnly)
 
                     if draft.dacHwMuteConfig.enabled {
                         HStack {
@@ -1762,6 +1813,7 @@ struct GlobalSettingsTab: View {
                             }
                             .labelsHidden()
                             .fixedSize()
+                            .disabled(muteWiredOnly)
                         }
 
                         HStack {
@@ -1781,12 +1833,12 @@ struct GlobalSettingsTab: View {
                                                        current: draft.dacHwMuteConfig.pin == DAC_HW_MUTE_PIN_NONE
                                                            ? nil : draft.dacHwMuteConfig.pin),
                                 selection: draft.dacHwMuteConfig.pin == DAC_HW_MUTE_PIN_NONE ? nil : draft.dacHwMuteConfig.pin,
-                                enabled: vm.pinMapUnavailableReason == nil
+                                enabled: vm.pinEditUnavailableReason(.dacMute) == nil
                             ) { pin in
                                 coordinator.globalDraft.dacHwMuteConfig.pin = pin
                                 coordinator.globalUserEdited = true
                             }
-                            .help(vm.pinMapUnavailableReason ?? "")
+                            .help(vm.pinEditUnavailableReason(.dacMute) ?? "")
                             .frame(width: 92)
                         }
 
@@ -1795,11 +1847,13 @@ struct GlobalSettingsTab: View {
                                        tooltip: "Mute-attack wait before clock-stop",
                                        options: [5, 10, 20, 50, 100],
                                        binding: coordinator.draftBinding(\.dacHwMuteConfig.holdMs))
+                            .disabled(muteWiredOnly)
 
                         globalMsPicker(label: "Release Time",
                                        tooltip: "Wait after un-mute before audio resumes",
                                        options: [0, 5, 10, 20, 50, 100],
                                        binding: coordinator.draftBinding(\.dacHwMuteConfig.releaseMs))
+                            .disabled(muteWiredOnly)
 
                         HStack {
                             Image(systemName: "play.circle")
@@ -2498,6 +2552,7 @@ private struct OnboardingDeveloperSection: View {
 //     outcome via XPORT.STATUS; we surface that inline.
 struct ControlInterfacesSettingsTab: View {
     @ObservedObject private var vm = AppState.shared.viewModel
+    @ObservedObject private var linkStatus = AppState.shared.linkStatus
 
     // Local, editable drafts seeded from the device's live configs.  "Dirty"
     // (Apply enabled) means the draft differs from what the device holds.
@@ -2512,10 +2567,16 @@ struct ControlInterfacesSettingsTab: View {
     private var uartDirty: Bool { uartDraft != vm.uartCtrlConfig }
     private var i2cDirty: Bool { i2cDraft != vm.i2cCtrlConfig }
 
+    private var uartWiredOnly: Bool { !linkStatus.isAvailable(VC.XPORT.UART_CONFIG, set: true) }
+    private var i2cWiredOnly: Bool { !linkStatus.isAvailable(VC.XPORT.I2C_CONFIG, set: true) }
+
     var body: some View {
         Form {
-            uartSection
-            i2cSection
+            if uartWiredOnly || i2cWiredOnly {
+                Section { WiredOnlyCaption() }
+            }
+            uartSection.disabled(uartWiredOnly)
+            i2cSection.disabled(i2cWiredOnly)
 
             Section {
                 Text("Both control interfaces are configured over USB only - an external controller can read the configuration but can never reconfigure or disable the transport it is talking on, so it cannot lock itself out. Settings persist across reboots and survive a factory reset.\n\nUART TX/RX and I2C SDA/SCL must land on GPIOs that carry the matching peripheral mux function; the device validates this when you apply. Fit external pull-ups (2.2k - 4.7k) on the I2C bus.")
@@ -2751,7 +2812,7 @@ struct ControlInterfacesSettingsTab: View {
                 choices: vm.pinChoices(avail, mode: .claim, function: function, role: role,
                                        current: selection.wrappedValue),
                 selection: selection.wrappedValue,
-                enabled: vm.pinMapUnavailableReason == nil
+                enabled: vm.pinEditUnavailableReason(function) == nil
             ) { pin in
                 selection.wrappedValue = pin
                 guard let avail, let group = avail.group(of: pin, role: role) else { return }
@@ -2761,7 +2822,7 @@ struct ControlInterfacesSettingsTab: View {
                     partner.wrappedValue = seat
                 }
             }
-            .help(vm.pinMapUnavailableReason ?? "")
+            .help(vm.pinEditUnavailableReason(function) ?? "")
             .frame(width: 92)
         }
     }
@@ -2950,6 +3011,10 @@ struct LeftAlignedTextField: NSViewRepresentable {
 
 struct ControlSurfacesSettingsTab: View {
     @ObservedObject private var vm = AppState.shared.viewModel
+    @ObservedObject private var linkStatus = AppState.shared.linkStatus
+
+    /// Every binding write is refused over Wi-Fi.
+    private var bindingWiredOnly: Bool { !linkStatus.isAvailable(VC.CS.BINDING, set: true) }
 
     // Local, editable drafts seeded from the device's live bindings.  A slot is
     // "dirty" (Apply enabled) when its draft differs from the live binding.
@@ -3560,7 +3625,8 @@ struct ControlSurfacesSettingsTab: View {
         }
         .menuStyle(.button)
         .fixedSize()
-        .disabled(firstFreeSlot == nil || !vm.isDeviceConnected)
+        .disabled(firstFreeSlot == nil || !vm.isDeviceConnected || bindingWiredOnly)
+        .help(bindingWiredOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
 
         if prominent {
             menu.buttonStyle(.borderedProminent).controlSize(.regular)
@@ -4714,7 +4780,8 @@ struct ControlSurfacesSettingsTab: View {
         }
         .menuStyle(.button)
         .fixedSize()
-        .disabled(firstFreeSlot == nil || !vm.isDeviceConnected)
+        .disabled(firstFreeSlot == nil || !vm.isDeviceConnected || bindingWiredOnly)
+        .help(bindingWiredOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
 
         if prominent {
             menu.buttonStyle(.borderedProminent).controlSize(.regular)
@@ -4928,11 +4995,11 @@ struct ControlSurfacesSettingsTab: View {
             }
             .buttonStyle(.borderless)
             .foregroundColor(.secondary)
-            .help("Remove this control")
+            .help(bindingWiredOnly && vm.csBindings[slot].isConfigured ? DeviceLinkStatus.wiredOnlyHelp : "Remove this control")
             // Removing a device-stored binding needs the device; an unapplied
             // draft can be dropped any time.
             .disabled(applyingSlot == slot
-                      || (vm.csBindings[slot].isConfigured && !vm.isDeviceConnected))
+                      || (vm.csBindings[slot].isConfigured && (!vm.isDeviceConnected || bindingWiredOnly)))
         }
         .padding(.vertical, 4)
     }
@@ -5272,12 +5339,12 @@ struct ControlSurfacesSettingsTab: View {
         settingRow(title: title, detail: detail, icon: icon) {
             PinPopUpButton(choices: pinCandidates(slot: slot, type: type, isSecond: isSecond),
                            selection: current == CS_GPIO_UNUSED ? nil : current,
-                           enabled: vm.pinMapUnavailableReason == nil) { newPin in
+                           enabled: vm.pinEditUnavailableReason(.controlSurface) == nil) { newPin in
                 var nb = drafts[slot]
                 if isSecond { nb.gpio1 = newPin } else { nb.gpio0 = newPin }
                 drafts[slot] = nb
             }
-            .help(vm.pinMapUnavailableReason ?? "")
+            .help(vm.pinEditUnavailableReason(.controlSurface) ?? "")
             .frame(width: 92)
         }
     }
@@ -5773,7 +5840,8 @@ struct ControlSurfacesSettingsTab: View {
             Button("Apply") { applySlot(slot) }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(!dirty || applying || csBusy || !vm.isDeviceConnected)
+                .disabled(!dirty || applying || csBusy || !vm.isDeviceConnected || bindingWiredOnly)
+                .help(bindingWiredOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
         }
     }
 
@@ -7409,7 +7477,7 @@ struct ControlSurfacesSettingsTab: View {
             PinPopUpButton(choices: vm.pinChoices(avail, mode: .claim, function: .controlSurface, index: slot,
                                                   role: role, current: current),
                            selection: current,
-                           enabled: vm.pinMapUnavailableReason == nil) { pin in
+                           enabled: vm.pinEditUnavailableReason(.controlSurface) == nil) { pin in
                 var nb = drafts[slot]
                 if role == 0 { nb.gpio0 = pin } else { nb.gpio1 = pin }
                 if let avail, let group = avail.group(of: pin, role: role) {
@@ -7421,7 +7489,7 @@ struct ControlSurfacesSettingsTab: View {
                 }
                 drafts[slot] = nb
             }
-            .help(vm.pinMapUnavailableReason ?? "")
+            .help(vm.pinEditUnavailableReason(.controlSurface) ?? "")
             .frame(width: 92)
         }
     }
@@ -8214,6 +8282,9 @@ struct HardwareSettingsTab: View {
     var section: Page = .outputs
 
     @ObservedObject private var vm = AppState.shared.viewModel
+    @ObservedObject private var linkStatus = AppState.shared.linkStatus
+
+    private func wiredOnly(_ command: VendorCommand) -> Bool { !linkStatus.isAvailable(command, set: true) }
     @ObservedObject private var telemetry = AppState.shared.viewModel.telemetry
     @State private var statusMessage: String?
     @State private var statusIsError = false
@@ -8309,9 +8380,9 @@ struct HardwareSettingsTab: View {
         let stateBlocked = avail?.status == VC_ERR_STATE_STATUS
         return PinPopUpButton(choices: vm.pinChoices(avail, mode: m, function: function, index: index, current: current),
                               selection: current,
-                              enabled: !blocked && !stateBlocked && vm.pinMapUnavailableReason == nil,
+                              enabled: !blocked && !stateBlocked && vm.pinEditUnavailableReason(function) == nil,
                               onSelect: onSelect)
-            .help(vm.pinMapUnavailableReason ?? "")
+            .help(vm.pinEditUnavailableReason(function) ?? "")
             .frame(width: 92)
     }
 
@@ -8716,6 +8787,7 @@ struct HardwareSettingsTab: View {
             // section there.
             if section == .i2s && !isSTM32 {
             Section {
+                if wiredOnly(VC.CLOCK.I2S_BCK_PIN) { WiredOnlyCaption() }
                 HStack {
                     Image(systemName: "waveform.path")
                         .font(.system(size: 12))
@@ -8793,6 +8865,7 @@ struct HardwareSettingsTab: View {
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .fixedSize()
+                        .disabled(wiredOnly(VC.CLOCK.I2S_CLOCK_PIN_MODE))
                     }
 
                     // Slave-pair BCK picker.  Editable only in SPLIT; shown as
@@ -8863,7 +8936,7 @@ struct HardwareSettingsTab: View {
                     }
                 }
                 .toggleStyle(.switch)
-                .disabled(vm.i2sSlaveActive)
+                .disabled(vm.i2sSlaveActive || wiredOnly(VC.CLOCK.MCK_ENABLE))
 
                 HStack {
                     Image(systemName: "clock")
@@ -8934,7 +9007,7 @@ struct HardwareSettingsTab: View {
                     }
                     .labelsHidden()
                     .fixedSize()
-                    .disabled(mck256UnsupportedAtCurrentRate || vm.i2sSlaveActive)
+                    .disabled(mck256UnsupportedAtCurrentRate || vm.i2sSlaveActive || wiredOnly(VC.CLOCK.MCK_MULTIPLIER))
                 }
 
                 if mck256UnsupportedAtCurrentRate {
@@ -9184,6 +9257,8 @@ struct HardwareSettingsTab: View {
                             .labelsHidden()
                             .pickerStyle(.segmented)
                             .fixedSize()
+                            .disabled(wiredOnly(VC.CLOCK.I2S_CLOCK_MODE))
+                            .help(wiredOnly(VC.CLOCK.I2S_CLOCK_MODE) ? DeviceLinkStatus.wiredOnlyHelp : "")
                         }
 
                         // Live lock indicator, shown while the device is actually
@@ -9613,12 +9688,14 @@ struct HardwareSettingsTab: View {
                         statusRow
                         Spacer(minLength: 0)
                         if !isSTM32 {
+                            let pinsLocked = !vm.isDeviceConnected || wiredOnly(VC.OUTPUT.PIN)
                             Button("Reset Pins") {
                                 resetToDefaults()
                             }
                             .buttonStyle(.plain)
-                            .foregroundColor(vm.isDeviceConnected ? .accentColor : .secondary.opacity(0.5))
-                            .disabled(!vm.isDeviceConnected)
+                            .foregroundColor(pinsLocked ? .secondary.opacity(0.5) : .accentColor)
+                            .disabled(pinsLocked)
+                            .help(wiredOnly(VC.OUTPUT.PIN) ? DeviceLinkStatus.wiredOnlyHelp : "")
                         }
                     }
                 }
@@ -10101,7 +10178,7 @@ struct HardwareSettingsTab: View {
         // menu lists pairs. The face shows the device's actual right pin.
         let right = vm.outputPinsR[slot]
         return PinPopUpButton(choices: choices, selection: vm.outputPins[slot],
-                              enabled: vm.pinMapUnavailableReason == nil,
+                              enabled: vm.pinEditUnavailableReason(isPWM ? .pwmOut : .output) == nil,
                               faceTitle: isPWM ? { "GPIO \($0)/\(right)" } : nil,
                               rowTitle: isPWM ? { "GPIO \($0)/\($0 ^ 1)" } : nil) { pin in
             if isPWM {
@@ -10111,7 +10188,7 @@ struct HardwareSettingsTab: View {
                 setPinForOutput(slot, pin: pin)
             }
         }
-        .help(vm.pinMapUnavailableReason ?? (isPWM ? "Left channel pin / right channel pin." : ""))
+        .help(vm.pinEditUnavailableReason(isPWM ? .pwmOut : .output) ?? (isPWM ? "Left channel pin / right channel pin." : ""))
         // Fixed width sized for the longest label ("GPIO 28/29") so every pin
         // selector is the same width, right-aligned to the row edge.
         .frame(width: 112, alignment: .trailing)
@@ -11522,14 +11599,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let resumeSharing = UserDefaults.standard.bool(forKey: "LinkSharingEnabled")
         Logger(subsystem: "WeebLabs.DSPi-Console", category: "link")
             .notice("Launch: sharing preference is \(resumeSharing, privacy: .public)")
-        if resumeSharing {
+        if resumeSharing && !USBDevice.hardwareDisabled {
             _ = AppState.shared.linkService
         }
         // Likewise the hub browser: shared devices from other hubs reach the
         // picker only once the coordinator exists, so build it now if it has
         // anything to look for.
         let defaults = UserDefaults.standard
-        if defaults.bool(forKey: "LinkLookForHubs")
+        if !USBDevice.hardwareDisabled, defaults.bool(forKey: "LinkLookForHubs")
             || !(defaults.stringArray(forKey: "LinkManualHubs") ?? []).isEmpty {
             _ = AppState.shared.linkClientCoordinator
         }
@@ -11554,6 +11631,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async { menuBar.minimise() }
             }
         }
+
+        // Wi-Fi device links run only once a device has been adopted here.
+        MainActor.assumeIsolated { _ = AppState.shared.linkStatusFeeder; AppState.shared.startWiFiLinks() }
 
         // Not under XCTest: the test bundle runs inside the app, and an update
         // alert there would sit modal and stall the run.
@@ -11741,6 +11821,7 @@ struct DSPi_ConsoleApp: App {
     // whole `.commands` tree on every tick, making open submenus flicker.
     // PlatformInfo changes on connect; AutoEQManager drives the favorites menu.
     @ObservedObject private var platform = PlatformInfo.shared
+    @ObservedObject private var linkStatus = AppState.shared.linkStatus
     @ObservedObject private var autoEQ = AutoEQManager.shared
 
     /// Whether the menu bar item is present.  The scene inserts and removes
@@ -11932,6 +12013,8 @@ struct DSPi_ConsoleApp: App {
                 Button("Factory Reset...") {
                     ToolsMenuActions.factoryReset()
                 }
+                .disabled(!linkStatus.isAvailable(VC.STORE.FACTORY_RESET, set: true))
+                .help(linkStatus.isAvailable(VC.STORE.FACTORY_RESET, set: true) ? "" : DeviceLinkStatus.wiredOnlyHelp)
 
                 // STM32H723 firmware cannot self-reboot into a USB bootloader
                 // — there's no UF2 path on that platform, so hide the entry

@@ -451,11 +451,14 @@ final class NetworkTransport: DeviceTransport {
         }
     }
 
+    /// `link` is the hub's own link to the board: over Wi-Fi there, firmware
+    /// installs and wired-only commands are unavailable here too.
     static func device(from info: LinkDeviceInfo, hubID: String, hubName: String) -> DSPiDevice {
         DSPiDevice(serial: info.serial, locationID: 0,
                    hub: RemoteHubRef(hubID: hubID, hubName: hubName,
                                      handle: UInt8(truncatingIfNeeded: info.handle)),
-                   remoteName: info.name)
+                   remoteName: info.name,
+                   link: info.link.flatMap { LinkDeviceLink(rawValue: $0.rawValue) })
     }
 
     // MARK: - DeviceTransport

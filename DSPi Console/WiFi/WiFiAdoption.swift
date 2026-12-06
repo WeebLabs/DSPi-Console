@@ -1,0 +1,647 @@
+//
+//  WiFiAdoption.swift
+//  DSPi Console
+//
+//  Sets a device up for Wi-Fi control while it is attached over USB: joins
+//  a network, provisions the control token and records the device.  Command
+//  sequences follow the firmware's tools/radio/wifi_setup.py and udp_ctrl.py;
+//  token rules are DSPi-Link spec 9.1.2.  Logic only, the Settings UI binds.
+//
+
+import Foundation
+import Combine
+
+// MARK: - Device values
+
+/// RADIO.WIFI_STATUS byte 0 (firmware radio/wifi_join.h, append only).
+enum WiFiJoinState: Equatable {
+    case off, waitRadio, joining, joined, retryWait, failed
+    case other(UInt8)
+
+    init(raw: UInt8) {
+        switch raw {
+        case 0: self = .off
+        case 1: self = .waitRadio
+        case 2: self = .joining
+        case 3: self = .joined
+        case 4: self = .retryWait
+        case 5: self = .failed
+        default: self = .other(raw)
+        }
+    }
+}
+
+/// RADIO.WIFI_STATUS byte 1.
+enum WiFiJoinReason: Equatable {
+    case none, notFound, authFailed, handshake, joinFailed, timeout, linkLost, ioctl, badConfig, radio
+    case other(UInt8)
+
+    init(raw: UInt8) {
+        let all: [WiFiJoinReason] = [.none, .notFound, .authFailed, .handshake, .joinFailed, .timeout,
+                                     .linkLost, .ioctl, .badConfig, .radio]
+        self = Int(raw) < all.count ? all[Int(raw)] : .other(raw)
+    }
+
+    var text: String {
+        switch self {
+        case .none: return "no reason given"
+        case .notFound: return "network not found"
+        case .authFailed: return "authentication failed"
+        case .handshake: return "the security handshake failed"
+        case .joinFailed: return "the network refused the join"
+        case .timeout: return "the join took too long"
+        case .linkLost: return "the connection was lost"
+        case .ioctl: return "the radio refused the request"
+        case .badConfig: return "the stored settings are unusable"
+        case .radio: return "the radio restarted"
+        case .other(let raw): return "reason \(raw)"
+        }
+    }
+}
+
+/// RADIO.WIFI_COMMIT security byte.
+enum WiFiSecurity: UInt8, CaseIterable {
+    case auto = 0, open = 1, wpa2 = 2, wpa3 = 3, wpa2wpa3 = 4
+}
+
+/// Whether the device holds a control token, and whether this Mac has it.
+/// The token cannot be read back, so "this Mac" means the keychain holds one
+/// for the serial, not that the two were compared.
+enum WiFiTokenState: Equatable {
+    case setOnThisMac, setByAnotherMac, notSet
+}
+
+/// What the Settings UI shows for one device's radio.
+struct RadioSnapshot: Equatable {
+    var serial: String
+    /// Lower-case, colon separated.
+    var mac: String
+    var wifiState: WiFiJoinState
+    var wifiReason: WiFiJoinReason
+    var wifiEnabled: Bool
+    /// The stored network, nil when none.
+    var ssid: String?
+    /// Only while joined.
+    var rssi: Int?
+    var channel: Int?
+    /// Only while the device holds a DHCP address.
+    var ipAddress: String?
+    /// The stored enable bit, and whether the UDP service is running.
+    var controlEnabled: Bool
+    var controlLive: Bool
+    var tokenState: WiFiTokenState
+    /// Port in use, and the stored one (0 means the default).
+    var port: UInt16
+    var storedPort: UInt16
+}
+
+/// Reply layouts of the RADIO page commands adoption reads.
+enum RadioReplies {
+    struct WiFiStatus {
+        var state: WiFiJoinState
+        var reason: WiFiJoinReason
+        var flags: UInt8
+        var rssi: Int8
+        var channel: UInt8
+        var attempts: UInt16
+        var joins: UInt16
+        /// A radio settings flash write is queued (flag 4).
+        var writePending: Bool { flags & 0x04 != 0 }
+        var enabled: Bool { flags & 0x02 != 0 }
+    }
+
+    struct CtrlConfig {
+        var bits: UInt8
+        var flags: UInt8
+        var storedPort: UInt16
+        var portInUse: UInt16
+        var tokenProvisioned: Bool { flags & 0x01 != 0 }
+        var udpLive: Bool { flags & 0x04 != 0 }
+    }
+
+    static let statusLength: UInt16 = 32
+    static let serialLength: UInt16 = 16
+    static let wifiStatusLength: UInt16 = 40
+    static let ssidLength: UInt16 = 33
+    static let netStatusLength: UInt16 = 68
+    static let ctrlConfigLength: UInt16 = 8
+
+    static func mac(fromStatus d: Data) -> String? {
+        let b = [UInt8](d)
+        guard b.count >= 18 else { return nil }
+        return WiFiDeviceRecord.macString(Data(b[12..<18]))
+    }
+
+    static func serial(_ d: Data) -> String? {
+        let s = String(decoding: d.prefix { $0 != 0 }, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+        return s.isEmpty ? nil : s
+    }
+
+    static func wifiStatus(_ d: Data) -> WiFiStatus? {
+        let b = [UInt8](d)
+        guard b.count >= Int(wifiStatusLength) else { return nil }
+        return WiFiStatus(state: WiFiJoinState(raw: b[0]), reason: WiFiJoinReason(raw: b[1]), flags: b[3],
+                          rssi: Int8(bitPattern: b[4]), channel: b[5],
+                          attempts: WiFiWire.le16(b, 12), joins: WiFiWire.le16(b, 14))
+    }
+
+    static func ssid(_ d: Data) -> String? {
+        let b = [UInt8](d)
+        guard let n = b.first, n > 0, b.count >= 1 + Int(min(n, 32)) else { return nil }
+        return String(decoding: b[1..<(1 + Int(min(n, 32)))], as: UTF8.self)
+    }
+
+    /// The address in use (NET_STATUS flag 2), dotted.
+    static func ipAddress(fromNetStatus d: Data) -> String? {
+        let b = [UInt8](d)
+        guard b.count >= 8, b[1] & 0x02 != 0 else { return nil }
+        return b[4..<8].map(String.init).joined(separator: ".")
+    }
+
+    static func ctrlConfig(_ d: Data) -> CtrlConfig? {
+        let b = [UInt8](d)
+        guard b.count >= Int(ctrlConfigLength) else { return nil }
+        return CtrlConfig(bits: b[0], flags: b[1], storedPort: WiFiWire.le16(b, 2), portInUse: WiFiWire.le16(b, 4))
+    }
+
+    /// RADIO.CTRL_CONFIG SET: u8 enable bits (1 UDP), u8 0, u16 port.
+    static func ctrlConfigPayload(udp: Bool, port: UInt16) -> Data {
+        Data([udp ? 1 : 0, 0, UInt8(truncatingIfNeeded: port), UInt8(truncatingIfNeeded: port >> 8)])
+    }
+}
+
+// MARK: - Model state
+
+enum WiFiAdoptionError: Error, Equatable {
+    case wrongPassphrase
+    case networkNotFound
+    case noAddress
+    case joinFailed(WiFiJoinReason)
+    case radioAbsent
+    case tokenUnknownHere
+    case deviceRefused(LinkStatus)
+    case timedOut
+    case notOverUSB
+    case invalidSSID
+    case invalidPassphrase
+    case invalidCountry
+    case invalidPort
+    case keychainUnavailable
+
+    var userMessage: String {
+        switch self {
+        case .wrongPassphrase:
+            return "The network rejected the passphrase. Check it and try again."
+        case .networkNotFound:
+            return "The device could not find that network. Check the name and that it is in range."
+        case .noAddress:
+            return "The device joined the network but did not get an address from it."
+        case .joinFailed(let reason):
+            return "The device could not join the network (\(reason.text))."
+        case .radioAbsent:
+            return "This device has no Wi-Fi radio, or its firmware was built without one."
+        case .tokenUnknownHere:
+            return "Wi-Fi control on this device was set up from another Mac. Replace its access key to control it from this Mac."
+        case .deviceRefused(let status):
+            return "The device refused the change: \(VendorRefusal(command: VC.RADIO.STATUS, value: 0, status: status).reason)."
+        case .timedOut:
+            return "The device did not finish in time. Try again."
+        case .notOverUSB:
+            return "Connect the device over USB to change its Wi-Fi settings."
+        case .invalidSSID:
+            return "A network name is 1 to 32 bytes long."
+        case .invalidPassphrase:
+            return "A passphrase is 8 to 63 characters, or 64 hexadecimal digits."
+        case .invalidCountry:
+            return "A country code is two letters."
+        case .invalidPort:
+            return "The port must be 1024 or above."
+        case .keychainUnavailable:
+            return "The access key could not be saved in the keychain."
+        }
+    }
+}
+
+enum WiFiJoinStage: Equatable {
+    case settingCountry, sendingNetwork, saving, connecting, waitingForAddress
+}
+
+enum WiFiAdoptionState: Equatable {
+    case idle
+    case reading
+    case radioAbsent
+    case ready(RadioSnapshot)
+    case joining(WiFiJoinStage)
+    case joined
+    case enablingControl
+    case controlOn
+    /// The device holds a token this Mac does not: nothing is written until
+    /// `confirmReplaceToken()`, since replacing it locks out its holder.
+    case needsTokenReplaceConfirmation
+    case disablingControl
+    case forgettingNetwork
+    case failed(WiFiAdoptionError)
+}
+
+/// Every wait and poll adoption does.  Tests pass short ones.
+struct WiFiAdoptionTiming {
+    /// One SET's answer.
+    var setTimeout: TimeInterval = 10
+    /// A queued radio settings flash write (WIFI_STATUS flag 4) to finish.
+    var writeTimeout: TimeInterval = 8
+    var writePoll: TimeInterval = 0.1
+    /// From the settings write to JOINED or FAILED.
+    var joinTimeout: TimeInterval = 60
+    var joinPoll: TimeInterval = 0.25
+    /// NOT_FOUND attempts in a row before giving up early; the firmware
+    /// itself keeps retrying a missing network.
+    var notFoundAttempts = 3
+    /// From JOINED to a DHCP address in use.
+    var addressTimeout: TimeInterval = 20
+    var addressPoll: TimeInterval = 0.25
+    /// From the CTRL_CONFIG write to the token and UDP flags reading back.
+    var liveTimeout: TimeInterval = 5
+    var livePoll: TimeInterval = 0.1
+    /// VC_ERR_BUSY resends of CTRL_TOKEN and CTRL_CONFIG, beyond the
+    /// transport's own short retries.  The stage stays busy while open.
+    var busyAttempts = 50
+    var busyInterval: TimeInterval = 0.1
+
+    static let standard = WiFiAdoptionTiming()
+}
+
+// MARK: - Model
+
+/// Drives one device's radio set-up over its USB transport.  Call the actions
+/// on the main thread; device work runs on a private queue and state is
+/// published on the main thread.  One action runs at a time; others are ignored.
+final class WiFiAdoption: ObservableObject {
+    @Published private(set) var state: WiFiAdoptionState = .idle
+    /// The latest radio reading, kept across action states.
+    @Published private(set) var snapshot: RadioSnapshot?
+    @Published private(set) var isWorking = false
+
+    private let transport: DeviceTransport
+    private let isLocalUSB: () -> Bool
+    private let tokens: WiFiTokenStore
+    private let records: WiFiDeviceRecords
+    private let timing: WiFiAdoptionTiming
+    private let queue = DispatchQueue(label: "com.weeblabs.dspi-console.wifi-adoption")
+    /// Main thread only.
+    private var pendingPort: UInt16 = 0
+
+    /// `isLocalUSB` is asked before every action: the token and passphrase
+    /// commands are USB only, and adoption must never run over a hub or Wi-Fi.
+    init(transport: DeviceTransport, isLocalUSB: @escaping () -> Bool,
+         tokens: WiFiTokenStore = WiFiTokenStore(), records: WiFiDeviceRecords = WiFiDeviceRecords(),
+         timing: WiFiAdoptionTiming = .standard) {
+        self.transport = transport
+        self.isLocalUSB = isLocalUSB
+        self.tokens = tokens
+        self.records = records
+        self.timing = timing
+    }
+
+    // MARK: Actions
+
+    /// GETs only, so it also runs over Wi-Fi or a hub to fill the read-only page.
+    func refresh() {
+        let usb = isLocalUSB()
+        run(.reading, needsUSB: false) { [self] in
+            do {
+                let snap = try readSnapshot()
+                if usb { refreshRecord(snap) }
+                return .ready(snap)
+            } catch WiFiAdoptionError.radioAbsent {
+                return .radioAbsent
+            }
+        }
+    }
+
+    /// The passphrase goes to the device and is dropped; Console never keeps it.
+    /// An empty one is only valid with `.auto` (open network) or `.open`.
+    func join(ssid: String, passphrase: String, security: WiFiSecurity = .auto, country: String? = nil) {
+        let ssidBytes = Array(ssid.utf8)
+        var key = security == .open ? [] : Array(passphrase.utf8)
+        let cc = country.map { $0.trimmingCharacters(in: .whitespaces).uppercased() }.flatMap { $0.isEmpty ? nil : $0 }
+        let validation = Self.validate(ssid: ssidBytes, key: key, security: security, country: cc)
+        run(.joining(.sendingNetwork)) { [self] in
+            defer { Self.wipe(&key) }
+            if let validation { throw validation }
+            try ensureRadio()
+            if let cc {
+                post(.joining(.settingCountry))
+                try write(VC.RADIO.WIFI_COUNTRY, data: Data(cc.utf8))
+                try waitForWrite()
+            }
+            post(.joining(.sendingNetwork))
+            try write(VC.RADIO.WIFI_SSID, data: Data(ssidBytes))
+            if !key.isEmpty {
+                try write(VC.RADIO.WIFI_PASSPHRASE, value: 0, data: Data(key.prefix(32)))
+                if key.count > 32 {
+                    try write(VC.RADIO.WIFI_PASSPHRASE, value: 1, data: Data(key[32...]))
+                }
+            }
+            Self.wipe(&key)
+            try write(VC.RADIO.WIFI_COMMIT, data: Data([security.rawValue]))
+            post(.joining(.saving))
+            // Read at once: the reply reuses the control buffer the passphrase
+            // went through, and its join count tells the new join from the old.
+            let baseline = try readWiFiStatus()
+            try waitForWrite()
+            post(.joining(.connecting))
+            try waitForJoin(after: baseline)
+            post(.joining(.waitingForAddress))
+            try waitForAddress()
+            publish(try readSnapshot())
+            return .joined
+        }
+    }
+
+    /// Provision a fresh token and switch UDP control on.  Port 0 is the
+    /// firmware default.  Asks first when the device holds a token this Mac lacks.
+    func enableControl(port: UInt16 = 0) {
+        pendingPort = port
+        run(.enablingControl) { [self] in try provision(port: port, allowReplace: false) }
+    }
+
+    /// After `.needsTokenReplaceConfirmation`: overwrite the other holder's token.
+    func confirmReplaceToken() {
+        guard state == .needsTokenReplaceConfirmation else { return }
+        let port = pendingPort
+        run(.enablingControl) { [self] in try provision(port: port, allowReplace: true) }
+    }
+
+    /// After `.needsTokenReplaceConfirmation`: leave the device as it is.
+    func declineReplaceToken() {
+        guard state == .needsTokenReplaceConfirmation else { return }
+        state = .failed(.tokenUnknownHere)
+    }
+
+    /// A new token on the stored port; any other holder loses access.
+    func regenerateToken() {
+        run(.enablingControl) { [self] in
+            let ctrl = try readCtrlConfig()
+            return try provision(port: ctrl.storedPort, allowReplace: true)
+        }
+    }
+
+    /// Switch UDP control off, keeping the stored port.  The token stays on
+    /// the device and in the keychain, so switching back on needs no new one.
+    func disableControl() {
+        run(.disablingControl) { [self] in
+            try ensureRadio()
+            let ctrl = try readCtrlConfig()
+            try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
+                                  data: RadioReplies.ctrlConfigPayload(udp: false, port: ctrl.storedPort))
+            try waitForWrite()
+            let snap = try readSnapshot()
+            return .ready(snap)
+        }
+    }
+
+    /// Forget the stored network (WIFI_FORGET scope 0), keeping other radio settings.
+    func forgetNetwork() {
+        run(.forgettingNetwork) { [self] in
+            try ensureRadio()
+            try write(VC.RADIO.WIFI_FORGET, data: Data([0]))
+            try waitForWrite()
+            let snap = try readSnapshot()
+            return .ready(snap)
+        }
+    }
+
+    // MARK: Runner
+
+    private func run(_ initial: WiFiAdoptionState, needsUSB: Bool = true,
+                     _ body: @escaping () throws -> WiFiAdoptionState) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.run(initial, needsUSB: needsUSB, body) }
+            return
+        }
+        guard !isWorking else { return }
+        guard !needsUSB || isLocalUSB() else { state = .failed(.notOverUSB); return }
+        isWorking = true
+        state = initial
+        queue.async { [self] in
+            let final: WiFiAdoptionState
+            do {
+                final = try body()
+            } catch let error as WiFiAdoptionError {
+                final = .failed(error)
+            } catch {
+                final = .failed(.timedOut)
+            }
+            DispatchQueue.main.async {
+                if case .ready(let snap) = final { self.snapshot = snap }
+                self.state = final
+                self.isWorking = false
+            }
+        }
+    }
+
+    private func post(_ s: WiFiAdoptionState) {
+        DispatchQueue.main.async { self.state = s }
+    }
+
+    private func publish(_ snap: RadioSnapshot) {
+        DispatchQueue.main.async { self.snapshot = snap }
+    }
+
+    // MARK: Steps (work queue)
+
+    private func provision(port: UInt16, allowReplace: Bool) throws -> WiFiAdoptionState {
+        guard port == 0 || port >= 1024 else { throw WiFiAdoptionError.invalidPort }
+        let snap = try readSnapshot()
+        publish(snap)
+        if snap.tokenState == .setByAnotherMac && !allowReplace {
+            return .needsTokenReplaceConfirmation
+        }
+        let saved = tokens.saveState(forSerial: snap.serial)
+        // Keychain first: a token on the device that no keychain holds locks everyone out.
+        let token = tokens.makeToken()
+        guard tokens.store(token, forSerial: snap.serial) else {
+            throw WiFiAdoptionError.keychainUnavailable
+        }
+        do {
+            try writeRetryingBusy(VC.RADIO.CTRL_TOKEN, data: token)
+        } catch {
+            tokens.restore(saved)
+            throw error
+        }
+        try waitForWrite()
+        try writeRetryingBusy(VC.RADIO.CTRL_CONFIG, data: RadioReplies.ctrlConfigPayload(udp: true, port: port))
+        try waitForWrite()
+        let ctrl = try poll(timeout: timing.liveTimeout, interval: timing.livePoll) { () -> RadioReplies.CtrlConfig? in
+            let c = try readCtrlConfig()
+            return c.tokenProvisioned && c.udpLive ? c : nil
+        }
+        let existing = records.record(forSerial: snap.serial)
+        records.save(WiFiDeviceRecord(serial: snap.serial, mac: snap.mac,
+                                      port: ctrl.portInUse != 0 ? ctrl.portInUse : WiFiTuning.defaultPort,
+                                      lastHost: snap.ipAddress ?? existing?.lastHost,
+                                      adoptedAt: existing?.adoptedAt ?? Date()))
+        publish(try readSnapshot())
+        return .controlOn
+    }
+
+    private func waitForJoin(after baseline: RadioReplies.WiFiStatus) throws {
+        let deadline = Date().addingTimeInterval(timing.joinTimeout)
+        while true {
+            let w = try readWiFiStatus()
+            if w.state == .joined && w.joins != baseline.joins { return }
+            if w.state == .failed { throw Self.failure(for: w.reason) }
+            if w.reason == .notFound,
+               w.attempts &- baseline.attempts >= UInt16(clamping: timing.notFoundAttempts) {
+                throw WiFiAdoptionError.networkNotFound
+            }
+            if Date() >= deadline {
+                switch w.reason {
+                case .authFailed, .handshake: throw WiFiAdoptionError.wrongPassphrase
+                case .notFound: throw WiFiAdoptionError.networkNotFound
+                default: throw WiFiAdoptionError.timedOut
+                }
+            }
+            Thread.sleep(forTimeInterval: timing.joinPoll)
+        }
+    }
+
+    private func waitForAddress() throws {
+        do {
+            _ = try poll(timeout: timing.addressTimeout, interval: timing.addressPoll) { () -> String? in
+                RadioReplies.ipAddress(fromNetStatus: try read(VC.RADIO.NET_STATUS, RadioReplies.netStatusLength))
+            }
+        } catch WiFiAdoptionError.timedOut {
+            throw WiFiAdoptionError.noAddress
+        }
+    }
+
+    /// Until no radio settings write is queued.  A failed read is retried,
+    /// as the firmware tools do: the flash write can stall a transfer.
+    private func waitForWrite() throws {
+        let deadline = Date().addingTimeInterval(timing.writeTimeout)
+        while Date() < deadline {
+            if let w = try? readWiFiStatus(), !w.writePending { return }
+            Thread.sleep(forTimeInterval: timing.writePoll)
+        }
+        throw WiFiAdoptionError.timedOut
+    }
+
+    private func poll<T>(timeout: TimeInterval, interval: TimeInterval, _ check: () throws -> T?) throws -> T {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if let v = try check() { return v }
+            if Date() >= deadline { throw WiFiAdoptionError.timedOut }
+            Thread.sleep(forTimeInterval: interval)
+        }
+    }
+
+    private func readSnapshot() throws -> RadioSnapshot {
+        try ensureRadio()
+        guard let mac = RadioReplies.mac(fromStatus: try read(VC.RADIO.STATUS, RadioReplies.statusLength)),
+              let serial = RadioReplies.serial(try read(VC.SYS.SERIAL, RadioReplies.serialLength)) else {
+            throw WiFiAdoptionError.deviceRefused(.error)
+        }
+        let wifi = try readWiFiStatus()
+        let ssid = RadioReplies.ssid(try read(VC.RADIO.WIFI_SSID, RadioReplies.ssidLength))
+        let ip = RadioReplies.ipAddress(fromNetStatus: try read(VC.RADIO.NET_STATUS, RadioReplies.netStatusLength))
+        let ctrl = try readCtrlConfig()
+        let tokenState: WiFiTokenState = !ctrl.tokenProvisioned ? .notSet
+            : tokens.hasToken(forSerial: serial) ? .setOnThisMac : .setByAnotherMac
+        let joined = wifi.state == .joined
+        return RadioSnapshot(serial: serial, mac: mac, wifiState: wifi.state, wifiReason: wifi.reason,
+                             wifiEnabled: wifi.enabled, ssid: ssid,
+                             rssi: joined ? Int(wifi.rssi) : nil, channel: joined ? Int(wifi.channel) : nil,
+                             ipAddress: ip, controlEnabled: ctrl.bits & 0x01 != 0, controlLive: ctrl.udpLive,
+                             tokenState: tokenState, port: ctrl.portInUse, storedPort: ctrl.storedPort)
+    }
+
+    /// The spec has the stored MAC refreshed on every USB attach.
+    private func refreshRecord(_ snap: RadioSnapshot) {
+        guard let r = records.record(forSerial: snap.serial), r.mac != snap.mac else { return }
+        records.update(serial: snap.serial) { $0.mac = snap.mac }
+    }
+
+    private func ensureRadio() throws {
+        if transport.implements(VC.RADIO.STATUS, set: false) == false { throw WiFiAdoptionError.radioAbsent }
+    }
+
+    private func readWiFiStatus() throws -> RadioReplies.WiFiStatus {
+        guard let w = RadioReplies.wifiStatus(try read(VC.RADIO.WIFI_STATUS, RadioReplies.wifiStatusLength)) else {
+            throw WiFiAdoptionError.deviceRefused(.vcLength)
+        }
+        return w
+    }
+
+    private func readCtrlConfig() throws -> RadioReplies.CtrlConfig {
+        guard let c = RadioReplies.ctrlConfig(try read(VC.RADIO.CTRL_CONFIG, RadioReplies.ctrlConfigLength)) else {
+            throw WiFiAdoptionError.deviceRefused(.vcLength)
+        }
+        return c
+    }
+
+    private func read(_ command: VendorCommand, _ length: UInt16) throws -> Data {
+        switch transport.get(command, length: length) {
+        case .success(let d):
+            guard d.count >= Int(length) else { throw WiFiAdoptionError.deviceRefused(.vcLength) }
+            return d
+        case .failure(let status):
+            throw Self.error(for: status)
+        }
+    }
+
+    private func write(_ command: VendorCommand, value: UInt16 = 0, data: Data) throws {
+        let status = transport.setAndWait(command, value: value, data: data, timeout: timing.setTimeout)
+        guard status == .ok else { throw Self.error(for: status) }
+    }
+
+    private func writeRetryingBusy(_ command: VendorCommand, data: Data) throws {
+        var status = LinkStatus.vcBusy
+        for attempt in 0..<max(1, timing.busyAttempts) {
+            if attempt > 0 { Thread.sleep(forTimeInterval: timing.busyInterval) }
+            status = transport.setAndWait(command, data: data, timeout: timing.setTimeout)
+            guard status == .vcBusy || status == .busy else { break }
+        }
+        guard status == .ok else { throw Self.error(for: status) }
+    }
+
+    // MARK: Helpers
+
+    private static func error(for status: LinkStatus) -> WiFiAdoptionError {
+        switch status {
+        case .vcUnknown: return .radioAbsent
+        case .timeout: return .timedOut
+        default: return .deviceRefused(status)
+        }
+    }
+
+    private static func failure(for reason: WiFiJoinReason) -> WiFiAdoptionError {
+        switch reason {
+        case .authFailed, .handshake: return .wrongPassphrase
+        case .notFound: return .networkNotFound
+        default: return .joinFailed(reason)
+        }
+    }
+
+    private static func validate(ssid: [UInt8], key: [UInt8], security: WiFiSecurity,
+                                 country: String?) -> WiFiAdoptionError? {
+        guard (1...32).contains(ssid.count) else { return .invalidSSID }
+        if key.isEmpty {
+            if security != .auto && security != .open { return .invalidPassphrase }
+        } else if !(8...63).contains(key.count) {
+            let hex = key.count == 64 && key.allSatisfy { isxdigit(Int32($0)) != 0 }
+            if !hex { return .invalidPassphrase }
+        }
+        if let country {
+            guard country.utf8.count == 2, country.utf8.allSatisfy({ (0x41...0x5A).contains($0) }) else {
+                return .invalidCountry
+            }
+        }
+        return nil
+    }
+
+    private static func wipe(_ bytes: inout [UInt8]) {
+        for i in bytes.indices { bytes[i] = 0 }
+        bytes.removeAll()
+    }
+}

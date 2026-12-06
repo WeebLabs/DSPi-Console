@@ -120,7 +120,7 @@ enum LinkDeviceState: String, Codable, Equatable {
 /// How the hub reaches the device.  Tells a client what to expect for
 /// latency and bulk timing.
 enum LinkDeviceLinkKind: String, Codable {
-    case usb, uart
+    case usb, uart, wifi
 }
 
 enum LinkFwPhase: String, Codable {

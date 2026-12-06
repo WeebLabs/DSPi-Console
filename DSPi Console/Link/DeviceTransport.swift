@@ -109,17 +109,28 @@ struct LinkNotification {
     /// each event puts it: PARAM_CHANGED and CS_AUX at 8, BULK_INVALIDATED at
     /// 4, RTA_CONFIG at 16, the two name events at 5.
     var isHostSourced: Bool {
+        guard let source = attributionSource else { return false }
+        return source == 1 || source == 2
+    }
+
+    /// The same test for a device reached over Wi-Fi, where the firmware tags
+    /// our writes PARAM_SRC_UDP and HOST_SET means some USB host.
+    var isUDPSourced: Bool {
+        guard let source = attributionSource else { return false }
+        return source == PARAM_SRC_UDP || source == 2
+    }
+
+    private var attributionSource: UInt8? {
         let offset: Int
         switch eventID {
         case 0x02, 0x0C: offset = 8
         case 0x03: offset = 4
         case NOTIFY_EVT_RTA_CONFIG: offset = 16
         case NOTIFY_EVT_INPUT_SOURCE_NAME, NOTIFY_EVT_DEVICE_NAME: offset = 5
-        default: return false
+        default: return nil
         }
-        guard packet.count > offset else { return false }
-        let source = packet[packet.startIndex + offset]
-        return source == 1 || source == 2
+        guard packet.count > offset else { return nil }
+        return packet[packet.startIndex + offset]
     }
 }
 

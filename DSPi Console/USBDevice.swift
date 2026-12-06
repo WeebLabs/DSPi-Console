@@ -33,6 +33,9 @@ struct DSPiDevice: Identifiable {
     /// one (plugged in here and also behind a bridge, say).  Empty for a
     /// device with a single route.  Only CompositeTransport fills it.
     var routes: [DSPiDevice] = []
+    /// How this entry's end reaches the board: this Mac's own link for a
+    /// local entry, the hub's link for a remote one.  nil when not known.
+    var link: LinkDeviceLink? = nil
     var id: String { serial }
     var displayName: String {
         guard let hub = hub else { return baseName }
@@ -42,7 +45,7 @@ struct DSPiDevice: Identifiable {
     var baseName: String { remoteName ?? "DSPi (\(serial.suffix(8)))" }
     /// How this entry reaches the board, as listed in the picker's submenu.
     var routeLabel: String {
-        guard let hub = hub else { return "via USB (Direct)" }
+        guard let hub = hub else { return link == .wifi ? "via Wi-Fi" : "via USB (Direct)" }
         return "via \(hub.hubName) (\(hub.routeWord))"
     }
     /// Identifies the route, not the board: "local" or the hub id.
@@ -146,8 +149,25 @@ class USBDevice: ObservableObject {
     ///   app's own instance (exclusive access) while a board is plugged in.
     init(startMonitoring: Bool = true) {
         // Just setting up monitoring triggers the initial scan automatically
-        if startMonitoring { setupMonitoring() }
+        if startMonitoring && !Self.hardwareDisabled { setupMonitoring() }
     }
+
+    /// True under XCTest unless `defaults write -g DSPiAllowHardware -bool YES`
+    /// opts in, and whenever DSPI_NO_HARDWARE=1.  Then no board is opened and
+    /// no network feature starts.  The env check is the only reliable signal:
+    /// the scheme's test action does not forward TEST_RUNNER_ variables.
+    static let hardwareDisabled: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        if env["DSPI_NO_HARDWARE"] == "1" { return true }
+        let underTest = env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil || NSClassFromString("XCTestCase") != nil
+        guard underTest else { return false }
+        let global = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)
+        return (global?["DSPiAllowHardware"] as? Bool) != true
+    }()
+
+    /// Whether this instance ever started IOKit monitoring; tests assert it.
+    private(set) var isMonitoring = false
 
     deinit {
         if let port = notificationPort {
@@ -301,6 +321,7 @@ class USBDevice: ObservableObject {
     /// success, otherwise the failing IOKit status.
     /// Does NOT release the service — caller is responsible.
     private func openDevice(service: io_service_t) -> IOReturn {
+        if Self.hardwareDisabled { return kIOReturnNotPermitted }
         var score: Int32 = 0
         var interface: UnsafeMutablePointer<UnsafeMutablePointer<IOCFPlugInInterface>?>?
 
@@ -422,6 +443,7 @@ class USBDevice: ObservableObject {
     /// Scan currently connected DSPi devices and return their serial numbers.
     private func scanAvailableSerials() -> Set<String> {
         var serials = Set<String>()
+        if Self.hardwareDisabled { return serials }
         guard let matchingDict = IOServiceMatching(kIOUSBDeviceClassName) as? NSMutableDictionary else { return serials }
         matchingDict[kUSBVendorID] = NSNumber(value: vendorID)
         matchingDict[kUSBProductID] = NSNumber(value: productID)
@@ -443,6 +465,9 @@ class USBDevice: ObservableObject {
     // MARK: - Monitoring Setup
 
     private func setupMonitoring() {
+        // reconnect() lands here too, not only init.
+        guard !Self.hardwareDisabled else { return }
+        isMonitoring = true
         serialQueue.async {
             // 1. Clean up old port if exists
             if let port = self.notificationPort {

@@ -6,14 +6,14 @@
 //  drives its device as an ordinary hub session, the same path a remote client
 //  uses.  Commands go through the hub's router; "connected" means the hub has
 //  a router for the device, not merely that USB opened it; device lists and
-//  selection still mirror USBDevice, since the hub shares that one device.
-//  See networking_plan.md Phase 1.
+//  selection mirror USBDevice plus the adopted devices reachable over Wi-Fi.
+//  See networking_plan.md Phase 1 and DSPi-Link spec 9.1.2.
 //
 
 import Foundation
 import Combine
 
-final class HubTransport: DeviceTransport {
+final class HubTransport: DeviceTransport, ObservableObject {
     private let hub: LinkHub
     private let usb: USBDevice
     private let localSession: LinkHubSession
@@ -21,7 +21,14 @@ final class HubTransport: DeviceTransport {
 
     /// The local UI is always session 1.
     var session: LinkSessionID { localSession.id }
-    var generation: UInt64 { usb.generation }
+    /// USB's generation plus a count of attachment changes, so a swap between
+    /// USB and Wi-Fi under the same device also retires work queued for it.
+    var generation: UInt64 {
+        epochLock.lock(); defer { epochLock.unlock() }
+        return (attachmentEpoch << 40) &+ usb.generation
+    }
+    private var attachmentEpoch: UInt64 = 0
+    private let epochLock = NSLock()
 
     /// Longest a synchronous GET waits for the router.  The router bounds each
     /// command itself (2 s, bulk 5 s) and answers every one it is handed, so
@@ -49,6 +56,7 @@ final class HubTransport: DeviceTransport {
             self?.notifyFanout.publish(LinkNotification(packet: Self.syntheticBulkInvalidated,
                                                         origin: 0, receivedAt: Date()))
         }
+        followSources()
     }
 
     /// v2 BULK_INVALIDATED with source UNKNOWN (0): version, event, flags, seq,
@@ -60,25 +68,189 @@ final class HubTransport: DeviceTransport {
     var isConnected: Bool { hub.isDeviceAttached }
     var isConnectedPublisher: AnyPublisher<Bool, Never> { hub.isDeviceAttachedPublisher }
 
-    var availableDevices: [DSPiDevice] { usb.availableDevices }
-    var availableDevicesPublisher: AnyPublisher<[DSPiDevice], Never> { usb.availableDevicesPublisher }
-    var selectedDevice: DSPiDevice? { usb.selectedDevice }
-    var selectedDevicePublisher: AnyPublisher<DSPiDevice?, Never> { usb.selectedDevicePublisher }
-    var errorMessage: String? { usb.errorMessage }
-    var errorMessagePublisher: AnyPublisher<String?, Never> { usb.errorMessagePublisher }
+    /// USB devices plus adopted devices reachable over Wi-Fi, one entry per
+    /// serial, USB first.  The selection follows a device the hub holds over
+    /// Wi-Fi, so a failover keeps the same serial selected.
+    var availableDevices: [DSPiDevice] { devicesSubject.value }
+    var availableDevicesPublisher: AnyPublisher<[DSPiDevice], Never> { devicesSubject.eraseToAnyPublisher() }
+    var selectedDevice: DSPiDevice? { selectedSubject.value }
+    var selectedDevicePublisher: AnyPublisher<DSPiDevice?, Never> { selectedSubject.eraseToAnyPublisher() }
+    var errorMessage: String? { errorSubject.value }
+    var errorMessagePublisher: AnyPublisher<String?, Never> { errorSubject.eraseToAnyPublisher() }
+    /// The link the attached device runs over, for the status row.
+    @Published private(set) var currentLink: LinkDeviceLink?
     /// Read from USB, not the hub, so a board the hub never attaches (on
-    /// firmware older than 1.1.7) can still be seen and updated.
-    var deviceProtocol: DeviceProtocolState { usb.deviceProtocol }
+    /// firmware older than 1.1.7) can still be seen and updated.  Over Wi-Fi,
+    /// from the protocol version the hub read.
+    var deviceProtocol: DeviceProtocolState { protocolSubject.value }
     /// Straight to USB: the hub never attaches a legacy board, so no router
     /// could carry it.
     func enterLegacyBootloader() -> LinkStatus { usb.enterLegacyBootloader() }
-    func implements(_ command: VendorCommand, set: Bool) -> Bool? { usb.implements(command, set: set) }
-    var deviceProtocolPublisher: AnyPublisher<DeviceProtocolState, Never> { usb.deviceProtocolPublisher }
+    /// Unknown over Wi-Fi: USB's answer would describe whichever board it has open.
+    func implements(_ command: VendorCommand, set: Bool) -> Bool? {
+        hub.attachment?.link == .wifi ? nil : usb.implements(command, set: set)
+    }
+    var deviceProtocolPublisher: AnyPublisher<DeviceProtocolState, Never> { protocolSubject.eraseToAnyPublisher() }
 
-    func selectDevice(_ device: DSPiDevice) { usb.selectDevice(device) }
+    func selectDevice(_ device: DSPiDevice) {
+        let onUSB = usbDevices.contains { $0.serial == device.serial }
+        if !onUSB, hub.wifiReachable.contains(where: { $0.serial == device.serial }) {
+            hub.selectWiFiDevice(serial: device.serial)
+            return
+        }
+        hub.releaseWiFi()
+        usb.selectDevice(device)
+    }
     func reconnect() { usb.reconnect() }
-    func disconnect() { usb.disconnect() }
-    func markDisconnected() { usb.markDisconnected() }
+    func disconnect() {
+        hub.releaseWiFi()
+        usb.disconnect()
+    }
+    func markDisconnected() {
+        if hub.attachment?.link == .wifi { hub.wifiLinkFailed() } else { usb.markDisconnected() }
+    }
+
+    // MARK: - Merged lists
+
+    private let devicesSubject = CurrentValueSubject<[DSPiDevice], Never>([])
+    private let selectedSubject = CurrentValueSubject<DSPiDevice?, Never>(nil)
+    private let errorSubject = CurrentValueSubject<String?, Never>(nil)
+    private let protocolSubject = CurrentValueSubject<DeviceProtocolState, Never>(.unknown)
+    private var cancellables = Set<AnyCancellable>()
+
+    /// The sources as last emitted.  USBDevice publishes from @Published,
+    /// which fires before the property is stored, so it is never read back.
+    private var usbDevices: [DSPiDevice] = []
+    private var usbSelected: DSPiDevice?
+    /// The last board USB had selected, to tell an unplug from no USB at all.
+    private var lastUSBSerial: String?
+    private var usbError: String?
+    private var usbProtocol: DeviceProtocolState = .unknown
+    private var wifiDevices: [WiFiReachableDevice] = []
+    private var wifiFocus: String?
+    private var wifiError: String?
+    private var attachment: HubAttachment?
+
+    private func followSources() {
+        usb.availableDevicesPublisher
+            .sink { [weak self] in self?.usbDevices = $0; self?.publishAll(forceDevices: true) }
+            .store(in: &cancellables)
+        usb.selectedDevicePublisher
+            .sink { [weak self] device in
+                guard let self else { return }
+                self.usbSelected = device
+                if let device { self.lastUSBSerial = device.serial }
+                self.publishAll(forceSelection: true)
+            }
+            .store(in: &cancellables)
+        usb.errorMessagePublisher
+            .sink { [weak self] in self?.usbError = $0; self?.publishError() }
+            .store(in: &cancellables)
+        usb.deviceProtocolPublisher
+            .sink { [weak self] in self?.usbProtocol = $0; self?.publishProtocol() }
+            .store(in: &cancellables)
+        hub.wifiReachablePublisher
+            .sink { [weak self] in self?.wifiDevices = $0; self?.publishAll() }
+            .store(in: &cancellables)
+        hub.wifiFocusPublisher
+            .sink { [weak self] in self?.wifiFocus = $0; self?.publishAll() }
+            .store(in: &cancellables)
+        hub.wifiErrorPublisher
+            .sink { [weak self] in self?.wifiError = $0; self?.publishError() }
+            .store(in: &cancellables)
+        hub.attachmentPublisher
+            .sink { [weak self] in
+                guard let self else { return }
+                if self.attachment != $0 {
+                    self.epochLock.lock(); self.attachmentEpoch &+= 1; self.epochLock.unlock()
+                }
+                self.attachment = $0
+                if self.currentLink != $0?.link { self.currentLink = $0?.link }
+                self.publishAll()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func publishAll(forceDevices: Bool = false, forceSelection: Bool = false) {
+        publishDevices(force: forceDevices)
+        publishSelection(force: forceSelection)
+        publishError()
+        publishProtocol()
+    }
+
+    /// The serial the hub holds over Wi-Fi, attached or on its way.
+    private var heldOverWiFi: String? {
+        if let a = attachment, a.link == .wifi { return a.serial }
+        return wifiFocus
+    }
+
+    /// The device the selection follows when it is not USB's own.  USB drops
+    /// an unplugged board before the hub hears of it, so the attached device
+    /// holds the selection until the hub has failed over or let go.
+    private var heldSerial: String? {
+        if let held = heldOverWiFi { return held }
+        guard let a = attachment, a.serial == lastUSBSerial,
+              !usbDevices.contains(where: { $0.serial == a.serial }) else { return nil }
+        return a.serial
+    }
+
+    private func wifiEntry(_ serial: String) -> DSPiDevice {
+        DSPiDevice(serial: serial, locationID: 0,
+                   remoteName: wifiDevices.first { $0.serial == serial }?.name, link: .wifi)
+    }
+
+    /// A held device keeps USB as its link until the hub has failed it over.
+    private func heldEntry(_ serial: String) -> DSPiDevice {
+        var entry = wifiEntry(serial)
+        if let a = attachment, a.serial == serial { entry.link = a.link }
+        return entry
+    }
+
+    /// A USB-listed board carries the link the hub has it on, which is
+    /// Wi-Fi only while USB re-enumerates under a device held there.
+    private func usbEntry(_ d: DSPiDevice) -> DSPiDevice {
+        var entry = d
+        entry.link = attachment?.serial == d.serial ? attachment?.link : .usb
+        return entry
+    }
+
+    /// A USB emission always passes through, as it did before Wi-Fi, since
+    /// the composite reacts to every one; a hub change only when it changes.
+    private func publishDevices(force: Bool) {
+        var list = usbDevices.map(usbEntry)
+        var seen = Set(list.map { $0.serial })
+        for d in wifiDevices where seen.insert(d.serial).inserted { list.append(wifiEntry(d.serial)) }
+        if let held = heldSerial, seen.insert(held).inserted { list.append(heldEntry(held)) }
+        let old = devicesSubject.value
+        if force || old.map({ $0.serial }) != list.map({ $0.serial })
+            || old.map({ $0.remoteName }) != list.map({ $0.remoteName })
+            || old.map({ $0.link }) != list.map({ $0.link }) {
+            devicesSubject.send(list)
+        }
+    }
+
+    private func publishSelection(force: Bool) {
+        let selected: DSPiDevice? = heldSerial.map { held in
+            usbDevices.first { $0.serial == held }.map(usbEntry) ?? heldEntry(held)
+        } ?? usbSelected.map(usbEntry)
+        if force || selectedSubject.value?.serial != selected?.serial
+            || selectedSubject.value?.link != selected?.link { selectedSubject.send(selected) }
+    }
+
+    /// USB's "Device Removed" is stale while the hub still holds the device.
+    private func publishError() {
+        let message = wifiError ?? (heldSerial == nil ? usbError : nil)
+        if errorSubject.value != message { errorSubject.send(message) }
+    }
+
+    private func publishProtocol() {
+        var state = usbProtocol
+        if let a = attachment, a.link == .wifi,
+           let p = hub.registry.device(serial: a.serial)?.info.protocolVersion {
+            state = .paged(major: UInt8(clamping: p.major), minor: UInt8(clamping: p.minor))
+        }
+        if protocolSubject.value != state { protocolSubject.send(state) }
+    }
 
     // MARK: - Transfers, through the hub router
 

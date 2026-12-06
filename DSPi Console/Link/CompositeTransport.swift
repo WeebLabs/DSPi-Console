@@ -281,7 +281,8 @@ final class CompositeTransport: DeviceTransport {
     }
 
     /// One entry per board, carrying every route to it in `routes` when there
-    /// is more than one.  The entry itself is the default route: local USB,
+    /// is more than one.  The entry itself is the default route: this Mac's
+    /// own link (USB, else Wi-Fi; the local list has one entry per serial),
     /// then a hub with a session up, then one known only from its TXT record
     /// (its handle is not known yet, and it may be stale).  Within a rank,
     /// hub order wins (Bonjour hubs by name, then manual ones).

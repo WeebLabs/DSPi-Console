@@ -1,0 +1,301 @@
+//
+//  WiFiWire.swift
+//  DSPi Console
+//
+//  The firmware's UDP control framing, the tuning every Wi-Fi piece shares,
+//  and the DISCOVER and DNS-SD parsers.  Pure values, no sockets.  Wire
+//  format: firmware current_architecture.md "UDP control transport" and
+//  DSPi-Link spec 9.1.2; plan in Documentation/wifi_device_support_plan.md.
+//
+
+import Foundation
+
+/// Every Wi-Fi timing and size in one place.  The resend, send count and
+/// offline figures come from the unreviewed Link spec draft (9.1.2).
+enum WiFiTuning {
+    static let defaultPort: UInt16 = 43715
+    static let bonjourServiceType = "_dspi._udp"
+    /// Wait for a reply before sending the same datagram again.
+    static let resendInterval: TimeInterval = 0.25
+    /// Sends per request, the first included, before answering TIMEOUT.
+    static let sendsPerRequest = 4
+    /// HELLO period while notifications are wanted.  The device drops its
+    /// notification peer 10 s after the last authenticated request.
+    static let helloInterval: TimeInterval = 3
+    /// Silence after which a link reads as degraded, then offline.
+    static let degradedAfter: TimeInterval = 4
+    static let offlineAfter: TimeInterval = 10
+    /// How long a USB detach may wait for the Wi-Fi path before the device
+    /// goes offline like any other detach.
+    static let failoverWindow: TimeInterval = 2
+    /// Largest GET reply or SET payload, and the largest datagram the device
+    /// takes.  It drops IP fragments, so nothing longer is ever answered.
+    static let chunkSize = 512
+    static let maxDatagram = 532
+    /// How long a DISCOVER round listens for replies.
+    static let discoverListen: TimeInterval = 1.0
+    /// Pause between attempts to reach a dropped device again; the hub keeps
+    /// trying for the registry's offline grace (60 s).
+    static let reconnectInterval: TimeInterval = 3
+    /// Ceiling on all Link polls the hub sends one device over Wi-Fi.  The bench
+    /// kept audio clean at 5 req/s and through a 200 req/s soak (one request in
+    /// flight, median round trip about 2.4 ms); 50 leaves a 4x margin for the
+    /// UI's own reads and a busier radio.
+    static let maxPollRequestsPerSecond: Double = 50
+}
+
+enum WiFiWire {
+    static let sync: UInt8 = 0xA5
+    static let version: UInt8 = 1
+    static let requestHeaderSize = 20
+    static let replyHeaderSize = 8
+    static let notifyHeaderSize = 6
+    static let tokenLength = 8
+    static let discoverPayloadSize = 48
+
+    enum PacketType: UInt8 {
+        case set = 0x01, get = 0x02, discover = 0x10, hello = 0x20, notify = 0x40
+    }
+    static let replyBit: UInt8 = 0x80
+
+    /// Firmware statuses that exist only on this transport.  The hub consumes
+    /// them and never forwards them (Link spec 8.1).
+    enum AccessStatus: UInt8 {
+        case auth = 0x08       // wrong or no token
+        case disabled = 0x09   // Wi-Fi control switched off
+    }
+
+    /// The UDP `wIndex` carries the page in its high byte and 0 below; USB
+    /// adds its interface number, which the device does not want here.
+    static func wireIndex(_ usbIndex: UInt16) -> UInt16 { usbIndex & 0xFF00 }
+
+    struct Request: Equatable {
+        var type: PacketType
+        var seq: UInt16
+        var token: Data
+        var bRequest: UInt8 = 0
+        var wValue: UInt16 = 0
+        var wIndex: UInt16 = 0
+        var wLength: UInt16 = 0
+        var payload = Data()
+
+        /// A token shorter than 8 bytes is zero padded; DISCOVER sends zeros.
+        func encode() -> Data {
+            var d = Data(capacity: WiFiWire.requestHeaderSize + payload.count)
+            d.append(WiFiWire.sync)
+            d.append(type.rawValue)
+            d.appendLE(seq)
+            var tok = token.prefix(WiFiWire.tokenLength)
+            if tok.count < WiFiWire.tokenLength { tok.append(Data(count: WiFiWire.tokenLength - tok.count)) }
+            d.append(tok)
+            d.append(bRequest)
+            d.append(0)
+            d.appendLE(wValue)
+            d.appendLE(wIndex)
+            d.appendLE(wLength)
+            d.append(payload)
+            return d
+        }
+
+        static func decode(_ d: Data) -> Request? {
+            let b = [UInt8](d)
+            guard b.count >= WiFiWire.requestHeaderSize, b[0] == WiFiWire.sync,
+                  let type = PacketType(rawValue: b[1]) else { return nil }
+            return Request(type: type, seq: le16(b, 2), token: Data(b[4..<12]), bRequest: b[12],
+                           wValue: le16(b, 14), wIndex: le16(b, 16), wLength: le16(b, 18),
+                           payload: Data(b[20...]))
+        }
+    }
+
+    struct Reply: Equatable {
+        /// The request type this answers, without the reply bit.
+        var type: PacketType
+        var seq: UInt16
+        var status: UInt8
+        var payload: Data
+
+        func encode() -> Data {
+            var d = Data([WiFiWire.sync, type.rawValue | WiFiWire.replyBit])
+            d.appendLE(seq)
+            d.append(status)
+            d.append(0)
+            d.appendLE(UInt16(payload.count))
+            d.append(payload)
+            return d
+        }
+    }
+
+    enum Datagram: Equatable {
+        case reply(Reply)
+        /// One notification packet, as on USB.
+        case notification(Data)
+    }
+
+    /// nil for anything that is not a well-formed reply or notification.
+    static func decode(_ d: Data) -> Datagram? {
+        let b = [UInt8](d)
+        guard b.count >= 2, b[0] == sync else { return nil }
+        if b[1] == PacketType.notify.rawValue {
+            guard b.count >= notifyHeaderSize else { return nil }
+            let n = Int(le16(b, 4))
+            guard b.count >= notifyHeaderSize + n else { return nil }
+            return .notification(Data(b[notifyHeaderSize..<(notifyHeaderSize + n)]))
+        }
+        guard b[1] & replyBit != 0, let type = PacketType(rawValue: b[1] & ~replyBit),
+              b.count >= replyHeaderSize else { return nil }
+        let n = Int(le16(b, 6))
+        guard b.count >= replyHeaderSize + n else { return nil }
+        return .reply(Reply(type: type, seq: le16(b, 2), status: b[4],
+                            payload: Data(b[replyHeaderSize..<(replyHeaderSize + n)])))
+    }
+
+    /// A reply status as the command layer sees it.  AUTH and DISABLED mean
+    /// the device is out of reach for control, so they read as NO_DEVICE; the
+    /// link reports which one through `WiFiAccessProblem`.
+    static func linkStatus(_ raw: UInt8) -> LinkStatus {
+        if AccessStatus(rawValue: raw) != nil { return .noDevice }
+        return LinkStatus(decoding: raw)
+    }
+
+    /// The device refuses these over Wi-Fi with VC_ERR_BLOCKED, so the
+    /// transport refuses them locally and the UI can disable them up front.
+    /// STORE.ALL_PARAMS is not one: the transport moves it in chunks.
+    static func isRefusedOverWiFi(_ command: VendorCommand, isSet: Bool) -> Bool {
+        if command == VC.STORE.ALL_PARAMS || command == VC.STORE.ALL_PARAMS_CHUNK { return false }
+        guard let info = VendorCommandRegistry.info(for: command) else { return false }
+        if info.flags.contains(.usbOnly) { return true }
+        return isSet && (info.flags.contains(.setUsbOnly) || info.flags.contains(.wiredOnly))
+    }
+
+    static func le16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
+}
+
+// MARK: - Liveness and access
+
+/// How a Wi-Fi link to one device is doing, from the replies it gets.
+enum WiFiLiveness: Equatable {
+    /// Not started, or stopped.
+    case idle
+    case online
+    /// Silent for `WiFiTuning.degradedAfter`: requests may be timing out.
+    case degraded
+    /// Silent for `WiFiTuning.offlineAfter`, or refused for access.
+    case offline
+}
+
+/// Why the device stopped serving this Mac, as opposed to merely going quiet.
+enum WiFiAccessProblem: Equatable {
+    /// AUTH: someone set a new token over USB.  Recovery is re-adoption over USB.
+    case tokenRejected
+    /// DISABLED: Wi-Fi control was switched off on the device.
+    case controlDisabled
+
+    var userMessage: String {
+        switch self {
+        case .tokenRejected:
+            return "The device rejected this Mac's access token. Connect it over USB to set it up again."
+        case .controlDisabled:
+            return "Wi-Fi control is off on the device. Connect it over USB to turn it on."
+        }
+    }
+}
+
+// MARK: - Discovery
+
+/// One sighting of a device on the network, from a DISCOVER reply or DNS-SD.
+struct WiFiAdvert: Equatable {
+    enum Source: Equatable { case discover, bonjour }
+
+    var source: Source
+    /// The USB serial, once the firmware carries it (see `WiFiIdentityField`).
+    var serial: String?
+    /// Radio MAC, lower-case and colon separated.  DISCOVER only.
+    var mac: String?
+    /// IPv4 address in dotted form, or a host name from DNS-SD.
+    var host: String
+    var port: UInt16
+    /// 0 RP2040, 1 RP2350, as `SYS.PLATFORM` reports.
+    var platform: UInt8?
+    var firmware: FirmwareVersion?
+    var vendorMajor: UInt8?
+    var wireVersion: UInt8?
+    var name: String?
+    /// DISCOVER flag 2: a token is provisioned.  nil when unknown.
+    var tokenProvisioned: Bool?
+    /// DNS-SD instance name, for resolving and for withdrawal.
+    var instance: String?
+}
+
+/// Where the serial sits in each advert: the USB iSerialNumber, 16 upper-case
+/// hex characters, compared as an exact string.  A 48-byte DISCOVER reply or
+/// a TXT record without `sn` predates it; identify by the recorded MAC then.
+enum WiFiIdentityField {
+    /// DISCOVER payload bytes 48 to 63, ASCII with no NUL.  Fields are only
+    /// ever appended, so bytes past 64 are ignored.
+    static let discoverSerialOffset = 48
+    static let serialLength = 16
+    static let txtSerialKey = "sn"
+
+    static func serial(fromDiscoverPayload p: [UInt8]) -> String? {
+        let start = discoverSerialOffset
+        guard p.count >= start + serialLength else { return nil }
+        return validSerial(Array(p[start..<(start + serialLength)]))
+    }
+
+    static func serial(fromTXT txt: [String: String]) -> String? {
+        txt[txtSerialKey].flatMap { validSerial(Array($0.utf8)) }
+    }
+
+    private static func validSerial(_ bytes: [UInt8]) -> String? {
+        guard bytes.count == serialLength,
+              bytes.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0) }) else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
+extension WiFiWire {
+    /// A DISCOVER reply datagram from `host`.  nil unless it is a well-formed
+    /// OK reply of framing version 1; a longer payload is tolerated.
+    static func parseDiscoverReply(_ datagram: Data, host: String) -> WiFiAdvert? {
+        guard case .reply(let r)? = decode(datagram), r.type == .discover, r.status == 0,
+              r.payload.count >= discoverPayloadSize else { return nil }
+        let p = [UInt8](r.payload)
+        guard p[0] == version else { return nil }
+        let mac = p[8..<14].map { String(format: "%02x", $0) }.joined(separator: ":")
+        let nameBytes = p[16..<48].prefix { $0 != 0 }
+        return WiFiAdvert(source: .discover,
+                          serial: WiFiIdentityField.serial(fromDiscoverPayload: p),
+                          mac: mac, host: host, port: le16(p, 14), platform: p[1],
+                          firmware: FirmwareVersion(Int(p[2]), Int(p[3]), Int(p[4]), Int(p[5])),
+                          vendorMajor: p[6], wireVersion: p[0],
+                          name: nameBytes.isEmpty ? nil : String(decoding: nameBytes, as: UTF8.self),
+                          tokenProvisioned: p[7] & 0x02 != 0, instance: nil)
+    }
+
+    /// A resolved `_dspi._udp` instance.  nil when its framing version is
+    /// known and not 1.
+    static func parseBonjour(instance: String, host: String, port: UInt16,
+                             txt: [String: String]) -> WiFiAdvert? {
+        let wire = txt["wire"].flatMap { UInt8($0) }
+        if let wire, wire != version { return nil }
+        let platform: UInt8? = {
+            switch txt["plat"]?.lowercased() {
+            case "rp2040": return 0
+            case "rp2350": return 1
+            default: return nil
+            }
+        }()
+        return WiFiAdvert(source: .bonjour, serial: WiFiIdentityField.serial(fromTXT: txt),
+                          mac: nil, host: host, port: port, platform: platform,
+                          firmware: txt["fw"].flatMap { FirmwareVersion($0) },
+                          vendorMajor: txt["vc"].flatMap { UInt8($0) }, wireVersion: wire,
+                          name: nil, tokenProvisioned: nil, instance: instance)
+    }
+}
+
+fileprivate extension Data {
+    mutating func appendLE(_ v: UInt16) {
+        append(UInt8(truncatingIfNeeded: v))
+        append(UInt8(truncatingIfNeeded: v >> 8))
+    }
+}

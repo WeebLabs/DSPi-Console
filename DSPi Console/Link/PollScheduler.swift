@@ -56,6 +56,9 @@ final class PollScheduler {
     /// Base timer period.  Injected so a test can drive ticks quickly and the
     /// production timer can be coarse.
     let tickResolution: TimeInterval
+    /// Ceiling on executions per second across every session while the device
+    /// runs over Wi-Fi.  Grants are scaled down to fit; nobody is refused.
+    let wifiMaxRequestsPerSecond: Double
 
     // MARK: - Internal state
 
@@ -69,7 +72,9 @@ final class PollScheduler {
         let requestedHz: Double
         /// requestedHz clamped to pollMaxHz, before the budget scale.
         let cappedHz: Double
-        /// cappedHz after the session's budget scale; this is what was granted.
+        /// cappedHz after the session's budget scale.
+        var budgetHz: Double = 0
+        /// budgetHz after the Wi-Fi aggregate cap; this is what was granted.
         var grantedHz: Double = 0
         /// Fraction-of-executions accumulator for fan-out (see `runTick`).
         var deliverAcc: Double = 0
@@ -116,17 +121,22 @@ final class PollScheduler {
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.dspi.link.poll")
     private var stopped = false
+    /// The link the grants were last fitted to.  The hub swaps USB and Wi-Fi
+    /// under the same scheduler, so each tick checks it.
+    private var fittedLink: LinkDeviceLink?
 
     /// - Parameter driveWithTimer: when true (production) an internal timer
     ///   drives `runTick` at `tickResolution`.  Tests pass false and call
     ///   `tick()` directly, which is deterministic and free of wall-clock waits.
     init(device: HubDevice, policy: LinkPolicy,
          pollMaxHz: Double = 20, pollBudgetBps: Double = 200_000,
+         wifiMaxRequestsPerSecond: Double = WiFiTuning.maxPollRequestsPerSecond,
          tickResolution: TimeInterval = 0.05, driveWithTimer: Bool = true) {
         self.device = device
         self.policy = policy
         self.pollMaxHz = pollMaxHz
         self.pollBudgetBps = pollBudgetBps
+        self.wifiMaxRequestsPerSecond = wifiMaxRequestsPerSecond
         self.tickResolution = tickResolution
         if driveWithTimer { startTimer() }
     }
@@ -140,6 +150,8 @@ final class PollScheduler {
     /// 0 hz and never started) when its command is not classed `.read`, or the
     /// session's role does not permit it.  Otherwise the rate is capped to
     /// `pollMaxHz` and then the whole session is scaled to fit `pollBudgetBps`.
+    /// Over Wi-Fi every session's grants are scaled again to fit the aggregate
+    /// cap, so a new subscriber can lower the rates others were granted.
     func subscribe(session: LinkSessionID, role: LinkRole,
                    requests: [(slot: Int, spec: PollSpec, hz: Double)]) -> [(slot: Int, grantedHz: Double)] {
         lock.lock(); defer { lock.unlock() }
@@ -169,6 +181,7 @@ final class PollScheduler {
         }
 
         rescale(session: session)
+        fitToLink()
 
         return requests.map { req in
             (req.slot, grantedLocked(session: session, slot: req.slot) ?? 0)
@@ -179,6 +192,7 @@ final class PollScheduler {
         lock.lock(); defer { lock.unlock() }
         for slot in slots { removeSlot(session: session, slot: slot) }
         rescale(session: session)
+        fitToLink()
     }
 
     func unsubscribeAll(session: LinkSessionID) {
@@ -186,6 +200,7 @@ final class PollScheduler {
         let slots = sessionSlots[session].map { Array($0.keys) } ?? []
         for slot in slots { removeSlot(session: session, slot: slot) }
         sessionSlots[session] = nil
+        fitToLink()
     }
 
     // MARK: - Introspection (for tests and diagnostics)
@@ -247,6 +262,7 @@ final class PollScheduler {
 
         lock.lock()
         if !stopped {
+            if device.info.link != fittedLink { fitToLink() }
             for state in specs.values {
                 // The spec runs at the highest rate any subscriber was granted;
                 // slower subscribers just receive a subset of the results.
@@ -326,6 +342,24 @@ final class PollScheduler {
         }
         let total = subs.reduce(0.0) { $0 + Double($1.len) * $1.sub.cappedHz }
         let scale = total > pollBudgetBps && total > 0 ? pollBudgetBps / total : 1
-        for entry in subs { entry.sub.grantedHz = entry.sub.cappedHz * scale }
+        for entry in subs { entry.sub.budgetHz = entry.sub.cappedHz * scale }
+    }
+
+    /// Set every grant from its budgeted rate, scaled by one common factor
+    /// when the device is on Wi-Fi and the deduplicated execution rate (each
+    /// spec runs at its fastest subscriber's rate) would pass the cap.
+    private func fitToLink() {
+        let link = device.info.link
+        fittedLink = link
+        var factor = 1.0
+        if link == .wifi {
+            let aggregate = specs.values.reduce(0.0) { sum, state in
+                sum + (state.subs.values.map { $0.budgetHz }.max() ?? 0)
+            }
+            if aggregate > wifiMaxRequestsPerSecond { factor = wifiMaxRequestsPerSecond / aggregate }
+        }
+        for state in specs.values {
+            for sub in state.subs.values { sub.grantedHz = sub.budgetHz * factor }
+        }
     }
 }

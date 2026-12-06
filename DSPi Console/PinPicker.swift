@@ -70,9 +70,36 @@ extension DSPViewModel {
         }
     }
 
+    /// Why a picker cannot change a pin now: the SET is refused over Wi-Fi,
+    /// or the pin map is unavailable.  The Overview keeps `pinMapUnavailableReason`.
+    func pinEditUnavailableReason(_ function: PinFunction) -> String? {
+        let link = AppState.shared.linkStatus
+        if !link.isAvailable(function.pinSetCommand, set: true) { return DeviceLinkStatus.wiredOnlyHelp }
+        return pinMapUnavailableReason
+    }
+
     /// The function-level block of an availability reply, as a reason line.
     func pinStateReason(_ avail: PinAvailability?, whenBlocked text: String) -> String? {
         avail?.status == VC_ERR_STATE_STATUS ? text : nil
+    }
+}
+
+extension PinFunction {
+    /// The SET that moves this function's pin; every one is wired-only on the device.
+    var pinSetCommand: VendorCommand {
+        switch self {
+        case .output, .pwmOut: return VC.OUTPUT.PIN
+        case .i2sClock: return VC.CLOCK.I2S_BCK_PIN
+        case .mck: return VC.CLOCK.MCK_PIN
+        case .adatTx: return VC.OUTPUT.ADAT_TX_PIN
+        case .adatRx: return VC.INPUT.ADAT_RX_PIN
+        case .spdifRx: return VC.INPUT.SPDIF_RX_PIN
+        case .i2sRx: return VC.INPUT.I2S_RX_PIN
+        case .dacMute: return VC.OUTPUT.DAC_MUTE_CONFIG
+        case .uartCtrl: return VC.XPORT.UART_CONFIG
+        case .i2cCtrl: return VC.XPORT.I2C_CONFIG
+        case .controlSurface: return VC.CS.BINDING
+        }
     }
 }
 

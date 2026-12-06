@@ -68,6 +68,7 @@ extension FirmwareUpdateWindowController: NSWindowDelegate {
 /// be the whole feature.
 struct FirmwareUpdateView: View {
     @ObservedObject var vm: DSPViewModel
+    @ObservedObject var link: DeviceLinkStatus
     @StateObject private var installer: FirmwareInstaller
 
     /// Closes this view's own window.  A closure from the controller rather
@@ -89,8 +90,11 @@ struct FirmwareUpdateView: View {
     /// `installer` is injectable so the Getting Started wizard (and tests) can
     /// drive the same view with their own instance; by default the view owns a
     /// system-backed one.
-    init(vm: DSPViewModel, installer: FirmwareInstaller? = nil, onClose: @escaping () -> Void = {}) {
+    init(vm: DSPViewModel, installer: FirmwareInstaller? = nil,
+         link: DeviceLinkStatus = AppState.shared.linkStatus,
+         onClose: @escaping () -> Void = {}) {
         self.vm = vm
+        self.link = link
         self.onClose = onClose
         _installer = StateObject(wrappedValue: installer ?? FirmwareInstaller(
             locator: SystemBootloaderLocator(),
@@ -234,6 +238,12 @@ struct FirmwareUpdateView: View {
                     tint: .secondary,
                     title: "Update over USB",
                     message: "This board is connected to \(vm.remoteHubName.map { "\"\($0)\"" } ?? "another computer") and can only be updated over USB. Update it with DSPi Console on the computer it is plugged into, or plug it into this Mac.")
+            } else if !link.firmwareInstallAvailable {
+                InstallStateCard(
+                    icon: "wifi",
+                    tint: .secondary,
+                    title: "Update over USB",
+                    message: DeviceLinkStatus.firmwareOverWiFiHelp)
             } else if vm.canEnterBootloader {
                 InstallStateCard(
                     icon: "checkmark.circle",
@@ -321,7 +331,7 @@ struct FirmwareUpdateView: View {
     /// quiet footnote for anyone flashing a build of their own, in the slot
     /// the BOOTSEL hint vacates while a running device is connected.
     private var showManualBootloaderHint: Bool {
-        guard vm.canEnterBootloader, !confirmed else { return false }
+        guard vm.canEnterBootloader, !confirmed, link.firmwareInstallAvailable else { return false }
         switch installer.state {
         case .idle, .waitingForBoard: return true
         default: return false
@@ -408,7 +418,9 @@ struct FirmwareUpdateView: View {
             .keyboardShortcut(.defaultAction)
             // A remote board cannot be updated from here (`isRemoteBoard`);
             // arming would only wait for a local drive that never appears.
-            .disabled(confirmed || vm.isRemoteBoard)
+            // Over Wi-Fi the bootloader request could only travel the radio.
+            .disabled(confirmed || vm.isRemoteBoard || !link.firmwareInstallAvailable)
+            .help(link.firmwareInstallAvailable ? "" : DeviceLinkStatus.firmwareOverWiFiHelp)
         }
     }
 

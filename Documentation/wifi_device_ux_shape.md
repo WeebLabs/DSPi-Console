@@ -1,0 +1,161 @@
+# Wi-Fi devices: UX shape
+
+*Status: shape only, no UI code. Written 2026-12-06 with the impeccable `shape` playbook, mode Operate. No owner interview took place: every decision below is an assumption marked for review. PRODUCT.md was captured from README.md and the app for this pass and also needs review.*
+
+Dark mode only. Nothing here introduces a new visual world. It extends the incumbent Settings window and status row with their own components and wording.
+
+## Models in the existing app
+
+| What | Modelled on |
+|---|---|
+| Page structure: grouped `Form`, `Section` with a `Label` header, footnote in `.caption2` secondary | `ControlInterfacesSettingsTab` (`DSPi_ConsoleApp.swift`), `NetworkingSettingsView.swift` |
+| Row: icon, title, one-line detail, trailing control | `settingRow` / `settingLabel` in `ControlInterfacesSettingsTab` |
+| Live state pill (Active / Inactive / Disabled) beside an enable switch | `interfaceHeader` in `ControlInterfacesSettingsTab` |
+| Apply / Revert row with an inline status message | `applyRow` in `ControlInterfacesSettingsTab` |
+| Inline error line `Label(text, systemImage: "exclamationmark.triangle.fill")` | `NetworkingSettingsView.headerSection` |
+| "Configured over USB only" explanation as a closing caption | `ControlInterfacesSettingsTab` closing section |
+| Page appears only when the device supports it | `SettingsCategory.isAvailable` in `SettingsView` |
+| Connection dot, device picker, short orange notices | `ConnectionStatusIndicator` (`Components.swift`) |
+| Route submenu "via USB (Direct)" and the "Reached ..." tooltip | `DevicePickerButton` and `DSPiDevice.routeLabel` (`USBDevice.swift`) |
+
+## 1. Job and audience
+
+A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere without a USB cable (beside an amplifier, in a rack) and keep tuning it from this Mac. Setup happens once, at the desk, with the board on USB. Daily use is over Wi-Fi, and the cable comes back only for firmware installs, pin changes and recovery. Success: the board shows up in the device picker over Wi-Fi with no typing, stays the same device when the cable comes and goes, and the user always knows which link is in use and what it cannot do.
+
+## 2. Screens
+
+### 2.1 Settings > Wireless (new page)
+
+- Sidebar group **System**, after **Control Interfaces** would fit too, but the radio is closer to transport than to hardware. Assumption: put it in **Control**, after Control Interfaces, titled **Wireless**, SF Symbol `wifi`. Open question for the owner.
+- Shown only when the connected build has the RADIO page (`SYS.PAGE_LIST` contains 0x0D). Hidden for every other board, as Control Interfaces is hidden today.
+- Editable only over USB. Over Wi-Fi every control is read-only and a banner says why (state W).
+
+```
++------------------------------------------------------------------+
+| [wifi] Wi-Fi Network                                              |
+|  [wifi]     Network          ExampleNet               [Change...] |
+|             Connected, signal good (-58 dBm), channel 6           |
+|  [network]  Address          192.0.2.40                           |
+|  [power]    Join this network                          [ (o)  ]   |
+|                                                                   |
+| [antenna] Wi-Fi Control                     ( Active )   [ (o) ]  |
+|             Lets this Mac control the device over Wi-Fi.          |
+|  [key]      Access token     Set on this Mac        [Regenerate]  |
+|  [number]   Port             43715 (default)                      |
+|                                                                   |
+| [bluetooth] Bluetooth Audio                 ( Active )   [ (o) ]  |
+|  [eye]      Discoverable                                [ (o) ]   |
+|  [link]     Connectable                                 [ (o) ]   |
+|  [iphone]   Paired phones    2                       [Forget...]  |
+|                                                [Revert] [Apply]   |
+|                                                                   |
+| Wireless settings change only over USB. Over Wi-Fi this page is   |
+| read-only, so a setting can never cut off the link it travels on. |
++------------------------------------------------------------------+
+```
+
+**Change... (network sheet).** A sheet, not a new page, because it is a short focused task with a secret in it:
+
+```
++----------------------------------------------+
+| Join a Wi-Fi Network                          |
+|  Network name   [ExampleNet           ]       |
+|  Password       [••••••••             ] [eye] |
+|  Security       [Automatic        v]          |
+|  Country        [Automatic        v]          |
+|                                               |
+|  ( progress line: Sending network... )        |
+|                              [Cancel] [Join]  |
++----------------------------------------------+
+```
+
+- Network name is typed. A Scan button (RADIO.WIFI_SCAN) is a later addition. Open question.
+- The password field is a `SecureField`. It is cleared when the sheet closes, whatever the outcome, and never prefilled. Console does not store it.
+- Join stays disabled until the name is 1 to 32 bytes and the password is empty (open network) or 8 to 63 characters or 64 hex digits.
+
+### 2.2 Device picker and status row (existing, extended)
+
+```
+ (*) Living Room DSPi  [wifi]  ^v      Wired-only setting skipped over Wi-Fi
+  ^dot  ^picker face    ^link glyph       ^existing orange notice slot
+```
+
+- The picker face keeps the board's name. A small link glyph sits after it: none for USB (today's look stays), `wifi` for Wi-Fi. Its tooltip uses the existing "Reached ..." wording: "Reached over Wi-Fi (192.0.2.40)".
+- A board known on both links is one row with the existing route submenu: "via USB (Direct)" and "via Wi-Fi". USB is the default route. Picking "via Wi-Fi" while the cable is in is allowed and sticks until the user picks USB again. Open question: the core today always prefers USB; a sticky Wi-Fi choice needs a small core change.
+- The connection dot keeps green and red and adds amber for degraded.
+
+## 3. States and copy
+
+### Wireless page
+
+| State | What shows | Copy |
+|---|---|---|
+| Loading | Rows with their last values dimmed, a small spinner in the section header | none |
+| Radio absent (build has RADIO but radio failed) | Section replaced by one row | "The radio did not start. Restart the device; if this persists, reinstall the firmware." |
+| No network stored | Network row value "Not set", Change... reads **Choose...** | "Not set" |
+| Joining | Network row value with a spinner | "Connecting to ExampleNet..." |
+| Joined | Signal words from RSSI: good (-60 or better), fair (-61 to -72), weak (below -72) | "Connected, signal good (-58 dBm), channel 6" |
+| Joined, no address | Amber text | "Connected, waiting for an address from the router" |
+| Wrong password | Red line under the row, sheet reopens on Change... | "The password was not accepted. Check it and try again." |
+| Network not found | Red line | "ExampleNet was not found. Check the name and that the network is in range." |
+| No address (timeout) | Red line | "Joined ExampleNet but the router gave no address. Check that DHCP is on." |
+| Join failed, other reason | Red line | "Could not join ExampleNet." with the reason in the tooltip |
+| Wi-Fi off (join switch off) | Network rows dimmed | "Wi-Fi is off. The device will not join any network." |
+| Control off | Pill **Disabled**, token and port rows hidden | "Lets this Mac control the device over Wi-Fi." |
+| Control on, token set here | Pill **Active**, token row "Set on this Mac" | "Set on this Mac" |
+| Control on, token from another Mac | Pill **Active**, token row amber | "Set by another Mac. Regenerate to control it from this Mac; the other Mac then loses access." |
+| Token not set | Token row | "Not set" |
+| Regenerate confirm | Standard `NSAlert` (the one destructive action here) | Title "Replace the access token?" Body "Any other Mac using the current token loses Wi-Fi access to this device until it is set up again over USB." Buttons **Replace** / **Cancel** |
+| Control on, Wi-Fi not joined | Pill **Inactive** | "Inactive until the device joins a network." |
+| Applying | Apply row spinner, as Control Interfaces | "Saving to the device..." |
+| Bluetooth off | Pill **Disabled**, sub-rows hidden | "Lets phones play audio to the device over Bluetooth." |
+| Bluetooth on, other input holds memory | Pill **Inactive** | "Inactive while another wireless input is in use." |
+| Forget phones confirm | `NSAlert` | Title "Forget paired phones?" Body "Phones paired with this device must pair again." |
+| Reached over Wi-Fi (state W) | Every control disabled, a banner row at the top | "Connect the device over USB to change wireless settings. Changes made over Wi-Fi could cut off the connection they travel on." |
+
+### Device picker and status row
+
+| State | Dot | Glyph | Notice / tooltip copy |
+|---|---|---|---|
+| USB | green | none | tooltip "Connected" (unchanged) |
+| Wi-Fi, online | green | `wifi` | tooltip "Connected over Wi-Fi" |
+| Wi-Fi, degraded (no reply for 4 s) | amber | `wifi.exclamationmark` | tooltip "The device is slow to answer over Wi-Fi" |
+| Wi-Fi, offline (10 s) | red | `wifi.slash` | "Lost contact with the device over Wi-Fi." (existing hub wording) |
+| Failover USB to Wi-Fi | stays green | glyph changes to `wifi` | notice for 4 s: "USB disconnected. Continuing over Wi-Fi." |
+| Back to USB | green | glyph goes away | notice for 4 s: "Back on USB." |
+| Failover fails | red | none | existing disconnected behaviour, tooltip "USB disconnected and the device did not answer over Wi-Fi." |
+| Token rejected | red | `wifi.slash` | "The device rejected this Mac's access token. Connect it over USB to set it up again." Recovery: plugging in USB opens Settings > Wireless with the token row highlighted and a **Set Up Again** button that regenerates. |
+| Control switched off on device | red | `wifi.slash` | "Wi-Fi control is off on the device. Connect it over USB to turn it on." |
+
+The two access messages are the strings in `WiFiAccessProblem.userMessage` (`WiFiWire.swift`), so the core and the UI cannot drift.
+
+### Wired-only controls over Wi-Fi
+
+`WiFiWire.isRefusedOverWiFi(command, isSet:)` is the single test. Over Wi-Fi:
+
+- Pin pickers, clock and MCK settings, UART/I2C configuration, factory reset, firmware install and Wireless page writes are disabled up front, never refused after the fact.
+- A disabled control carries the tooltip "Available over USB only." Where a whole section is wired-only (Outputs pin assignment, I2S clock pins, Control Interfaces), one caption at the top of the section says "Connect over USB to change these settings." instead of a tooltip on every row.
+- Firmware update: the update button stays visible and disabled with "Connect the device over USB to install firmware."
+- The spectrum analyser keeps working: over Wi-Fi it reads bands per channel (`MEAS.RTA_BANDS`) instead of the USB-only bulk read. This needs a view-model change in the next pass.
+
+## 4. Interaction and layout notes
+
+- Stacked rows keep the icon, title and trailing-control columns aligned, as the existing helpers do.
+- Motion: the glyph swap and dot colour change fade in 0.2 s, as other status changes do. No banner slides.
+- No modal except the two destructive confirmations and the join sheet.
+- The failover notice reuses the orange notice slot only for errors. Informational notices (failover, back on USB) use the same slot in secondary colour, so it does not read as a warning. Assumption.
+
+## 5. Scope and anti-goals
+
+- In: the Wireless page, the join sheet, the picker glyph and route, dot states, notices, wired-only disabling.
+- Out: AirPlay settings (the registry has `RADIO.AIRPLAY_CONFIG`; a third section later), Wi-Fi scan list, a per-device Wi-Fi diagnostics view (the bench counters in `RADIO.CTRL_STATUS`), multi-device hubs.
+- Never: show or copy the token, keep the password, offer firmware install over Wi-Fi, render light mode.
+
+## 6. Open decisions for the owner
+
+1. Sidebar placement and title (Control > Wireless assumed).
+2. Whether picking "via Wi-Fi" while USB is plugged in should stick (needs a core change: USB currently always wins).
+3. Forget paired phones: the firmware has no command that clears only the Bluetooth bonds. `RADIO.WIFI_FORGET` scope 1 clears every radio setting. Either the firmware gains one or the row offers only "Forget all wireless settings".
+4. Whether a Wi-Fi scan list belongs in the first version of the join sheet.
+5. Signal word thresholds (good / fair / weak).
+6. Whether informational notices may share the orange notice slot in a neutral colour.

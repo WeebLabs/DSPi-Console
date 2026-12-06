@@ -30,7 +30,7 @@ guard let data = try? Data(contentsOf: input),
 
 let knownFlags = ["USB_ONLY": "usbOnly", "SET_USB_ONLY": "setUsbOnly", "BULK": "bulk",
                   "DEFERRED": "deferred", "FLASH": "flash", "RESTART": "restart",
-                  "KEEPALIVE": "keepalive"]
+                  "KEEPALIVE": "keepalive", "WIRED_ONLY": "wiredOnly"]
 let knownAddr = ["NONE": "none", "CHANNEL": "channel", "INPUT": "input", "OUTPUT": "output",
                  "OUTPUT_ALL": "outputAll", "SLOT": "slot", "PIN_OUTPUT": "pinOutput",
                  "PRESET": "preset", "CH_BAND": "channelBand", "IN_OUT": "inputOutput",

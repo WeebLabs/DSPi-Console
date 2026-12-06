@@ -222,6 +222,9 @@ final class LinkSessionHandler {
         case .authSetRole(let m):       handleAuthSetRole(m)
         case .hubStats(let m):          handleHubStats(m)
         case .hubRename(let m):         handleHubRename(m)
+        case .fwInstall(let m) where isWiFiDevice(m.handle):
+            // The firmware refuses bootloader entry over Wi-Fi (spec 7.8).
+            emit(err(m.id, LinkErrorCode.unsupported))
         case .unknown(_, let id):       emit(err(id, LinkErrorCode.unknownType))
         default:                        emit(err(idOf(message), LinkErrorCode.unknownType))
         }
@@ -514,12 +517,17 @@ final class LinkSessionHandler {
 
     // MARK: - Helpers
 
+    private func isWiFiDevice(_ handle: Int) -> Bool {
+        guard let h = Self.deviceHandle(handle) else { return false }
+        return hub.registry.device(handle: h)?.info.link == .wifi
+    }
+
     private func linkDeviceInfo(_ d: RegisteredDevice) -> LinkDeviceInfo {
         LinkDeviceInfo(handle: Int(d.handle), serial: d.info.serial, name: d.name,
                        platform: Int(d.info.platform), fw: d.info.firmware,
                        fwBeta: d.info.firmwareBeta, outputs: d.info.outputs, inputs: d.info.inputs,
                        wireVersion: d.info.wireVersion,
-                       state: d.state, link: d.info.link == .usb ? .usb : .uart,
+                       state: d.state, link: LinkDeviceLinkKind(rawValue: d.info.link.rawValue) ?? .usb,
                        lockedBy: d.lockedBy.map { Int($0) },
                        protocolVersion: d.info.protocolVersion)
     }

@@ -1130,7 +1130,7 @@ final class RtaEngine: ObservableObject {
     /// published without a lock and carries its sequence number in the header
     /// and again as its last byte, so a disagreement means the engine
     /// republished mid-read: read it again rather than draw half of each.
-    private static func readBinFrame(transport: any DeviceTransport, length: Int) -> RtaBinFrame? {
+    static func readBinFrame(transport: any DeviceTransport, length: Int) -> RtaBinFrame? {
         for _ in 0..<2 {
             var frame = Data()
             while frame.count < length {

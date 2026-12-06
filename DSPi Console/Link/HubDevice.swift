@@ -21,7 +21,7 @@ struct HubDeviceInfo: Equatable {
     var outputs: Int
     var inputs: Int?
     var wireVersion: Int?
-    var link: LinkDeviceLink     // usb or uart
+    var link: LinkDeviceLink
     /// The board's own name (SYS.DEVICE_NAME): nil when the firmware cannot
     /// store one, empty when it can but is unnamed (device_name_spec.md 5).
     var boardName: String? = nil
@@ -30,7 +30,9 @@ struct HubDeviceInfo: Equatable {
     var protocolVersion: LinkDeviceProtocol? = nil
 }
 
-enum LinkDeviceLink: String, Codable, Equatable { case usb, uart }
+/// How the hub reaches the device; `wifi` is the firmware's UDP control
+/// service (Link spec 9.1.2).
+enum LinkDeviceLink: String, Codable, Equatable { case usb, uart, wifi }
 
 /// One device the hub can drive.  Execution is synchronous and blocking; the
 /// router calls it from that device's own serial queue, never the main thread.
