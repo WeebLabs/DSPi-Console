@@ -572,7 +572,7 @@ enum VC {
         static let WIFI_COUNTRY = VendorCommand(0x0D22)
         /// SET u8 security (0 auto, 1 open, 2 WPA2, 3 WPA3, 4 WPA2/WPA3): store the staged network and join. SET, DSPI_RADIO builds only.
         static let WIFI_COMMIT = VendorCommand(0x0D23)
-        /// SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds). SET, DSPI_RADIO builds only.
+        /// SET u8 scope: 0 the Wi-Fi network, 1 every radio setting (country, enables, bonds), 2 every Bluetooth pairing and nothing else (a connected phone is dropped; no write when none is stored or queued); other values VC_ERR_VALUE. SET, DSPI_RADIO builds only.
         static let WIFI_FORGET = VendorCommand(0x0D24)
         /// u8 state, reason, security, flags; i8 RSSI; u8 channel; u8[6] BSSID; u16 attempts, joins, losses; u8 auth failures, ioctl in flight; u32 last join ms; i32 last status; u32 ms in state, ms to next attempt; u8 last event, status; u16 event reason. GET, DSPI_RADIO builds only.
         static let WIFI_STATUS = VendorCommand(0x0D25)

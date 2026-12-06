@@ -27,6 +27,8 @@ private final class SnapshotRadio: DeviceTransport {
     var btConfig: UInt8 = 0
     var btFlags: UInt8 = 0
     var btBonds: UInt8 = 0
+    /// Statuses for the next WIFI_FORGET SETs, in order, instead of applying one.
+    var forgetScript: [LinkStatus] = []
     private var staged: [UInt8] = []
     private var joins: UInt16 = 0
     private var commitPolls = 0
@@ -100,6 +102,17 @@ private final class SnapshotRadio: DeviceTransport {
         case VC.RADIO.WIFI_COMMIT.id: ssid = staged; state = 2; reason = 0; commitPolls = 1
         case VC.RADIO.CTRL_TOKEN.id: deviceToken = !b.allSatisfy { $0 == 0 }
         case VC.RADIO.CTRL_CONFIG.id: ctrlBits = b[0]
+        case VC.RADIO.WIFI_FORGET.id:
+            if !forgetScript.isEmpty {
+                let st = forgetScript.removeFirst()
+                lock.unlock(); completion(st); return
+            }
+            switch b[0] {
+            case 0: ssid = []; state = 0
+            case 1: ssid = []; state = 0; ip = nil; ctrlBits = 0; deviceToken = false; btConfig = 0; btBonds = 0
+            case 2: btBonds = 0
+            default: lock.unlock(); completion(.vcValue); return
+            }
         default: break
         }
         lock.unlock()
@@ -171,10 +184,12 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         XCTAssertFalse(m.isWorking, "action did not finish")
     }
 
+    /// `fullHeight` renders the whole page unscrolled, for states below the fold.
     private func render(_ m: WiFiAdoption, _ s: WirelessSwitches, _ name: String,
-                        readOnly: String? = nil, host: String? = nil) {
+                        readOnly: String? = nil, host: String? = nil, fullHeight: Bool = false) {
         DarkSnapshot.write(WirelessSettingsView(adoption: m, switches: s, readOnlyReason: readOnly, wifiHost: host),
-                           name: "wireless_\(name)", size: pane)
+                           name: "wireless_\(name)",
+                           size: fullHeight ? CGSize(width: pane.width, height: 1300) : pane)
     }
 
     private func joinedRadio() {
@@ -268,6 +283,111 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         let m = model(usb: false)
         render(m, switches(usb: false), "read_only_wifi",
                readOnly: WirelessSettingsView.overWiFiBanner, host: "192.0.2.10")
+    }
+
+    // MARK: Pairings and resets
+
+    private func pairedRadio(bonds: UInt8, connected: Bool = false) {
+        joinedRadio()
+        radio.ctrlBits = 1
+        radio.btConfig = 0x07; radio.btFlags = 0x01 | (connected ? 0x08 : 0); radio.btBonds = bonds
+    }
+
+    func testPairings() {
+        for (bonds, connected) in [(UInt8(0), false), (1, true), (3, false)] {
+            pairedRadio(bonds: bonds, connected: connected)
+            let m = model()
+            m.refresh(); finish(m)
+            let s = switches()
+            spin(until: { s.bluetoothLive.bonds == Int(bonds) && s.bluetooth != nil })
+            XCTAssertEqual(s.bluetoothLive.bonds, Int(bonds))
+            render(m, s, "pairings_\(bonds)", fullHeight: true)
+        }
+    }
+
+    func testForgetPairingsLands() {
+        pairedRadio(bonds: 3)
+        let m = model()
+        m.refresh(); finish(m)
+        let s = switches()
+        spin(until: { s.bluetoothLive.bonds == 3 })
+        m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
+        s.refresh()
+        spin(until: { s.bluetoothLive.bonds == 0 })
+        XCTAssertEqual(s.bluetoothLive.bonds, 0)
+        XCTAssertNotNil(m.snapshot?.ssid, "the network stays")
+    }
+
+    func testBluetoothSectionWithSinkOffAndNoPairingsHasNoPairingRow() {
+        joinedRadio()
+        let m = model()
+        m.refresh(); finish(m)
+        render(m, switches(), "bluetooth_off_no_pairings", fullHeight: true)
+    }
+
+    func testResetsOverWiFiAreDisabled() {
+        pairedRadio(bonds: 2)
+        let m = model(usb: false)
+        let s = switches(usb: false)
+        spin(until: { s.bluetoothLive.bonds == 2 })
+        render(m, s, "resets_over_wifi", readOnly: WirelessSettingsView.overWiFiBanner, host: "192.0.2.10", fullHeight: true)
+    }
+
+    func testForgetPairingsRefused() {
+        pairedRadio(bonds: 2)
+        radio.forgetScript = Array(repeating: .vcBusy, count: 500)
+        let m = model()
+        m.refresh(); finish(m)
+        let s = switches()
+        spin(until: { s.bluetoothLive.bonds == 2 })
+        m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
+        XCTAssertEqual(m.state, .failed(.deviceRefused(.vcBusy)))
+        render(m, s, "forget_pairings_busy", fullHeight: true)
+    }
+
+    func testResetLands() {
+        pairedRadio(bonds: 2)
+        tokens.store(tokens.makeToken(), forSerial: serial)
+        radio.deviceToken = true
+        let m = model()
+        m.refresh(); finish(m)
+        m.requestReset(.everything); m.confirmReset(); finish(m)
+        guard case .ready(let snap) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertNil(snap.ssid)
+        XCTAssertFalse(tokens.hasToken(forSerial: serial))
+        let s = switches()
+        spin(until: { s.bluetooth != nil })
+        render(m, s, "reset_done", fullHeight: true)
+    }
+
+    func testConfirmations() {
+        for (reset, name) in [(WirelessReset.bluetoothPairings, "confirm_forget_pairings"), (.everything, "confirm_reset")] {
+            let c = WirelessSettingsView.confirmation(reset)
+            let alert = NSAlert()
+            alert.messageText = c.title
+            alert.informativeText = c.message
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: c.action).hasDestructiveAction = true
+            alert.addButton(withTitle: "Cancel")
+            let dark = NSAppearance(named: .darkAqua)
+            let appAppearance = NSApp.appearance
+            NSApp.appearance = dark
+            defer { NSApp.appearance = appAppearance }
+            alert.window.appearance = dark
+            alert.layout()
+            // Off screen, but ordered in so the text fields and vibrancy draw.
+            alert.window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+            alert.window.orderFront(nil)
+            defer { alert.window.orderOut(nil) }
+            alert.window.displayIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            guard let view = alert.window.contentView?.superview ?? alert.window.contentView,
+                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return XCTFail("no alert view") }
+            NSAppearance(named: .darkAqua)!.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: rep) }
+            let png = try? XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try? FileManager.default.createDirectory(at: DarkSnapshot.directory, withIntermediateDirectories: true)
+            XCTAssertNoThrow(try png?.write(to: DarkSnapshot.directory.appendingPathComponent("wireless_\(name).png")))
+        }
     }
 
     func testJoinSheet() {

@@ -110,7 +110,10 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Applying | Apply row spinner, as Control Interfaces | "Saving to the device..." |
 | Bluetooth off | Pill **Disabled**, sub-rows hidden | "Lets phones play audio to the device over Bluetooth." |
 | Bluetooth on, other input holds memory | Pill **Inactive** | "Inactive while another wireless input is in use." |
-| Forget phones confirm | `NSAlert` | Title "Forget paired phones?" Body "Phones paired with this device must pair again." |
+| Paired phones row | Shown while Bluetooth is on or any pairing is stored; button **Forget Bluetooth Pairings...**, disabled with none stored | "No phones paired", "1 phone paired", "3 phones paired" (", one connected now" while one is) |
+| Forget pairings confirm (WIFI_FORGET scope 2) | Alert | Title "Forget all Bluetooth pairings?" Body "Every paired phone is removed from the device, and a phone connected now is disconnected. Before a phone can pair again, forget the device in that phone's Bluetooth settings." Buttons **Forget Pairings** / **Cancel** |
+| Reset row (WIFI_FORGET scope 1) | Last section before the closing caption, button **Reset...** | "Removes the network, turns off Wi-Fi control and forgets every Bluetooth pairing." |
+| Reset confirm | Alert | Title "Reset wireless settings?" Body names the network, Wi-Fi control, Bluetooth audio, pairings and country, then that this Mac cannot reach the device over Wi-Fi until control is on again and that each phone must forget the device. Buttons **Reset** / **Cancel**. Once the device accepts it, Console drops its token and Wi-Fi record for the device. |
 | Reached over Wi-Fi (state W) | Every control disabled, a banner row at the top | "Connect the device over USB to change wireless settings. Changes made over Wi-Fi could cut off the connection they travel on." |
 
 ### Device picker and status row
@@ -155,7 +158,7 @@ The two access messages are the strings in `WiFiAccessProblem.userMessage` (`WiF
 
 1. Sidebar placement and title (Control > Wireless assumed).
 2. Whether picking "via Wi-Fi" while USB is plugged in should stick (needs a core change: USB currently always wins).
-3. Forget paired phones: the firmware has no command that clears only the Bluetooth bonds. `RADIO.WIFI_FORGET` scope 1 clears every radio setting. Either the firmware gains one or the row offers only "Forget all wireless settings".
+3. Forget paired phones: resolved 2026-12-06. `RADIO.WIFI_FORGET` scope 2 clears only the pairings; scope 1 is offered separately as Reset Wireless Settings.
 4. Whether a Wi-Fi scan list belongs in the first version of the join sheet.
 5. Signal word thresholds (good / fair / weak).
 6. Whether informational notices may share the orange notice slot in a neutral colour.

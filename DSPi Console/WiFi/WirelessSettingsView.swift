@@ -143,6 +143,39 @@ struct WirelessSettingsView: View {
 
     static let overWiFiBanner = "Connect the device over USB to change wireless settings. Changes made over Wi-Fi could cut off the connection they travel on."
 
+    /// Copy for a reset's confirmation alert.
+    struct Confirmation {
+        var title: String
+        var message: String
+        var action: String
+    }
+
+    static func confirmation(_ reset: WirelessReset) -> Confirmation {
+        switch reset {
+        case .bluetoothPairings:
+            return Confirmation(
+                title: "Forget all Bluetooth pairings?",
+                message: "Every paired phone is removed from the device, and a phone connected now is disconnected. Before a phone can pair again, forget the device in that phone's Bluetooth settings.",
+                action: "Forget Pairings")
+        case .everything:
+            return Confirmation(
+                title: "Reset wireless settings?",
+                message: "This removes the stored Wi-Fi network, turns off Wi-Fi control and Bluetooth audio, forgets every Bluetooth pairing and sets the country back to automatic.\n\nThis Mac can no longer reach the device over Wi-Fi until Wi-Fi control is turned on again over USB. Each phone must also forget the device in its own Bluetooth settings before it can pair again.",
+                action: "Reset")
+        }
+    }
+
+    /// "No phones paired", "1 phone paired", "3 phones paired".
+    static func pairedText(_ bonds: Int) -> String {
+        switch bonds {
+        case 0: return "No phones paired"
+        case 1: return "1 phone paired"
+        default: return "\(bonds) phones paired"
+        }
+    }
+
+    static func canForgetPairings(bonds: Int, locked: Bool) -> Bool { bonds > 0 && !locked }
+
     @State private var showingJoin = false
     @State private var confirmingRegenerate = false
     /// The network a join was started for, for the progress and error lines.
@@ -151,12 +184,14 @@ struct WirelessSettingsView: View {
     @State private var lastAction: Area = .network
     @State private var btDraft = WirelessSwitches.Bluetooth()
     @State private var btStatus: (message: String, isError: Bool)?
+    /// The confirmation line under a reset that finished.
+    @State private var resetDone: (area: Area, message: String)?
 
-    enum Area { case network, control }
+    enum Area { case network, control, bluetooth, reset }
 
     private var readOnly: Bool { readOnlyReason != nil }
     private var snap: RadioSnapshot? { adoption.snapshot }
-    private var locked: Bool { readOnly || adoption.isWorking || switches.busy }
+    private var locked: Bool { readOnly || adoption.isWorking || switches.busy || adoption.pendingReset != nil }
     /// Over Wi-Fi adoption reads nothing, but the link itself proves control is on with this Mac's token.
     private var reachedOverWiFi: Bool { snap == nil && wifiHost != nil }
 
@@ -176,6 +211,7 @@ struct WirelessSettingsView: View {
                 controlSection
             }
             bluetoothSection
+            if adoption.state != .radioAbsent { resetSection }
 
             Section {
                 Text("Wireless settings change only over USB. Over Wi-Fi this page is read-only, so a setting can never cut off the link it travels on.")
@@ -207,10 +243,29 @@ struct WirelessSettingsView: View {
         } message: {
             Text("Any other Mac using the current token loses Wi-Fi access to this device until it is set up again over USB.")
         }
+        .alert(pendingConfirmation?.title ?? "", isPresented: resetAlertBinding, presenting: pendingConfirmation) { c in
+            Button(c.action, role: .destructive) {
+                resetDone = nil
+                adoption.confirmReset()
+            }
+            Button("Cancel", role: .cancel) { adoption.cancelReset() }
+        } message: { c in
+            Text(c.message)
+        }
         .onChange(of: adoption.state) { old, new in
             switch (old, new) {
             case (.enablingControl, .controlOn), (.forgettingNetwork, .ready):
                 onAdoptionChanged()
+            case (.forgettingPairings, _):
+                switches.refresh()
+                if case .ready = new {
+                    resetDone = (.bluetooth, "Pairings forgotten. Forget the device on each phone before pairing it again.")
+                }
+            case (.resettingWireless, _):
+                // Console's token and record are gone once the device accepted the reset, even if the wait failed.
+                switches.refresh()
+                onAdoptionChanged()
+                if case .ready = new { resetDone = (.reset, "Wireless settings reset") }
             default:
                 break
             }
@@ -220,6 +275,13 @@ struct WirelessSettingsView: View {
             // Fires before the property changes: a draft still equal to the old value has no edits.
             if let new, btDraft == (switches.bluetooth ?? WirelessSwitches.Bluetooth()) { btDraft = new }
         }
+    }
+
+    private var pendingConfirmation: Confirmation? { adoption.pendingReset.map(Self.confirmation) }
+
+    private var resetAlertBinding: Binding<Bool> {
+        Binding(get: { adoption.pendingReset != nil },
+                set: { if !$0 { adoption.cancelReset() } })
     }
 
     private var replaceAlertBinding: Binding<Bool> {
@@ -396,14 +458,24 @@ struct WirelessSettingsView: View {
                 }
                 .toggleStyle(.switch)
                 .disabled(locked)
+            }
 
+            // Pairings outlive the sink switch, so the row stays while any are stored.
+            if btDraft.sink || live.bonds > 0 {
                 settingRow(title: "Paired Phones", icon: "iphone") {
-                    detailText(live.phoneConnected ? "One phone connected now." : "Phones that can reconnect without pairing.")
+                    detailText(Self.pairedText(live.bonds) + (live.phoneConnected ? ", one connected now" : ""))
                 } control: {
-                    Text("\(live.bonds)")
-                        .font(.body.monospacedDigit())
-                        .foregroundColor(.secondary)
+                    Button("Forget Bluetooth Pairings...") {
+                        resetDone = nil
+                        adoption.requestReset(.bluetoothPairings)
+                    }
+                    .disabled(!Self.canForgetPairings(bonds: live.bonds, locked: locked || stored == nil))
+                    .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
                 }
+            }
+            if let line = errorLine(for: .bluetooth) { errorRow(line) }
+            if let done = resetDone, done.area == .bluetooth, adoption.state != .forgettingPairings {
+                statusLine(done.message, isError: false)
             }
 
             applyRow(dirty: dirty, applying: switches.busy) {
@@ -416,7 +488,36 @@ struct WirelessSettingsView: View {
                 btStatus = nil
             }
         } header: {
-            Label("Bluetooth Audio", systemImage: "dot.radiowaves.left.and.right")
+            sectionHeader("Bluetooth Audio", icon: "dot.radiowaves.left.and.right",
+                          loading: adoption.state == .forgettingPairings)
+        }
+    }
+
+    // MARK: Reset
+
+    @ViewBuilder
+    private var resetSection: some View {
+        Section {
+            settingRow(title: "Reset Wireless Settings", icon: "arrow.counterclockwise") {
+                Text("Removes the network, turns off Wi-Fi control and forgets every Bluetooth pairing.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } control: {
+                HStack(spacing: 8) {
+                    if adoption.state == .resettingWireless { ProgressView().controlSize(.small) }
+                    Button("Reset...") {
+                        resetDone = nil
+                        adoption.requestReset(.everything)
+                    }
+                    .disabled(locked || snap == nil)
+                    .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
+                }
+            }
+            if let line = errorLine(for: .reset) { errorRow(line) }
+            if let done = resetDone, done.area == .reset, adoption.state != .resettingWireless {
+                statusLine(done.message, isError: false)
+            }
         }
     }
 
@@ -472,7 +573,12 @@ struct WirelessSettingsView: View {
         case .tokenUnknownHere, .keychainUnavailable, .invalidPort:
             owner = .control; line = (error.userMessage, nil)
         default:
-            owner = lastAction; line = (error.userMessage, nil)
+            switch adoption.lastReset {
+            case .bluetoothPairings: owner = .bluetooth
+            case .everything: owner = .reset
+            case nil: owner = lastAction
+            }
+            line = (error.userMessage, nil)
         }
         return owner == area ? line : nil
     }

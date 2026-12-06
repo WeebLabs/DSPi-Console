@@ -187,6 +187,10 @@ enum WiFiAdoptionError: Error, Equatable {
     case invalidCountry
     case invalidPort
     case keychainUnavailable
+    /// The device went away (unplugged, reset) before the action finished.
+    case disconnected
+    /// The SET was accepted but the flash write was still queued at the deadline.
+    case stillSaving
 
     var userMessage: String {
         switch self {
@@ -218,6 +222,10 @@ enum WiFiAdoptionError: Error, Equatable {
             return "The port must be 1024 or above."
         case .keychainUnavailable:
             return "The access key could not be saved in the keychain."
+        case .disconnected:
+            return "The device was disconnected before the change finished. Reconnect it over USB and check this page."
+        case .stillSaving:
+            return "The device is still saving. Check this page again in a moment."
         }
     }
 }
@@ -240,7 +248,19 @@ enum WiFiAdoptionState: Equatable {
     case needsTokenReplaceConfirmation
     case disablingControl
     case forgettingNetwork
+    case forgettingPairings
+    case resettingWireless
     case failed(WiFiAdoptionError)
+}
+
+/// The WIFI_FORGET scopes that need a confirmation before anything is written.
+enum WirelessReset: Equatable {
+    /// Scope 2: every Bluetooth pairing, nothing else.
+    case bluetoothPairings
+    /// Scope 1: every radio setting, the control token and all pairings.
+    case everything
+
+    var scope: UInt8 { self == .bluetoothPairings ? 2 : 1 }
 }
 
 /// Every wait and poll adoption does.  Tests pass short ones.
@@ -280,6 +300,10 @@ final class WiFiAdoption: ObservableObject {
     /// The latest radio reading, kept across action states.
     @Published private(set) var snapshot: RadioSnapshot?
     @Published private(set) var isWorking = false
+    /// A requested reset waiting for `confirmReset()`; nothing is written meanwhile.
+    @Published private(set) var pendingReset: WirelessReset?
+    /// The reset the latest action was, so the page can put its failure under the right section.
+    @Published private(set) var lastReset: WirelessReset?
 
     private let transport: DeviceTransport
     private let isLocalUSB: () -> Bool
@@ -411,6 +435,45 @@ final class WiFiAdoption: ObservableObject {
         }
     }
 
+    /// Ask for a reset.  Nothing reaches the device until `confirmReset()`.
+    func requestReset(_ reset: WirelessReset) {
+        guard !isWorking, pendingReset == nil else { return }
+        guard isLocalUSB() else { lastReset = reset; state = .failed(.notOverUSB); return }
+        pendingReset = reset
+    }
+
+    func cancelReset() {
+        pendingReset = nil
+    }
+
+    func confirmReset() {
+        guard let reset = pendingReset else { return }
+        pendingReset = nil
+        switch reset {
+        case .bluetoothPairings:
+            run(.forgettingPairings) { [self] in
+                try ensureRadio()
+                try writeRetryingBusy(VC.RADIO.WIFI_FORGET, data: Data([reset.scope]))
+                try waitForWrite(deadlineError: .stillSaving)
+                return .ready(try readSnapshot())
+            }
+        case .everything:
+            run(.resettingWireless) { [self] in
+                try ensureRadio()
+                guard let serial = RadioReplies.serial(try read(VC.SYS.SERIAL, RadioReplies.serialLength)) else {
+                    throw WiFiAdoptionError.deviceRefused(.error)
+                }
+                try writeRetryingBusy(VC.RADIO.WIFI_FORGET, data: Data([reset.scope]))
+                // Accepted means queued: the device drops its token when the write lands,
+                // so the keychain copy and record go now, whatever the wait below says.
+                tokens.removeToken(forSerial: serial)
+                records.remove(serial: serial)
+                try waitForWrite(deadlineError: .stillSaving)
+                return .ready(try readSnapshot())
+            }
+        }
+    }
+
     // MARK: Runner
 
     private func run(_ initial: WiFiAdoptionState, needsUSB: Bool = true,
@@ -420,6 +483,7 @@ final class WiFiAdoption: ObservableObject {
             return
         }
         guard !isWorking else { return }
+        lastReset = initial == .forgettingPairings ? .bluetoothPairings : initial == .resettingWireless ? .everything : nil
         guard !needsUSB || isLocalUSB() else { state = .failed(.notOverUSB); return }
         isWorking = true
         state = initial
@@ -517,14 +581,21 @@ final class WiFiAdoption: ObservableObject {
     }
 
     /// Until no radio settings write is queued.  A failed read is retried,
-    /// as the firmware tools do: the flash write can stall a transfer.
-    private func waitForWrite() throws {
+    /// as the firmware tools do: the flash write can stall a transfer.  A gone device is not.
+    private func waitForWrite(deadlineError: WiFiAdoptionError = .timedOut) throws {
         let deadline = Date().addingTimeInterval(timing.writeTimeout)
         while Date() < deadline {
-            if let w = try? readWiFiStatus(), !w.writePending { return }
+            switch transport.get(VC.RADIO.WIFI_STATUS, length: RadioReplies.wifiStatusLength) {
+            case .success(let d):
+                if let w = RadioReplies.wifiStatus(d), !w.writePending { return }
+            case .failure(.noDevice):
+                throw WiFiAdoptionError.disconnected
+            case .failure:
+                break
+            }
             Thread.sleep(forTimeInterval: timing.writePoll)
         }
-        throw WiFiAdoptionError.timedOut
+        throw deadlineError
     }
 
     private func poll<T>(timeout: TimeInterval, interval: TimeInterval, _ check: () throws -> T?) throws -> T {
@@ -611,6 +682,7 @@ final class WiFiAdoption: ObservableObject {
         switch status {
         case .vcUnknown: return .radioAbsent
         case .timeout: return .timedOut
+        case .noDevice: return .disconnected
         default: return .deviceRefused(status)
         }
     }

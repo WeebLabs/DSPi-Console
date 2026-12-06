@@ -33,6 +33,16 @@ private final class FakeRadioDevice: DeviceTransport {
     var storedPort: UInt16 = 0
     /// Statuses to answer SETs of a command with, in order, before applying one.
     var setScript: [UInt16: [LinkStatus]] = [:]
+    /// Stored Bluetooth pairings (BT_AUDIO_STATUS byte 25) and BT_CONFIG.
+    var bonds: UInt8 = 0
+    var btConfig: UInt8 = 0
+    var country: [UInt8] = Array("XX".utf8)
+    var wifiEnable = true
+    /// A queued write never lands, as a stuck flash write.
+    var writeNeverLands = false
+    /// Answer every request NO_DEVICE once this many more SETs have been applied (0: now).
+    var unplugAfterSets: Int?
+    private var unplugged = false
 
     private var staged: [UInt8] = []
     private var ssid: [UInt8] = []
@@ -83,6 +93,8 @@ private final class FakeRadioDevice: DeviceTransport {
         let id = (index & 0xFF00) | UInt16(request)
         lock.lock(); defer { lock.unlock() }
         _reads += 1
+        if let n = unplugAfterSets, n <= 0 { unplugged = true }
+        if unplugged { return .failure(.noDevice) }
         if id >> 8 == 0x0D, !radioPresent { return .failure(.vcUnknown) }
         var out = [UInt8](repeating: 0, count: Int(length))
         switch id {
@@ -91,10 +103,10 @@ private final class FakeRadioDevice: DeviceTransport {
         case VC.RADIO.STATUS.id:
             out[12..<18] = mac[0..<6]
         case VC.RADIO.WIFI_STATUS.id:
-            let pending = pendingReads > 0
-            if pending { pendingReads -= 1 } else { stepJoin() }
+            let pending = pendingReads > 0 || writeNeverLands && !_sets.isEmpty
+            if pendingReads > 0 { pendingReads -= 1 } else if !pending { stepJoin() }
             out[0] = state; out[1] = reason; out[2] = 2
-            out[3] = (ssid.isEmpty ? 0 : 0x11) | 0x02 | (pending ? 0x04 : 0)
+            out[3] = (ssid.isEmpty ? 0 : 0x11) | (wifiEnable ? 0x02 : 0) | (pending ? 0x04 : 0)
             out[4] = UInt8(bitPattern: -50); out[5] = 6
             put16(&out, 12, attempts); put16(&out, 14, joins)
         case VC.RADIO.WIFI_SSID.id:
@@ -110,6 +122,11 @@ private final class FakeRadioDevice: DeviceTransport {
             out[1] = (deviceToken != nil ? 1 : 0) | (pendingReads > 0 ? 2 : 0) | (ctrlBits & 1 != 0 ? 4 : 0)
             put16(&out, 2, storedPort)
             put16(&out, 4, storedPort == 0 ? WiFiTuning.defaultPort : storedPort)
+        case VC.RADIO.BT_CONFIG.id:
+            out[0] = btConfig
+        case VC.RADIO.BT_AUDIO_STATUS.id:
+            out[0] = btConfig & 1
+            out[25] = bonds
         default:
             break
         }
@@ -120,6 +137,8 @@ private final class FakeRadioDevice: DeviceTransport {
                            completion: @escaping (LinkStatus) -> Void) {
         let id = (index & 0xFF00) | UInt16(request)
         lock.lock()
+        if let n = unplugAfterSets, n <= 0 { unplugged = true }
+        if unplugged { lock.unlock(); completion(.noDevice); return }
         _sets.append(SetRecord(command: id, value: value, data: data))
         if id >> 8 == 0x0D, !radioPresent { lock.unlock(); completion(.vcUnknown); return }
         if var script = setScript[id], !script.isEmpty {
@@ -127,12 +146,14 @@ private final class FakeRadioDevice: DeviceTransport {
             setScript[id] = script
             if status != .ok { lock.unlock(); completion(status); return }
         }
-        apply(id, data)
+        let status = apply(id, data)
+        if let n = unplugAfterSets { unplugAfterSets = n - 1 }
         lock.unlock()
-        completion(.ok)
+        completion(status)
     }
 
-    private func apply(_ id: UInt16, _ data: Data) {
+    @discardableResult
+    private func apply(_ id: UInt16, _ data: Data) -> LinkStatus {
         let b = [UInt8](data)
         switch id {
         case VC.RADIO.WIFI_SSID.id: staged = b
@@ -140,13 +161,27 @@ private final class FakeRadioDevice: DeviceTransport {
         case VC.RADIO.WIFI_COMMIT.id:
             ssid = staged; committed = true; joinPollsLeft = 1; pendingReads = 2; netPolls = 0
         case VC.RADIO.WIFI_FORGET.id:
-            ssid = []; committed = false; state = 0; reason = 0; pendingReads = 2
+            // As wireless_wifi_forget: 0 network, 1 every radio setting, 2 pairings only.
+            switch b.first {
+            case 0:
+                ssid = []; committed = false; state = 0; reason = 0; pendingReads = 2
+            case 1:
+                ssid = []; committed = false; state = 0; reason = 0
+                country = Array("XX".utf8); wifiEnable = true
+                deviceToken = nil; ctrlBits = 0; storedPort = 0
+                btConfig = 0; bonds = 0; pendingReads = 2
+            case 2:
+                if bonds > 0 { bonds = 0; pendingReads = 2 }
+            default:
+                return .vcValue
+            }
         case VC.RADIO.CTRL_TOKEN.id:
             deviceToken = b.allSatisfy { $0 == 0 } ? nil : data; pendingReads = 2
         case VC.RADIO.CTRL_CONFIG.id:
             ctrlBits = b[0]; storedPort = UInt16(b[2]) | UInt16(b[3]) << 8; pendingReads = 2
         default: break
         }
+        return .ok
     }
 
     private func stepJoin() {
@@ -480,6 +515,143 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertNil(records.record(forMAC: "02:00:00:00:00:02"))
     }
 
+    // MARK: Resets (WIFI_FORGET scopes 1 and 2)
+
+    /// Adopted with control on, a network joined and two phones paired.
+    private func adoptedModel() -> WiFiAdoption {
+        fake.bonds = 2
+        fake.btConfig = 0x07
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .controlOn)
+        XCTAssertTrue(tokens.hasToken(forSerial: serial))
+        XCTAssertNotNil(records.record(forSerial: serial))
+        return m
+    }
+
+    func testResetWritesNothingUntilConfirmed() {
+        let m = adoptedModel()
+        let before = fake.sets.count
+        for reset in [WirelessReset.bluetoothPairings, .everything] {
+            m.requestReset(reset)
+            XCTAssertEqual(m.pendingReset, reset)
+            finish(m)
+            XCTAssertEqual(fake.sets.count, before)
+            m.cancelReset()
+            XCTAssertNil(m.pendingReset)
+            m.confirmReset(); finish(m)
+            XCTAssertEqual(fake.sets.count, before, "confirm after cancel must not write")
+        }
+        XCTAssertTrue(fake.sets(of: VC.RADIO.WIFI_FORGET).isEmpty)
+    }
+
+    func testForgetPairingsClearsOnlyPairings() throws {
+        let m = adoptedModel()
+        let token = tokens.token(forSerial: serial)
+        m.requestReset(.bluetoothPairings)
+        m.confirmReset(); finish(m)
+        XCTAssertTrue(states.contains(.forgettingPairings))
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_FORGET).map { $0.data }, [Data([2])])
+        guard case .ready(let snap) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(fake.bonds, 0)
+        XCTAssertEqual(fake.btConfig, 0x07, "Bluetooth config stays")
+        XCTAssertEqual(snap.ssid, "ExampleNet")
+        XCTAssertTrue(snap.controlEnabled)
+        XCTAssertEqual(snap.tokenState, .setOnThisMac)
+        XCTAssertEqual(tokens.token(forSerial: serial), token)
+        XCTAssertNotNil(records.record(forSerial: serial))
+    }
+
+    func testResetClearsEverythingAndDropsTheTokenAndRecord() {
+        let m = adoptedModel()
+        m.requestReset(.everything)
+        m.confirmReset(); finish(m)
+        XCTAssertTrue(states.contains(.resettingWireless))
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_FORGET).map { $0.data }, [Data([1])])
+        guard case .ready(let snap) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertNil(snap.ssid)
+        XCTAssertFalse(snap.controlEnabled)
+        XCTAssertEqual(snap.tokenState, .notSet)
+        XCTAssertEqual(fake.bonds, 0)
+        XCTAssertEqual(fake.btConfig, 0)
+        XCTAssertFalse(tokens.hasToken(forSerial: serial))
+        XCTAssertNil(records.record(forSerial: serial))
+    }
+
+    func testResetsAreRefusedOffUSB() {
+        let m = makeModel(usb: false)
+        for reset in [WirelessReset.bluetoothPairings, .everything] {
+            m.requestReset(reset)
+            XCTAssertNil(m.pendingReset)
+            XCTAssertEqual(m.state, .failed(.notOverUSB))
+            m.confirmReset(); finish(m)
+        }
+        XCTAssertTrue(fake.sets.isEmpty)
+    }
+
+    func testBusyForgetIsRetriedThenRefusedWithItsReason() {
+        let m = adoptedModel()
+        fake.setScript[VC.RADIO.WIFI_FORGET.id] = Array(repeating: .vcBusy, count: 3)
+        m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
+        guard case .ready = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_FORGET).count, 4)
+
+        fake.bonds = 1
+        fake.setScript[VC.RADIO.WIFI_FORGET.id] = Array(repeating: .vcBusy, count: 500)
+        m.requestReset(.bluetoothPairings); m.confirmReset(); finish(m)
+        XCTAssertEqual(m.state, .failed(.deviceRefused(.vcBusy)))
+        XCTAssertEqual(fake.bonds, 1)
+    }
+
+    func testRefusedResetKeepsTheToken() {
+        let m = adoptedModel()
+        fake.setScript[VC.RADIO.WIFI_FORGET.id] = [.vcState]
+        m.requestReset(.everything); m.confirmReset(); finish(m)
+        XCTAssertEqual(m.state, .failed(.deviceRefused(.vcState)))
+        XCTAssertTrue(tokens.hasToken(forSerial: serial), "nothing was queued, so the device still holds it")
+        XCTAssertNotNil(records.record(forSerial: serial))
+    }
+
+    func testWriteStillPendingAtTheDeadline() {
+        let m = adoptedModel()
+        fake.writeNeverLands = true
+        m.requestReset(.everything); m.confirmReset(); finish(m)
+        XCTAssertEqual(m.state, .failed(.stillSaving))
+        XCTAssertFalse(tokens.hasToken(forSerial: serial), "accepted means queued: the token goes anyway")
+        XCTAssertNil(records.record(forSerial: serial))
+    }
+
+    func testUnpluggedMidReset() {
+        let m = adoptedModel()
+        fake.unplugAfterSets = 1
+        m.requestReset(.everything); m.confirmReset(); finish(m)
+        XCTAssertEqual(m.state, .failed(.disconnected))
+        XCTAssertFalse(tokens.hasToken(forSerial: serial))
+
+        fake = FakeRadioDevice()
+        fake.bonds = 1
+        fake.unplugAfterSets = 0
+        let n = makeModel()
+        n.requestReset(.bluetoothPairings); n.confirmReset(); finish(n)
+        XCTAssertEqual(n.state, .failed(.disconnected))
+    }
+
+    func testForgetPairingsAvailability() {
+        XCTAssertFalse(WirelessSettingsView.canForgetPairings(bonds: 0, locked: false))
+        XCTAssertTrue(WirelessSettingsView.canForgetPairings(bonds: 1, locked: false))
+        XCTAssertFalse(WirelessSettingsView.canForgetPairings(bonds: 3, locked: true))
+        XCTAssertEqual(WirelessSettingsView.pairedText(0), "No phones paired")
+        XCTAssertEqual(WirelessSettingsView.pairedText(1), "1 phone paired")
+        XCTAssertEqual(WirelessSettingsView.pairedText(3), "3 phones paired")
+        for reset in [WirelessReset.bluetoothPairings, .everything] {
+            let c = WirelessSettingsView.confirmation(reset)
+            XCTAssertFalse((c.title + c.message + c.action).contains("\u{2014}"))
+        }
+        XCTAssertTrue(WirelessSettingsView.confirmation(.everything).message.contains("Wi-Fi control"))
+        XCTAssertTrue(WirelessSettingsView.confirmation(.bluetoothPairings).message.contains("disconnected"))
+    }
+
     // MARK: Records and wording
 
     func testRecordsLookupAndRemove() {
@@ -498,7 +670,7 @@ final class WiFiAdoptionTests: XCTestCase {
         let all: [WiFiAdoptionError] = [.wrongPassphrase, .networkNotFound, .noAddress, .joinFailed(.ioctl),
                                         .radioAbsent, .tokenUnknownHere, .deviceRefused(.vcState), .timedOut,
                                         .notOverUSB, .invalidSSID, .invalidPassphrase, .invalidCountry,
-                                        .invalidPort, .keychainUnavailable]
+                                        .invalidPort, .keychainUnavailable, .disconnected, .stillSaving]
         for e in all {
             XCTAssertFalse(e.userMessage.isEmpty)
             XCTAssertFalse(e.userMessage.contains("\u{2014}"), "\(e)")
