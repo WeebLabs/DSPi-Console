@@ -3,9 +3,11 @@
 //  DSPi ConsoleTests
 //
 //  An in-process DSPi UDP control port on 127.0.0.1 that behaves like the
-//  firmware's radio/ctrl_wire.c: token check, the one SET dedupe slot, HELLO
-//  peer with expiry, and a STORE.ALL_PARAMS_CHUNK session.  Hooks drop and
-//  delay traffic so the client's resend rules can be tested.
+//  firmware's radio/ctrl_wire.c: token check, open mode, the one SET dedupe
+//  slot, one network controller (HELLO identity, take, BYE, IN_USE, lapse,
+//  the control-taken notice) and a STORE.ALL_PARAMS_CHUNK session that a
+//  holder change aborts.  Reference: firmware tools/radio_test/ctrl_wire_test.c.
+//  Hooks drop and delay traffic so the client's resend rules can be tested.
 //
 
 import Foundation
@@ -55,6 +57,23 @@ final class WiFiFakeDevice {
     /// The last completed chunk SET image.
     var committedBulkSet: Data? { locked { _committed } }
     var hasPeer: Bool { locked { peerValid(Date()) } }
+
+    /// Firmware after 2026-12-06: one controller at a time.  False is the
+    /// firmware before it: HELLO ignores its payload, BYE is dropped unanswered.
+    var holderRules: Bool { get { locked { _holderRules } } set { locked { _holderRules = newValue } } }
+    /// RADIO_CTRL_OPEN: no token check while control is on.
+    var openMode: Bool { get { locked { _open } } set { locked { _open = newValue } } }
+    /// Lose every control-taken notice, as a dropped datagram would.
+    var dropNotices: Bool { get { locked { _dropNotices } } set { locked { _dropNotices = newValue } } }
+    var holderName: String? { locked { peerValid(Date()) ? _holderName : nil } }
+    var holderID: Data? { locked { peerValid(Date()) ? _holderID : nil } }
+    var holderPort: UInt16? { locked { peerValid(Date()) ? _peer.map { UInt16(bigEndian: $0.sin_port) } : nil } }
+    var takeovers: Int { locked { _takeovers } }
+    var releases: Int { locked { _releases } }
+    var inUseAnswers: Int { locked { _inUse } }
+    var noticesSent: Int { locked { _noticesSent } }
+    /// A reboot: no holder, no sessions.
+    func reboot() { locked { _peer = nil; _peerUntil = .distantPast; holderClean() } }
 
     func receptions(seq: UInt16) -> Int { locked { _received.filter { $0.request.seq == seq }.count } }
     func executions(seq: UInt16) -> Int { locked { _executed.filter { $0 == seq }.count } }
@@ -122,6 +141,14 @@ final class WiFiFakeDevice {
     private var getServed = 0
     private var setImage = Data()
     private var _committed: Data?
+    private var _holderRules = true
+    private var _open = false
+    private var _dropNotices = false
+    private var _holderID = Data(count: 8)
+    private var _holderName = ""
+    private var _takeovers = 0, _releases = 0, _inUse = 0, _noticesSent = 0
+    /// Owed after a takeover: (address of the displaced holder, the new holder's name).
+    private var _noticeOwed: (to: sockaddr_in, name: String)?
 
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }
@@ -191,6 +218,22 @@ final class WiFiFakeDevice {
             if let a = _awaiting, a != req.seq { _violations += 1 }
             return process(rx, from: from)
         }
+        let notice: (to: sockaddr_in, name: String)? = locked {
+            defer { _noticeOwed = nil }
+            return _dropNotices ? nil : _noticeOwed
+        }
+        defer {
+            // The firmware's next poll sends it, after this reply.
+            if var n = notice {
+                var d = Data([WiFiWire.sync, WiFiWire.controlTakenType, 0, 0, UInt8(WiFiWire.holderNameLength), 0])
+                var name = Data(n.name.utf8.prefix(WiFiWire.holderNameLength))
+                name.append(Data(count: WiFiWire.holderNameLength - name.count))
+                d.append(name)
+                replyQueue.asyncAfter(deadline: .now() + replyDelay + 0.01) { [weak self] in
+                    if self?.sendRaw(d, to: &n.to) == true { self?.locked { self?._noticesSent += 1 } }
+                }
+            }
+        }
         guard let r = reply else { return }
         let drop: Bool = locked { takeRule(&_replyDrops, rx) != nil }
         if drop { return }
@@ -224,16 +267,31 @@ final class WiFiFakeDevice {
         return p.sin_addr.s_addr == a.sin_addr.s_addr && p.sin_port == a.sin_port
     }
 
-    /// Called under the lock.  Mirrors ctrl_wire_rx's order: token, enable, peer, type.
+    /// Called under the lock.  Mirrors ctrl_wire_rx's order: token, enable, holder, type.
     private func process(_ rx: Received, from: sockaddr_in) -> WiFiWire.Reply? {
         let q = rx.request
         func status(_ s: UInt8) -> WiFiWire.Reply { WiFiWire.Reply(type: q.type, seq: q.seq, status: s, payload: Data()) }
-        guard q.type == .get || q.type == .set || q.type == .hello else { return nil }
-        guard q.token == _token else { return _enabled ? status(WiFiWire.AccessStatus.auth.rawValue) : nil }
+        let known: Set<WiFiWire.PacketType> = _holderRules ? [.get, .set, .hello, .bye] : [.get, .set, .hello]
+        guard known.contains(q.type) else { return nil }
+        guard (_holderRules && _open && _enabled) || q.token == _token else {
+            return _enabled ? status(WiFiWire.AccessStatus.auth.rawValue) : nil
+        }
         guard _enabled else { return status(WiFiWire.AccessStatus.disabled.rawValue) }
         let now = Date()
-        if peerValid(now), samePeer(from) { _peerUntil = now.addingTimeInterval(_peerExpiry) }
-        if q.type == .hello {
+        let mine = peerValid(now) && samePeer(from)
+        if mine { _peerUntil = now.addingTimeInterval(_peerExpiry) }
+        if _holderRules {
+            if !mine || q.type == .hello || q.type == .bye {
+                if _peer != nil, !peerValid(now) { _peer = nil; holderClean() }   // lapse
+                if q.type == .hello || q.type == .bye { return helloBye(q, from: from, mine: mine, now: now) }
+                if _peer == nil {
+                    holderClaim(from, id: Data(count: 8), name: "", now: now)   // an anonymous claim, then it runs
+                } else {
+                    _inUse += 1
+                    return status(WiFiWire.AccessStatus.inUse.rawValue)
+                }
+            }
+        } else if q.type == .hello {
             _peer = from
             _peerUntil = now.addingTimeInterval(_peerExpiry)
             return status(0)
@@ -255,6 +313,55 @@ final class WiFiFakeDevice {
         // Transient statuses are not saved, as in ctrl_wire.c, so a resend reruns.
         if ![0x01, 0x04, 0x17].contains(st) { ded = (srcPort, q.seq, st) }
         return status(st)
+    }
+
+    // MARK: Holder (ctrl_wire.c hello_bye, holder_claim, holder_clean)
+
+    private func holderClean() {
+        ded = nil
+        getSessionOpen = false
+        setImage = Data()
+    }
+
+    private func holderClaim(_ from: sockaddr_in, id: Data, name: String, now: Date) {
+        holderClean()
+        _peer = from
+        _peerUntil = now.addingTimeInterval(_peerExpiry)
+        _holderID = id
+        _holderName = name
+    }
+
+    private func helloBye(_ q: WiFiWire.Request, from: sockaddr_in, mine: Bool, now: Date) -> WiFiWire.Reply {
+        func reply(_ s: UInt8, _ p: Data = Data()) -> WiFiWire.Reply {
+            WiFiWire.Reply(type: q.type, seq: q.seq, status: s, payload: p)
+        }
+        if q.type == .bye {
+            if mine { _peer = nil; holderClean(); _releases += 1 }
+            return reply(0)
+        }
+        let p = [UInt8](q.payload)
+        if !p.isEmpty && p.count < WiFiWire.helloPayloadSize { return reply(0x07) }
+        let id = p.isEmpty ? Data(count: 8) : Data(p[0..<8])
+        let name = p.isEmpty ? "" : WiFiWire.holderName(Array(p[8..<32]))
+        let take = !p.isEmpty && p[32] & 1 != 0
+        let named = id.contains { $0 != 0 }
+        if _peer == nil {
+            holderClaim(from, id: id, name: name, now: now)
+        } else if mine {
+            if !p.isEmpty { _holderID = id; _holderName = name }
+        } else if named && id == _holderID {
+            holderClaim(from, id: id, name: name, now: now)   // the same client from a new socket
+        } else if take {
+            _noticeOwed = (_peer!, name)
+            holderClaim(from, id: id, name: name, now: now)
+            _takeovers += 1
+        } else {
+            _inUse += 1
+            var n = Data(_holderName.utf8.prefix(WiFiWire.holderNameLength))
+            n.append(Data(count: WiFiWire.holderNameLength - n.count))
+            return reply(WiFiWire.AccessStatus.inUse.rawValue, n)
+        }
+        return reply(0)
     }
 
     private func runGet(_ cmd: VendorCommand, wValue: UInt16, want: Int) -> (UInt8, Data) {

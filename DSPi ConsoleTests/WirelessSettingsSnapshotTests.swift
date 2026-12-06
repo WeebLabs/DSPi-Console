@@ -86,6 +86,7 @@ private final class SnapshotRadio: DeviceTransport {
         case VC.RADIO.CTRL_CONFIG.id:
             out[0] = ctrlBits
             out[1] = (deviceToken ? 1 : 0) | (ctrlBits & 1 != 0 && state == 3 ? 4 : 0)
+                | (ctrlBits & 5 == 5 && state == 3 ? 8 : 0)
             out[4] = UInt8(truncatingIfNeeded: WiFiTuning.defaultPort)
             out[5] = UInt8(truncatingIfNeeded: WiFiTuning.defaultPort >> 8)
         case VC.RADIO.BT_CONFIG.id:
@@ -554,11 +555,55 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
     func testConfirmations() {
         for (reset, name) in [(WirelessReset.bluetoothPairings, "confirm_forget_pairings"), (.everything, "confirm_reset")] {
             let c = WirelessSettingsView.confirmation(reset)
+            renderAlert(title: c.title, message: c.message, action: c.action, name: name)
+        }
+        renderAlert(title: WirelessSettingsView.openModeAlertTitle, message: WirelessSettingsView.openModeAlertMessage,
+                    action: "Allow", name: "confirm_open_mode")
+    }
+
+    // MARK: Open mode
+
+    private func controlOnRadio(open: Bool) -> WiFiAdoption {
+        joinedRadio()
+        let m = model()
+        m.refresh(); finish(m)
+        m.enableControl(); finish(m)
+        if open { m.setOpenMode(true); finish(m) }
+        return m
+    }
+
+    func testOpenModeOff() {
+        let m = controlOnRadio(open: false)
+        XCTAssertEqual(m.snapshot?.openMode, false)
+        render(m, switches(), "open_mode_off")
+    }
+
+    func testOpenModeOn() {
+        let m = controlOnRadio(open: true)
+        XCTAssertEqual(radio.ctrlBits, 0x05)
+        XCTAssertEqual(m.snapshot?.openMode, true)
+        XCTAssertEqual(m.snapshot?.openModeLive, true)
+        render(m, switches(), "open_mode_on")
+    }
+
+    /// Another Mac turned open mode on and this Mac holds no token: the token row says it is not needed.
+    func testOpenModeOnWithoutTokenHere() {
+        joinedRadio()
+        radio.ctrlBits = 0x05
+        radio.deviceToken = true
+        let m = model()
+        m.refresh(); finish(m)
+        XCTAssertEqual(m.snapshot?.tokenState, .setByAnotherMac)
+        render(m, switches(), "open_mode_on_no_token")
+    }
+
+    private func renderAlert(title: String, message: String, action: String, name: String) {
+        do {
             let alert = NSAlert()
-            alert.messageText = c.title
-            alert.informativeText = c.message
+            alert.messageText = title
+            alert.informativeText = message
             alert.alertStyle = .warning
-            alert.addButton(withTitle: c.action).hasDestructiveAction = true
+            alert.addButton(withTitle: action).hasDestructiveAction = true
             alert.addButton(withTitle: "Cancel")
             let dark = NSAppearance(named: .darkAqua)
             let appAppearance = NSApp.appearance

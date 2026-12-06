@@ -120,6 +120,7 @@ private final class FakeRadioDevice: DeviceTransport {
         case VC.RADIO.CTRL_CONFIG.id:
             out[0] = ctrlBits
             out[1] = (deviceToken != nil ? 1 : 0) | (pendingReads > 0 ? 2 : 0) | (ctrlBits & 1 != 0 ? 4 : 0)
+                | (ctrlBits & 5 == 5 ? 8 : 0)
             put16(&out, 2, storedPort)
             put16(&out, 4, storedPort == 0 ? WiFiTuning.defaultPort : storedPort)
         case VC.RADIO.BT_CONFIG.id:
@@ -325,6 +326,45 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0, 0, 0x50, 0xC3]))
         XCTAssertFalse(snap.controlEnabled)
         XCTAssertTrue(tokens.hasToken(forSerial: serial))
+    }
+
+    func testOpenModeSetsOnlyItsBitAndKeepsThePort() {
+        let m = makeModel()
+        m.enableControl(port: 50000); finish(m)
+        fake.ctrlBits |= 0x02   // BLE control, which open mode must not touch
+
+        m.setOpenMode(true); finish(m)
+        guard case .ready(let on) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0x07, 0, 0x50, 0xC3]))
+        XCTAssertTrue(on.openMode)
+        XCTAssertTrue(on.openModeLive)
+        XCTAssertTrue(states.contains(.changingOpenMode))
+
+        m.setOpenMode(false); finish(m)
+        guard case .ready(let off) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0x03, 0, 0x50, 0xC3]))
+        XCTAssertFalse(off.openMode)
+        XCTAssertTrue(tokens.hasToken(forSerial: serial))
+    }
+
+    func testOpenModeIsRefusedOffUSB() {
+        let m = makeModel(usb: false)
+        m.setOpenMode(true); finish(m)
+        XCTAssertEqual(m.state, .failed(.notOverUSB))
+        XCTAssertTrue(fake.sets(of: VC.RADIO.CTRL_CONFIG).isEmpty)
+    }
+
+    func testSettingUpControlKeepsOpenMode() {
+        fake.ctrlBits = 0x04
+        let m = makeModel()
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .controlOn)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0x05, 0, 0, 0]))
+        XCTAssertEqual(m.snapshot?.openMode, true)
+
+        m.disableControl(); finish(m)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0x00, 0, 0, 0]))
+        XCTAssertEqual(m.snapshot?.openMode, false)
     }
 
     func testForgetNetwork() {

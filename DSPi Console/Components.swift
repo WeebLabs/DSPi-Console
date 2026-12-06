@@ -459,7 +459,28 @@ struct ConnectionStatusIndicator: View {
 
             // Access problems and a lost Wi-Fi link outrank the short notices:
             // they persist until the user acts, so they must not be hidden.
-            if ownWiFi, let problem = link.accessProblem {
+            if let conflict = link.conflict {
+                // Shown whatever the link is: being shut out holds until the user takes control or plugs in USB.
+                let text = conflict.message(deviceName: vm.knownDeviceNames[conflict.serial])
+                HStack(spacing: 8) {
+                    Label(text, systemImage: "person.crop.circle.badge.exclamationmark")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(text)
+                    if let take = link.takeControl {
+                        Button("Take Control") { take(conflict.serial) }
+                            .controlSize(.small)
+                            .fixedSize()
+                            .help(conflict.takeControlHelp)
+                    }
+                }
+                // The button sits right after a short line; a long one wraps to two before it.
+                .frame(maxWidth: 400, alignment: .leading)
+                .transition(.opacity)
+            } else if ownWiFi, let problem = link.accessProblem {
                 noticeLabel(problem.userMessage, icon: "exclamationmark.triangle.fill", tint: .orange, lines: 2)
             } else if ownWiFi, link.liveness == .offline {
                 noticeLabel(LinkHub.wifiLostMessage, icon: "exclamationmark.triangle.fill", tint: .orange)
@@ -556,8 +577,11 @@ struct DevicePickerButton: NSViewRepresentable {
 
         // Rebuild only when the menu's shape changes, so the 60 ms polling
         // re-renders do not tear down a menu the user has open.
-        let shape = devices.map { d in
-            ([titleForDevice(d)] + d.routes.map { $0.routeID + "|" + $0.routeLabel }).joined(separator: "\n")
+        let shape: [String] = devices.map { (d: DSPiDevice) -> String in
+            let routes: [String] = d.routes.map { (r: DSPiDevice) -> String in
+                "\(r.routeID)|\(r.routeLabel)|\(Self.inUseLine(r) ?? "")"
+            }
+            return ([titleForDevice(d), Self.inUseLine(d) ?? ""] + routes).joined(separator: "\n")
         } + (placeholder ? [Self.placeholderTitle] : [])
         if shape != context.coordinator.shape {
             context.coordinator.shape = shape
@@ -573,6 +597,7 @@ struct DevicePickerButton: NSViewRepresentable {
             }
             for (index, device) in devices.enumerated() {
                 let item = context.coordinator.item(titleForDevice(device), picking: device)
+                item.subtitle = Self.inUseLine(device)
                 item.tag = index
                 if device.hasMultipleRoutes {
                     // A row with a submenu only opens it.
@@ -580,7 +605,9 @@ struct DevicePickerButton: NSViewRepresentable {
                     item.target = nil
                     let submenu = NSMenu()
                     for route in device.routes {
-                        submenu.addItem(context.coordinator.item(route.routeLabel, picking: route))
+                        let routeItem = context.coordinator.item(route.routeLabel, picking: route)
+                        routeItem.subtitle = Self.inUseLine(route)
+                        submenu.addItem(routeItem)
                     }
                     item.submenu = submenu
                 }
@@ -613,6 +640,11 @@ struct DevicePickerButton: NSViewRepresentable {
     }
 
     static let placeholderTitle = "Select Device"
+
+    /// "In use by <name>" under an entry this Mac would reach over Wi-Fi while another controller holds it.
+    static func inUseLine(_ device: DSPiDevice) -> String? {
+        device.inUseBy.map { WiFiAccessProblem.inUseText($0.isAnonymous ? nil : $0.name) }
+    }
     private static let placeholderTag = -1
     private static let separatorTag = -2
 

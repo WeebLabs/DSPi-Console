@@ -36,6 +36,9 @@ struct DSPiDevice: Identifiable {
     /// How this entry's end reaches the board: this Mac's own link for a
     /// local entry, the hub's link for a remote one.  nil when not known.
     var link: LinkDeviceLink? = nil
+    /// This Mac's Wi-Fi entry for a device another controller holds; the
+    /// picker says "In use by <name>" and a hub route to it is preferred.
+    var inUseBy: WiFiHolder? = nil
     var id: String { serial }
     var displayName: String {
         guard let hub = hub else { return baseName }

@@ -34,4 +34,17 @@ protocol WiFiDevicePath: HubDevice {
     func stop()
     /// Probe now: completion true when the device answered within `timeout`.
     func probe(timeout: TimeInterval, completion: @escaping (Bool) -> Void)
+
+    /// The next connect takes control from whoever holds it (a person pressed Take Control).
+    func takeControl()
+    /// A person picked the device: clear a displacement so one plain HELLO may go out.
+    func prepareToConnect()
+    /// Stop, saying BYE first when this Mac holds control; waits up to `wait` for it to leave.
+    func release(wait: TimeInterval)
+}
+
+extension WiFiDevicePath {
+    func takeControl() {}
+    func prepareToConnect() {}
+    func release(wait: TimeInterval) { stop() }
 }

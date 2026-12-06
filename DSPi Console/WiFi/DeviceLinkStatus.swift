@@ -33,6 +33,11 @@ final class DeviceLinkStatus: ObservableObject {
     @Published var notice: LinkChangeNotice?
     /// Address the Wi-Fi link uses, for the tooltip only.
     @Published var wifiHost: String?
+    /// Another controller holds a device this Mac wanted over Wi-Fi.  Shown
+    /// whatever is selected, until a person picks a device or takes control.
+    @Published var conflict: WiFiControlConflict?
+    /// Take Control of the conflict's device; set by AppState.
+    var takeControl: ((String) -> Void)?
 
     static let wiredOnlyHelp = "Available over USB only."
     static let wiredOnlySectionCaption = "Connect over USB to change these settings."

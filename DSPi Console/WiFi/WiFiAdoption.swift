@@ -93,6 +93,9 @@ struct RadioSnapshot: Equatable {
     /// Port in use, and the stored one (0 means the default).
     var port: UInt16
     var storedPort: UInt16
+    /// Stored open mode bit (any client on the network, no token), and whether it is live.
+    var openMode = false
+    var openModeLive = false
 }
 
 /// Reply layouts of the RADIO page commands adoption reads.
@@ -117,7 +120,13 @@ enum RadioReplies {
         var portInUse: UInt16
         var tokenProvisioned: Bool { flags & 0x01 != 0 }
         var udpLive: Bool { flags & 0x04 != 0 }
+        var openStored: Bool { bits & RadioReplies.openBit != 0 }
+        var openLive: Bool { flags & 0x08 != 0 }
     }
+
+    /// RADIO.CTRL_CONFIG enable bits: 1 UDP, 2 BLE, 4 open mode (no token check).
+    static let udpBit: UInt8 = 0x01
+    static let openBit: UInt8 = 0x04
 
     static let statusLength: UInt16 = 32
     static let serialLength: UInt16 = 16
@@ -166,7 +175,11 @@ enum RadioReplies {
 
     /// RADIO.CTRL_CONFIG SET: u8 enable bits (1 UDP), u8 0, u16 port.
     static func ctrlConfigPayload(udp: Bool, port: UInt16) -> Data {
-        Data([udp ? 1 : 0, 0, UInt8(truncatingIfNeeded: port), UInt8(truncatingIfNeeded: port >> 8)])
+        ctrlConfigPayload(bits: udp ? udpBit : 0, port: port)
+    }
+
+    static func ctrlConfigPayload(bits: UInt8, port: UInt16) -> Data {
+        Data([bits, 0, UInt8(truncatingIfNeeded: port), UInt8(truncatingIfNeeded: port >> 8)])
     }
 }
 
@@ -247,6 +260,7 @@ enum WiFiAdoptionState: Equatable {
     /// `confirmReplaceToken()`, since replacing it locks out its holder.
     case needsTokenReplaceConfirmation
     case disablingControl
+    case changingOpenMode
     case forgettingNetwork
     case forgettingPairings
     case resettingWireless
@@ -412,15 +426,33 @@ final class WiFiAdoption: ObservableObject {
 
     /// Switch UDP control off, keeping the stored port.  The token stays on
     /// the device and in the keychain, so switching back on needs no new one.
+    /// Open mode goes off with it, so switching back on never reopens the device.
     func disableControl() {
         run(.disablingControl) { [self] in
             try ensureRadio()
             let ctrl = try readCtrlConfig()
+            let bits = ctrl.bits & ~(RadioReplies.udpBit | RadioReplies.openBit)
             try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
-                                  data: RadioReplies.ctrlConfigPayload(udp: false, port: ctrl.storedPort))
+                                  data: RadioReplies.ctrlConfigPayload(bits: bits, port: ctrl.storedPort))
             try waitForWrite()
             let snap = try readSnapshot()
             return .ready(snap)
+        }
+    }
+
+    /// Open mode on or off; the other enable bits and the port are kept.  On
+    /// lets any client on the network control the device with no token, so the
+    /// page confirms before calling this with `true`.  The device drops its
+    /// current network controller when the bit changes.
+    func setOpenMode(_ on: Bool) {
+        run(.changingOpenMode) { [self] in
+            try ensureRadio()
+            let ctrl = try readCtrlConfig()
+            let bits = on ? ctrl.bits | RadioReplies.openBit : ctrl.bits & ~RadioReplies.openBit
+            try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
+                                  data: RadioReplies.ctrlConfigPayload(bits: bits, port: ctrl.storedPort))
+            try waitForWrite()
+            return .ready(try readSnapshot())
         }
     }
 
@@ -534,7 +566,10 @@ final class WiFiAdoption: ObservableObject {
             throw error
         }
         try waitForWrite()
-        try writeRetryingBusy(VC.RADIO.CTRL_CONFIG, data: RadioReplies.ctrlConfigPayload(udp: true, port: port))
+        // Bluetooth and open mode bits are kept: a new token does not change who may connect.
+        let before = try readCtrlConfig()
+        try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
+                              data: RadioReplies.ctrlConfigPayload(bits: before.bits | RadioReplies.udpBit, port: port))
         try waitForWrite()
         let ctrl = try poll(timeout: timing.liveTimeout, interval: timing.livePoll) { () -> RadioReplies.CtrlConfig? in
             let c = try readCtrlConfig()
@@ -624,7 +659,8 @@ final class WiFiAdoption: ObservableObject {
                              wifiEnabled: wifi.enabled, ssid: ssid,
                              rssi: joined ? Int(wifi.rssi) : nil, channel: joined ? Int(wifi.channel) : nil,
                              ipAddress: ip, controlEnabled: ctrl.bits & 0x01 != 0, controlLive: ctrl.udpLive,
-                             tokenState: tokenState, port: ctrl.portInUse, storedPort: ctrl.storedPort)
+                             tokenState: tokenState, port: ctrl.portInUse, storedPort: ctrl.storedPort,
+                             openMode: ctrl.openStored, openModeLive: ctrl.openLive)
     }
 
     /// The spec has the stored MAC refreshed on every USB attach.

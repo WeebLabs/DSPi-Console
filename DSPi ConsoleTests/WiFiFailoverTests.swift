@@ -60,9 +60,46 @@ final class FakeWiFiPath: WiFiDevicePath {
     func start() { locked { _starts += 1 } }
     func stop() { locked { _stops += 1 } }
 
+    // One network controller, as the engine plays it against the firmware.
+    private var _holder: String??
+    private var _takeArmed = false
+    private var _takes = 0, _prepares = 0, _releases = 0
+    /// Another controller holds the device: `.some(name)`, "" anonymous; nil free.
+    var holder: String?? { get { locked { _holder } } set { locked { _holder = newValue } } }
+    var takes: Int { locked { _takes } }
+    var prepares: Int { locked { _prepares } }
+    var releases: Int { locked { _releases } }
+    func takeControl() {
+        locked {
+            _takes += 1
+            _takeArmed = true
+            if _accessProblem?.isHeldElsewhere == true { _accessProblem = nil }
+        }
+    }
+    func prepareToConnect() {
+        locked {
+            _prepares += 1
+            if _accessProblem?.isHeldElsewhere == true { _accessProblem = nil }
+        }
+    }
+    func release(wait: TimeInterval) { locked { _releases += 1; _stops += 1 } }
+
     func probe(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
-        let answer: Bool = locked { _probes += 1; return _answers }
-        guard answer else { return }
+        let answer: Bool = locked {
+            _probes += 1
+            guard _accessProblem?.isTerminal != true else { return false }
+            if let h = _holder, !_takeArmed {
+                _accessProblem = .inUse(holder: h)
+                return false
+            }
+            _takeArmed = false
+            _holder = nil
+            return _answers
+        }
+        guard answer else {
+            if accessProblem != nil { livenessSubject.send(.offline); DispatchQueue.global().async { completion(false) } }
+            return
+        }
         livenessSubject.send(.online)
         DispatchQueue.global().async { completion(true) }
     }

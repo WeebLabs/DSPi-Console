@@ -42,6 +42,9 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 |                                                                   |
 | [antenna] Wi-Fi Control                     ( Active )   [ (o) ]  |
 |             Lets this Mac control the device over Wi-Fi.          |
+|  [person.2] Allow Any Console on This Network          [ (o) ]    |
+|             No access token is needed, so anything on this        |
+|             network can control this DSPi.                        |
 |  [key]      Access token     Set on this Mac        [Regenerate]  |
 |  [number]   Port             43715 (default)                      |
 |                                                                   |
@@ -137,6 +140,9 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Control on, token from another Mac | Pill **Active**, token row amber | "Set by another Mac. Regenerate to control it from this Mac; the other Mac then loses access." |
 | Token not set | Token row | "Not set" |
 | Regenerate confirm | Standard `NSAlert` (the one destructive action here) | Title "Replace the access token?" Body "Any other Mac using the current token loses Wi-Fi access to this device until it is set up again over USB." Buttons **Replace** / **Cancel** |
+| Open mode off (shown while control is on and read over USB) | Switch off, caption secondary | Title "Allow Any Console on This Network". Caption "No access token is needed, so anything on this network can control this DSPi." *Added 2026-12-06.* |
+| Open mode confirm (turning it on only; off needs none) | `NSAlert`, **Allow** destructive | Title "Allow any Console on this network?" Body "Any Mac or app on this network can then control this DSPi without an access token. Only one can control it at a time, and any of them can take control from another." then "Turn this off to require the access token again." Buttons **Allow** / **Cancel** |
+| Open mode on | Switch on, same caption in orange; token row reworded | Token set here: "Set on this Mac. Not needed while any Console is allowed." Otherwise: "Not needed while any Console is allowed". Regenerate stays, since the token matters again once open mode is off. Turning Wi-Fi control off also turns open mode off. |
 | Control on, Wi-Fi not joined | Pill **Inactive** | "Inactive until the device joins a network." |
 | Applying | Apply row spinner, as Control Interfaces | "Saving to the device..." |
 | Reset row (WIFI_FORGET scope 1) | Last section before the closing caption, button **Reset...** | "Removes the network, turns off Wi-Fi control and the Bluetooth input, and forgets every Bluetooth pairing." |
@@ -175,7 +181,13 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Token rejected | red | `wifi.slash` | "The device rejected this Mac's access token. Connect it over USB to set it up again." Recovery: plugging in USB opens Settings > Wireless with the token row highlighted and a **Set Up Again** button that regenerates. |
 | Control switched off on device | red | `wifi.slash` | "Wi-Fi control is off on the device. Connect it over USB to turn it on." |
 
-The two access messages are the strings in `WiFiAccessProblem.userMessage` (`WiFiWire.swift`), so the core and the UI cannot drift.
+| In use by another controller (picked, or seen in DISCOVER) | red | none | Orange notice, up to two lines, with a small **Take Control** button after it: "<Name> is in use by <holder>." or "This DSPi is in use by <holder>." when the name is not known; "another controller" for an anonymous holder. Button tooltip "Disconnects <holder> and controls this DSPi from this Mac." *Added 2026-12-06.* |
+| Control taken by another controller | red | none | Same slot and button: "Disconnected from <Name> because <holder> took control." or "Disconnected because <holder> took control of this DSPi." Terminal: nothing reconnects until Take Control, picking the device again or USB. |
+| Open mode turned off while connected through it | red | `wifi.slash` | "This DSPi no longer allows any Console on the network. Connect it over USB to set up Wi-Fi control from this Mac." |
+| Picker entry for a held device | | | Menu item subtitle (macOS 14+) "In use by <holder>" or "In use by another controller", on the device row or on its "via Wi-Fi" route. A hub route to the same serial is listed first and used silently. |
+| Hub lost control (Link client) | | | The hub marks the device offline with `offline_reason` and `offline_holder`; Console as a client shows "<Hub> was disconnected because <holder> took control of this DSPi." or "<Hub> cannot reach this DSPi: it is in use by <holder>." |
+
+The access messages are the strings in `WiFiAccessProblem.userMessage` (`WiFiWire.swift`) and `WiFiControlConflict.message(deviceName:)` (`LinkHub.swift`), so the core and the UI cannot drift. The conflict notice outranks every other notice in the row and shows whatever the link is, since it holds until the user acts.
 
 ### Wired-only controls over Wi-Fi
 
@@ -190,7 +202,7 @@ The two access messages are the strings in `WiFiAccessProblem.userMessage` (`WiF
 
 - Stacked rows keep the icon, title and trailing-control columns aligned, as the existing helpers do.
 - Motion: the glyph swap and dot colour change fade in 0.2 s, as other status changes do. No banner slides.
-- No modal except the two destructive confirmations and the join sheet.
+- No modal except the destructive confirmations (token replace, resets, open mode on) and the join sheet. Take Control has no confirmation: the notice already names who is disconnected, and the button's tooltip repeats it.
 - The failover notice reuses the orange notice slot only for errors. Informational notices (failover, back on USB) use the same slot in secondary colour, so it does not read as a warning. Assumption.
 
 ## 5. Scope and anti-goals

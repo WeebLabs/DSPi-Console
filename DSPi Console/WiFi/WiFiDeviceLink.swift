@@ -41,9 +41,9 @@ final class WiFiDeviceLink: WiFiDevicePath {
     private var notificationHandler: ((LinkNotification) -> Void)?
 
     init(serial: String, host: String, port: UInt16 = WiFiTuning.defaultPort, token: Data,
-         tuning: UDPControlTuning = UDPControlTuning()) {
+         identity: WiFiClientIdentity? = nil, tuning: UDPControlTuning = UDPControlTuning()) {
         self.serial = serial
-        self.engine = UDPControlLink(host: host, port: port, token: token, tuning: tuning)
+        self.engine = UDPControlLink(host: host, port: port, token: token, identity: identity, tuning: tuning)
         self.cachedInfo = HubDeviceInfo(serial: serial, platform: 0, firmware: "", outputs: 0,
                                         inputs: nil, wireVersion: nil, link: .wifi)
         engine.onNotification = { [weak self] packet in
@@ -107,11 +107,16 @@ final class WiFiDeviceLink: WiFiDevicePath {
         updateKeepalive()
     }
 
-    func stop() {
+    func stop() { release(wait: 0) }
+
+    func release(wait: TimeInterval) {
         locked { stopped = true; started = false; keepaliveOutstanding = false }
         updateKeepalive()
-        engine.stop()
+        engine.stop(releaseWait: wait)
     }
+
+    func takeControl() { engine.takeControl() }
+    func prepareToConnect() { engine.prepareToConnect() }
 
     /// Take a new token after re-adoption; clears a token refusal.
     func reset(token: Data) {

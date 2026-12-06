@@ -92,10 +92,12 @@ class AppState: ObservableObject {
     /// wired-only controls.  Fed by the transports.
     let linkStatus = DeviceLinkStatus()
 
-    /// Discovery plus failover for adopted devices.  Nothing goes on the
-    /// network for Wi-Fi until a device has been adopted on this Mac.
+    /// Discovery plus failover for adopted devices and devices in open mode.
+    /// Nothing goes on the network for Wi-Fi until a device has been adopted
+    /// on this Mac or the user has turned on Find Hubs Automatically
+    /// (Settings > Networking), which also lists open-mode DSPi units.
     @MainActor func startWiFiLinks() {
-        guard !USBDevice.hardwareDisabled, !wifiRecords.all.isEmpty, !wifiDiscovery.isRunning else { return }
+        guard !USBDevice.hardwareDisabled, wifiDiscoveryWanted, !wifiDiscovery.isRunning else { return }
         wifiDiscovery.knownAddresses = wifiRecords.all.compactMap { record in
             record.lastHost.map { WiFiAddress(host: $0, port: record.port) }
         }
@@ -103,6 +105,25 @@ class AppState: ObservableObject {
         linkHub.wifiLinks = wifiLinks
         wifiDiscovery.start()
     }
+
+    @MainActor var wifiDiscoveryWanted: Bool {
+        !wifiRecords.all.isEmpty || linkClientCoordinator.lookForHubs
+    }
+
+    /// Start discovery now if wanted, and again or stop when Find Hubs
+    /// Automatically changes.  A held device stays attached when it stops.
+    @MainActor func followWiFiDiscoveryRule() {
+        startWiFiLinks()
+        wifiDiscoveryRule = linkClientCoordinator.$lookForHubs.dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.wifiDiscoveryWanted { self.startWiFiLinks() } else { self.wifiDiscovery.stop() }
+                }
+            }
+    }
+    private var wifiDiscoveryRule: AnyCancellable?
 
     /// Call after an adoption, a token change or a forget: starts the Wi-Fi
     /// links on the first adoption and refreshes which devices they cover.
@@ -11685,14 +11706,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Wi-Fi device links run only once a device has been adopted here.
-        MainActor.assumeIsolated { _ = AppState.shared.linkStatusFeeder; AppState.shared.startWiFiLinks() }
+        // Wi-Fi device links run once a device is adopted here or hubs are looked for.
+        MainActor.assumeIsolated {
+            _ = AppState.shared.linkStatusFeeder
+            AppState.shared.followWiFiDiscoveryRule()
+        }
 
         // Not under XCTest: the test bundle runs inside the app, and an update
         // alert there would sit modal and stall the run.
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
             AppUpdateChecker.shared.startAutomaticChecks()
         }
+    }
+
+    /// BYE to a device held over Wi-Fi, so the next Console connects with no prompt.
+    func applicationWillTerminate(_ notification: Notification) {
+        AppState.shared.linkHub.releaseWiFiForQuit()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

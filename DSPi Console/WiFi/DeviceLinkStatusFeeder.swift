@@ -19,12 +19,14 @@ final class DeviceLinkStatusFeeder {
         var liveness: AnyPublisher<WiFiLiveness, Never>
         var accessProblem: AnyPublisher<WiFiAccessProblem?, Never>
         var wifiHost: (String) -> String?
+        var conflict: AnyPublisher<WiFiControlConflict?, Never> = Just(nil).eraseToAnyPublisher()
     }
 
     private let status: DeviceLinkStatus
     private let wifiHost: (String) -> String?
     private let noticeDuration: TimeInterval
     private var cancellable: AnyCancellable?
+    private var conflictCancellable: AnyCancellable?
     private var lastAttachment: HubAttachment?
     private var noticeClear: DispatchWorkItem?
 
@@ -36,6 +38,10 @@ final class DeviceLinkStatusFeeder {
                                                 inputs.liveness, inputs.accessProblem)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.update(selected: $0, attachment: $1, liveness: $2, problem: $3) }
+        conflictCancellable = inputs.conflict
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak status] in if status?.conflict != $0 { status?.conflict = $0 } }
     }
 
     /// Production wiring: the composite's selection and the local hub.
@@ -45,7 +51,9 @@ final class DeviceLinkStatusFeeder {
             attachment: hub.attachmentPublisher,
             liveness: hub.wifiLivenessPublisher,
             accessProblem: hub.wifiAccessProblemPublisher,
-            wifiHost: { [weak hub] in hub?.wifiLinks?.host(forSerial: $0) }))
+            wifiHost: { [weak hub] in hub?.wifiLinks?.host(forSerial: $0) },
+            conflict: hub.wifiConflictPublisher))
+        status.takeControl = { [weak transport] in transport?.takeWiFiControl(serial: $0) }
     }
 
     private func update(selected: DSPiDevice?, attachment: HubAttachment?,

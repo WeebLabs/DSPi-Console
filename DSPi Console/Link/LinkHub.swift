@@ -121,6 +121,16 @@ final class LinkHub {
         wifiAccessProblemSubject.eraseToAnyPublisher()
     }
 
+    /// Another controller holds a device this Mac wanted over Wi-Fi: refused on
+    /// connect, or taken from it.  Shown with Take Control until a person acts.
+    private let wifiConflictSubject = CurrentValueSubject<WiFiControlConflict?, Never>(nil)
+    var wifiConflict: WiFiControlConflict? { wifiConflictSubject.value }
+    var wifiConflictPublisher: AnyPublisher<WiFiControlConflict?, Never> { wifiConflictSubject.eraseToAnyPublisher() }
+    /// The no-ping-pong ledger: serials another controller holds against this
+    /// Mac.  While listed, no retry, failover or reconnect contacts the device;
+    /// only Take Control, picking it again, or USB clears an entry.  Main queue.
+    private(set) var wifiHeldElsewhere: [String: WiFiAccessProblem] = [:]
+
     /// Liveness of the Wi-Fi path the attached device runs over; idle when
     /// it is on USB or nothing is attached.  Sent on any queue.
     private let wifiLivenessSubject = CurrentValueSubject<WiFiLiveness, Never>(.idle)
@@ -413,7 +423,7 @@ final class LinkHub {
     /// Detach the current device.  A no-op when nothing is attached.  Sends
     /// no RESYNC: the client learns of the loss from device.changed and
     /// re-reads when the device returns.
-    func detachDevice() {
+    func detachDevice(offlineReason: LinkOfflineReason? = nil) {
         deviceLock.lock()
         guard device != nil else { deviceLock.unlock(); return }
         let serial = device?.info.serial
@@ -430,7 +440,7 @@ final class LinkHub {
         deviceLock.unlock()
 
         if let path { releasePath(path) }
-        if let serial = serial { registry.deviceOffline(serial: serial) }
+        if let serial = serial { registry.deviceOffline(serial: serial, reason: offlineReason) }
         snapshot.invalidate()
         attachmentSubject.send(nil)
         attachedSubject.send(false)
@@ -933,6 +943,14 @@ final class LinkHub {
         guard let slot = currentSlot, let path = wifiLinks?.path(forSerial: slot.info.serial) else {
             return detachDevice()
         }
+        // Held by another controller: show it, and never contact it.
+        if let problem = wifiHeldElsewhere[slot.info.serial]
+            ?? wifiLinks?.holder(forSerial: slot.info.serial).map({ WiFiAccessProblem.inUse(holder: $0.name) }) {
+            detachDevice()
+            heldElsewhere(slot.info.serial, problem)
+            return attachOpenUSB()
+        }
+        path.prepareToConnect()
         slot.replace(with: nil, info: slot.info)
         setWiFiFocus(slot.info.serial)
         connectWiFi(path, serial: slot.info.serial) { [weak self] info in
@@ -956,14 +974,35 @@ final class LinkHub {
     /// The user picked a device reachable only over Wi-Fi.  Whatever is
     /// attached detaches as in any switch; a USB board stays open, unattached.
     func selectWiFiDevice(serial: String) {
-        if attachment == HubAttachment(serial: serial, link: .wifi) { return }
+        connectPicked(serial: serial, take: false)
+    }
+
+    /// The user pressed Take Control: the next HELLO displaces whoever holds
+    /// the device.  The state is read in full on attach, as on any connect, and
+    /// a chunked transfer starts at offset 0 since the device reset the old one.
+    func takeWiFiControl(serial: String) {
+        connectPicked(serial: serial, take: true)
+    }
+
+    /// A person picked `serial`, or asked to take it.  Clears any refusal of
+    /// it; a device DISCOVER says another controller holds is not contacted
+    /// unless taking, so the current device stays attached.
+    private func connectPicked(serial: String, take: Bool) {
+        if !take, attachment == HubAttachment(serial: serial, link: .wifi) { return }
+        if take, attachment == HubAttachment(serial: serial, link: .wifi) { return clearConflict(serial) }
         wifiRetry = nil
         wifiErrorSubject.send(nil)
         wifiAccessProblemSubject.send(nil)
+        wifiHeldElsewhere[serial] = nil
+        clearConflict(nil)
         guard let path = wifiLinks?.path(forSerial: serial) else {
             wifiErrorSubject.send(Self.wifiUnreachableMessage)
             return
         }
+        if !take, let holder = wifiLinks?.holder(forSerial: serial) {
+            return heldElsewhere(serial, .inUse(holder: holder.name))
+        }
+        if take { path.takeControl() } else { path.prepareToConnect() }
         detachDevice()
         setWiFiFocus(serial)
         connectWiFi(path, serial: serial) { [weak self] info in
@@ -971,7 +1010,9 @@ final class LinkHub {
             guard var info else {
                 self.setWiFiFocus(nil)
                 self.noteAccessProblem(of: path)
-                self.wifiErrorSubject.send(path.accessProblem?.userMessage ?? Self.wifiUnreachableMessage)
+                if path.accessProblem?.isHeldElsewhere != true {
+                    self.wifiErrorSubject.send(path.accessProblem?.userMessage ?? Self.wifiUnreachableMessage)
+                }
                 self.attachOpenUSB()
                 return
             }
@@ -987,10 +1028,32 @@ final class LinkHub {
         wifiRetry = nil
         wifiErrorSubject.send(nil)
         wifiAccessProblemSubject.send(nil)
+        clearConflict(nil)
         guard wifiFocus != nil else { return }
         setWiFiFocus(nil)
         // Attached over Wi-Fi, or failing over with no link under the slot.
         if attachedLink == .wifi || currentSlot?.isEmpty == true { detachDevice() }
+    }
+
+    /// The app is quitting: say BYE so the next Console connects with no prompt.
+    func releaseWiFiForQuit(wait: TimeInterval = 0.3) {
+        wifiRetry = nil
+        wifiAttempt = nil
+        currentWiFiPath?.release(wait: wait)
+    }
+
+    /// Record that another controller holds `serial`, for the ledger and the prompt.
+    private func heldElsewhere(_ serial: String, _ problem: WiFiAccessProblem) {
+        let named = problem.naming(wifiLinks?.holder(forSerial: serial)?.name)
+        wifiHeldElsewhere[serial] = named
+        wifiConflictSubject.send(WiFiControlConflict(serial: serial, problem: named))
+        wifiLinks?.accessChanged()
+    }
+
+    /// Clear the prompt, for `serial` only or any.
+    private func clearConflict(_ serial: String?) {
+        guard let c = wifiConflictSubject.value, serial == nil || c.serial == serial else { return }
+        wifiConflictSubject.send(nil)
     }
 
     /// The local view model could not read the device over Wi-Fi at all.
@@ -1011,6 +1074,9 @@ final class LinkHub {
     /// held over Wi-Fi moves back to USB in place (USB wins).  A different
     /// board waits, open but unattached, while Wi-Fi holds the device.
     private func usbDeviceReady(_ usbDevice: HubDevice) {
+        // On USB the device is never blocked; a later unplug may try Wi-Fi once more.
+        wifiHeldElsewhere[usbDevice.info.serial] = nil
+        clearConflict(usbDevice.info.serial)
         if let focus = wifiFocus {
             if usbDevice.info.serial == focus {
                 wifiAttempt = nil
@@ -1114,21 +1180,28 @@ final class LinkHub {
     private func dropWiFi(message: String?) {
         let path = currentWiFiPath
         setWiFiFocus(nil)
-        detachDevice()
-        wifiErrorSubject.send(message)
+        let taken = path?.accessProblem.flatMap { $0.isHeldElsewhere ? $0 : nil }
+        detachDevice(offlineReason: taken.map { LinkOfflineReason(problem: $0) })
+        wifiErrorSubject.send(taken == nil ? message : nil)
         if let path { noteAccessProblem(of: path) }
         attachOpenUSB()
         if let path { startWiFiRetry(serial: path.serial, path: path) }
     }
 
     private func noteAccessProblem(of path: WiFiDevicePath) {
-        if let problem = path.accessProblem { wifiAccessProblemSubject.send(problem) }
+        guard let problem = path.accessProblem else { return }
+        if problem.isHeldElsewhere {
+            heldElsewhere(path.serial, problem)
+        } else {
+            wifiAccessProblemSubject.send(problem)
+        }
     }
 
     /// Keep trying `serial` over Wi-Fi through its offline grace, unless the
-    /// device refused this Mac or something else got attached meanwhile.
+    /// device refused this Mac, another controller holds it, or something else
+    /// got attached meanwhile.
     private func startWiFiRetry(serial: String, path: WiFiDevicePath) {
-        guard path.accessProblem == nil, !isDeviceAttached else { return }
+        guard path.accessProblem == nil, wifiHeldElsewhere[serial] == nil, !isDeviceAttached else { return }
         let retry = WiFiRetry(serial: serial, until: Date().addingTimeInterval(registry.offlineGrace), id: UUID())
         wifiRetry = retry
         scheduleWiFiRetry(retry)
@@ -1146,11 +1219,18 @@ final class LinkHub {
             wifiRetry = nil
             return
         }
+        guard wifiHeldElsewhere[retry.serial] == nil else { wifiRetry = nil; return }
         // The coordinator may be between paths after an address change.
         guard let path = wifiLinks?.path(forSerial: retry.serial) else { return scheduleWiFiRetry(retry) }
         guard path.accessProblem == nil else {
             wifiRetry = nil
             return noteAccessProblem(of: path)
+        }
+        // Someone took the device while it was out of reach: this Mac was the
+        // holder, so it was displaced.  Nothing is sent.
+        if let holder = wifiLinks?.holder(forSerial: retry.serial) {
+            wifiRetry = nil
+            return heldElsewhere(retry.serial, .controlTaken(by: holder.name))
         }
         connectWiFi(path, serial: retry.serial) { [weak self] info in
             guard let self else { return }
@@ -1159,7 +1239,7 @@ final class LinkHub {
                 return
             }
             guard var info else {
-                if path.accessProblem != nil {
+                if path.accessProblem?.isTerminal == true || path.accessProblem == .controlDisabled {
                     self.wifiRetry = nil
                     self.noteAccessProblem(of: path)
                 } else {
@@ -1185,7 +1265,7 @@ final class LinkHub {
         wifiLivenessSubject.send(.idle)
         path.onNotification = nil
         path.wantsNotifications = false
-        path.stop()
+        path.release(wait: 0)   // BYE while this Mac holds control
     }
 
     // MARK: - Stats
@@ -1242,6 +1322,28 @@ final class LinkHub {
 }
 
 /// The attached device's serial and the link it runs over now.
+/// Another controller holds `serial`'s network control against this Mac.
+struct WiFiControlConflict: Equatable {
+    var serial: String
+    /// `.inUse` or `.controlTaken`.
+    var problem: WiFiAccessProblem
+
+    /// The status row line; names the unit when its name is known, else says "this DSPi".
+    func message(deviceName: String?) -> String {
+        guard let name = deviceName?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
+            return problem.userMessage
+        }
+        let who = problem.holderName ?? "another controller"
+        if case .controlTaken = problem { return "Disconnected from \(name) because \(who) took control." }
+        return "\(name) is in use by \(who)."
+    }
+
+    /// Tooltip for the Take Control button.
+    var takeControlHelp: String {
+        "Disconnects \(problem.holderName ?? "the other controller") and controls this DSPi from this Mac."
+    }
+}
+
 struct HubAttachment: Equatable {
     var serial: String
     var link: LinkDeviceLink

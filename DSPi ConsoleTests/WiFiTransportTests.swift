@@ -150,6 +150,8 @@ final class WiFiTransportTests: XCTestCase {
     func testStartingSeqIsRandomPerInstance() throws {
         let token = WiFiFakeDevice.randomToken()
         let fake = try makeFake(token: token)
+        // Three anonymous sockets: under the one-controller rule the second meets IN_USE.
+        fake.holderRules = false
         for _ in 0..<3 {
             XCTAssertEqual(makeLink(fake, token: token).execute(get(VC.SYS.PROTOCOL_INFO, length: 16)).status, .ok)
         }

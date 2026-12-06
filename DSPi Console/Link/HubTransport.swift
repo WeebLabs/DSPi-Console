@@ -101,6 +101,8 @@ final class HubTransport: DeviceTransport, ObservableObject {
         hub.releaseWiFi()
         usb.selectDevice(device)
     }
+    /// Take Control of a device another controller holds over Wi-Fi.
+    func takeWiFiControl(serial: String) { hub.takeWiFiControl(serial: serial) }
     func reconnect() { usb.reconnect() }
     func disconnect() {
         hub.releaseWiFi()
@@ -195,8 +197,9 @@ final class HubTransport: DeviceTransport, ObservableObject {
     }
 
     private func wifiEntry(_ serial: String) -> DSPiDevice {
-        DSPiDevice(serial: serial, locationID: 0,
-                   remoteName: wifiDevices.first { $0.serial == serial }?.name, link: .wifi)
+        let reachable = wifiDevices.first { $0.serial == serial }
+        return DSPiDevice(serial: serial, locationID: 0, remoteName: reachable?.name, link: .wifi,
+                          inUseBy: heldOverWiFi == serial ? nil : reachable?.heldBy)
     }
 
     /// A held device keeps USB as its link until the hub has failed it over.
@@ -224,7 +227,8 @@ final class HubTransport: DeviceTransport, ObservableObject {
         let old = devicesSubject.value
         if force || old.map({ $0.serial }) != list.map({ $0.serial })
             || old.map({ $0.remoteName }) != list.map({ $0.remoteName })
-            || old.map({ $0.link }) != list.map({ $0.link }) {
+            || old.map({ $0.link }) != list.map({ $0.link })
+            || old.map({ $0.inUseBy }) != list.map({ $0.inUseBy }) {
             devicesSubject.send(list)
         }
     }

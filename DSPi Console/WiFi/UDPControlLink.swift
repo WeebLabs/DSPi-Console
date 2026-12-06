@@ -3,8 +3,8 @@
 //  DSPi Console
 //
 //  The datagram engine for one device's UDP control port: one request in
-//  flight, resends on the same seq, access refusals, notification datagrams
-//  and liveness.  Framing lives in WiFiWire.swift; the device side is the
+//  flight, resends on the same seq, access refusals, notification datagrams,
+//  liveness, and this Mac's claim on the device's one network controller.  Framing lives in WiFiWire.swift; the device side is the
 //  firmware's radio/ctrl_wire.c and DSPi-Link spec 9.1.2.
 //
 
@@ -19,6 +19,8 @@ struct UDPControlTuning {
     var helloInterval: TimeInterval = WiFiTuning.helloInterval
     var degradedAfter: TimeInterval = WiFiTuning.degradedAfter
     var offlineAfter: TimeInterval = WiFiTuning.offlineAfter
+    /// Silence after which the next request is preceded by HELLO (device lapse: 10 s).
+    var reclaimAfter: TimeInterval = WiFiTuning.reclaimAfter
     /// How often liveness is re-evaluated from the last reply's age.
     var livenessCheckInterval: TimeInterval = 0.5
     /// Pause and window for a bulk chunk the device answered busy.
@@ -55,12 +57,16 @@ final class UDPControlLink {
     /// Time since the last reply, nil before the first.
     var timeSinceLastReply: TimeInterval? { locked { lastReply.map { Date().timeIntervalSince($0) } } }
     var isRunning: Bool { locked { running } }
+    /// True once a HELLO was answered OK and until BYE, a stop or a displacement.
+    var holdsControl: Bool { locked { holding } }
 
     private struct Pending {
         var type: WiFiWire.PacketType
         var bRequest: UInt8, wValue: UInt16, wIndex: UInt16, wLength: UInt16
         var payload: Data
         var completion: (Result<UDPControlReply, LinkStatus>) -> Void
+        /// A HELLO the engine put ahead of a request; its failure fails that request.
+        var guardHello = false
     }
 
     private struct InFlight {
@@ -76,6 +82,15 @@ final class UDPControlLink {
     private let lock = NSLock()
     // Memory only: never logged, described or persisted.
     private var token: Data
+    /// nil: a client from before the one-controller rule (HELLO with no payload, no HELLO first).
+    private let identity: WiFiClientIdentity?
+    /// The next request goes after a HELLO: a fresh socket has a new source port.
+    private var helloDue = true
+    /// The next HELLO carries the take flag (a person pressed Take Control).
+    private var takeNext = false
+    /// Held control since the last connect or take: IN_USE then means displaced, not in use.
+    private var everHeld = false
+    private var holding = false
     private var connection: NWConnection?
     private var running = false
     private var seq: UInt16
@@ -91,10 +106,11 @@ final class UDPControlLink {
     private let accessSubject = CurrentValueSubject<WiFiAccessProblem?, Never>(nil)
 
     init(host: String, port: UInt16 = WiFiTuning.defaultPort, token: Data,
-         tuning: UDPControlTuning = UDPControlTuning()) {
+         identity: WiFiClientIdentity? = nil, tuning: UDPControlTuning = UDPControlTuning()) {
         self.host = host
         self.port = port
         self.token = token
+        self.identity = identity
         self.tuning = tuning
         var rng = SystemRandomNumberGenerator()
         // A random start keeps a seq from an earlier run from reading as a resend.
@@ -134,17 +150,62 @@ final class UDPControlLink {
         }
     }
 
-    /// Close the socket and answer everything outstanding NO_DEVICE.
-    func stop() {
-        onQueue {
-            guard running else { return }
+    /// Close the socket and answer everything outstanding NO_DEVICE.  While
+    /// holding control it says BYE first, so the next client needs no takeover;
+    /// `releaseWait` blocks that long for the BYE to leave (app quit).
+    func stop(releaseWait: TimeInterval = 0) {
+        let sent = DispatchSemaphore(value: 0)
+        let waiting: Bool = onQueue {
+            guard running else { return false }
             locked { running = false }
-            connection?.cancel()
+            let byeSent = sendBye(then: { sent.signal() })
             connection = nil
             livenessTimer?.cancel()
             livenessTimer = nil
             failAll(.noDevice)
             livenessSubject.send(.idle)
+            return byeSent
+        }
+        if waiting, releaseWait > 0, DispatchQueue.getSpecific(key: qKey) != true {
+            _ = sent.wait(timeout: .now() + releaseWait)
+        }
+    }
+
+    /// BYE straight onto the socket, once, unacknowledged: a lost one only
+    /// costs the next client the 10 s lapse, and firmware without BYE drops it.
+    /// The socket closes once it has gone.  Engine queue only.
+    private func sendBye(then done: @escaping () -> Void) -> Bool {
+        guard let c = connection else { return false }
+        let wasHolding = holding
+        locked { holding = false }
+        guard wasHolding, identity != nil else { c.cancel(); return false }
+        seq &+= 1
+        let bye = WiFiWire.Request(type: .bye, seq: seq, token: token).encode()
+        locked { sentCount += 1 }
+        c.send(content: bye, completion: .contentProcessed { _ in c.cancel(); done() })
+        q.asyncAfter(deadline: .now() + 0.5) { c.cancel() }
+        return true
+    }
+
+    /// A person pressed Take Control: clear a displacement and make the next
+    /// HELLO carry the take flag.  Nothing is sent until a request is.
+    func takeControl() {
+        onQueue {
+            if accessProblem?.isHeldElsewhere == true { accessSubject.send(nil) }
+            takeNext = true
+            helloDue = true
+            everHeld = false
+        }
+    }
+
+    /// A person picked the device again: one more plain HELLO is allowed, so a
+    /// device that became free connects and a held one reports IN_USE again.
+    func prepareToConnect() {
+        onQueue {
+            if accessProblem?.isHeldElsewhere == true { accessSubject.send(nil) }
+            takeNext = false
+            helloDue = true
+            everHeld = false
         }
     }
 
@@ -167,8 +228,9 @@ final class UDPControlLink {
         let p = Pending(type: type, bRequest: bRequest, wValue: wValue, wIndex: wIndex, wLength: wLength,
                         payload: payload, completion: completion)
         q.async {
-            // After AUTH the device mutes bad-token replies, so nothing more is sent.
-            guard self.running, self.accessProblem != .tokenRejected else {
+            // After AUTH the device mutes bad-token replies, and after IN_USE this
+            // Mac is not the controller: nothing more is sent until a person acts.
+            guard self.running, self.accessProblem?.isTerminal != true else {
                 completion(.failure(.noDevice))
                 return
             }
@@ -179,13 +241,47 @@ final class UDPControlLink {
 
     private func pump() {
         guard inFlight == nil, running, !queue.isEmpty else { return }
-        let p = queue.removeFirst()
+        if identity != nil, needsHello, let first = queue.first, first.type != .hello, first.type != .bye {
+            queue.insert(guardHello(), at: 0)
+        }
+        var p = queue.removeFirst()
+        if p.type == .hello, let identity {
+            p.payload = WiFiWire.helloPayload(clientID: identity.clientID, name: identity.name, take: takeNext)
+            p.wLength = UInt16(p.payload.count)
+        }
         seq &+= 1
         let datagram = WiFiWire.Request(type: p.type, seq: seq, token: token, bRequest: p.bRequest,
                                         wValue: p.wValue, wIndex: p.wIndex, wLength: p.wLength,
                                         payload: p.payload).encode()
         inFlight = InFlight(pending: p, seq: seq, datagram: datagram, sends: 0)
         transmit()
+    }
+
+    /// A HELLO is due on a new socket and after a silence the device may have
+    /// lapsed us in; without it a GET from a new port would meet IN_USE, or claim
+    /// control anonymously when free.
+    private var needsHello: Bool {
+        if helloDue { return true }
+        guard let last = locked({ lastReply }) else { return true }
+        return Date().timeIntervalSince(last) >= tuning.reclaimAfter
+    }
+
+    private func guardHello() -> Pending {
+        Pending(type: .hello, bRequest: 0, wValue: 0, wIndex: 0, wLength: 0, payload: Data(),
+                completion: { [weak self] result in
+                    guard let self, case .failure(let status) = result, !self.queue.isEmpty else { return }
+                    // The device did not answer the HELLO: the request it guarded fails the same way.
+                    self.queue.removeFirst().completion(.failure(status))
+                }, guardHello: true)
+    }
+
+    /// The device refused this Mac for good: answer everything, go offline.
+    private func becomeTerminal(_ problem: WiFiAccessProblem) {
+        locked { holding = false }
+        takeNext = false
+        accessSubject.send(problem)
+        livenessSubject.send(.offline)
+        failAll(.noDevice)
     }
 
     private func transmit() {
@@ -236,6 +332,7 @@ final class UDPControlLink {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
         let c = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .udp)
         connection = c
+        helloDue = true
         c.stateUpdateHandler = { [weak self, weak c] state in
             guard let self, let c else { return }
             if case .failed = state { self.connectionFailed(c) }
@@ -276,20 +373,34 @@ final class UDPControlLink {
         case .notification(let packet):
             guard packet.first == 0x02 else { return }
             locked { notificationHandler }?(packet)
+        case .controlTaken(let name):
+            // A notice racing this Mac's own take is from before it.
+            let taking = inFlight.map { $0.pending.type == .hello && takeNext } ?? false
+            guard locked({ holding }), !taking else { return }
+            becomeTerminal(.controlTaken(by: name))
         case .reply(let r):
             guard let f = inFlight, r.seq == f.seq, r.type == f.pending.type else { return }
             switch WiFiWire.AccessStatus(rawValue: r.status) {
             case .auth?:
-                accessSubject.send(.tokenRejected)
-                livenessSubject.send(.offline)
-                failAll(.noDevice)
+                becomeTerminal(token.allSatisfy { $0 == 0 } ? .openModeOff : .tokenRejected)
                 return
             case .disabled?:
                 accessSubject.send(.controlDisabled)
                 livenessSubject.send(.offline)
+            case .inUse?:
+                // Only a HELLO's IN_USE names the holder.
+                let name = r.type == .hello ? WiFiWire.holderName([UInt8](r.payload)) : nil
+                becomeTerminal(everHeld ? .controlTaken(by: name) : .inUse(holder: name))
+                return
             case nil:
                 if accessProblem == .controlDisabled { accessSubject.send(nil) }
                 locked { lastReply = Date() }
+                if r.type == .hello, r.status == 0 {
+                    helloDue = false
+                    takeNext = false
+                    everHeld = true
+                    locked { holding = true }
+                }
                 evaluateLiveness()
             }
             finish(.success(UDPControlReply(status: r.status, payload: r.payload, sends: f.sends)))

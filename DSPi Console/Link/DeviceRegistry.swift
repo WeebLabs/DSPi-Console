@@ -20,6 +20,30 @@ struct RegisteredDevice: Equatable {
     var name: String
     var state: LinkDeviceState
     var lockedBy: LinkSessionID?
+    /// Why it went offline, when the hub knows something a client should show.
+    var offlineReason: LinkOfflineReason? = nil
+}
+
+/// `offline_reason` and `offline_holder` on a device object: another
+/// controller took or holds the device's Wi-Fi control, so the hub let go of
+/// it and will not try to get it back.
+struct LinkOfflineReason: Equatable {
+    static let controlTaken = "wifi_control_taken"
+    static let inUse = "wifi_in_use"
+
+    var code: String
+    /// The other controller's display name; nil when anonymous.
+    var holder: String?
+
+    init(code: String, holder: String?) {
+        self.code = code
+        self.holder = holder
+    }
+
+    init(problem: WiFiAccessProblem) {
+        if case .inUse = problem { code = Self.inUse } else { code = Self.controlTaken }
+        holder = problem.holderName
+    }
 }
 
 enum DeviceRegistryEvent: Equatable {
@@ -60,6 +84,7 @@ final class DeviceRegistry {
             existing.info = info
             existing.name = name
             existing.state = .online
+            existing.offlineReason = nil
             bySerial[info.serial] = existing
             lock.unlock()
             if wasChanged { emit(.changed(existing)) }
@@ -76,10 +101,11 @@ final class DeviceRegistry {
 
     /// The device dropped.  It stays listed as offline until the grace window
     /// elapses; call `reapOffline` on a timer to remove it after that.
-    func deviceOffline(serial: String, now: Date = Date()) {
+    func deviceOffline(serial: String, reason: LinkOfflineReason? = nil, now: Date = Date()) {
         lock.lock()
         guard var d = bySerial[serial], d.state != .offline else { lock.unlock(); return }
         d.state = .offline
+        d.offlineReason = reason
         d.lockedBy = nil
         bySerial[serial] = d
         offlineSince[serial] = now

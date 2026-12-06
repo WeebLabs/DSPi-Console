@@ -536,6 +536,8 @@ struct WiFiDiscoveredDevice: Identifiable, Equatable {
     var bonjourInstance: String?
     var sources: Set<WiFiAdvert.Source>
     var lastSeen: Date
+    /// Open mode and the holder from the freshest DISCOVER reply; nil from older firmware.
+    var control: WiFiControlAdvert? = nil
 }
 
 struct WiFiSighting: Equatable {
@@ -591,7 +593,8 @@ enum WiFiDiscoveryMerger {
             tokenProvisioned: ads.lazy.compactMap(\.tokenProvisioned).first,
             bonjourInstance: instance,
             sources: Set(ads.map(\.source)),
-            lastSeen: s[0].lastSeen)
+            lastSeen: s[0].lastSeen,
+            control: ads.lazy.compactMap(\.control).first)
     }
 
     private static func sortKey(_ d: WiFiDiscoveredDevice) -> String {

@@ -298,7 +298,10 @@ final class CompositeTransport: DeviceTransport {
             routes[device.serial]!.append((rank, device))
         }
 
-        for d in local { add(d, rank: 0) }
+        // A Wi-Fi entry another controller holds goes behind every hub: when
+        // that controller is a Console sharing the device, its hub route is used
+        // silently instead of a takeover.
+        for d in local { add(d, rank: d.inUseBy != nil ? 3 : 0) }
         var listed = Set<String>()
         for hub in hubs {
             let kind = LinkHubKind(rawValue: hub.kind)
@@ -320,7 +323,7 @@ final class CompositeTransport: DeviceTransport {
         for (id, devices) in connected.sorted(by: { $0.key < $1.key }) where !listed.contains(id) {
             for d in devices { add(d, rank: 1) }
         }
-        if let pinned = pinned { add(pinned, rank: 3) }
+        if let pinned = pinned { add(pinned, rank: 4) }
 
         return order.map { serial in
             // Stable sort: hub order survives within a rank.
@@ -440,6 +443,14 @@ final class CompositeTransport: DeviceTransport {
         }
         transport.bind(serial: device.serial)
         if active !== transport { attach(to: transport) }
+    }
+
+    /// Take Control of a device another controller holds over this Mac's Wi-Fi.
+    func takeWiFiControl(serial: String) {
+        pendingSwitch = nil
+        remoteWasAutoSelected = false
+        if active !== local { attach(to: local) }
+        local.takeWiFiControl(serial: serial)
     }
 
     func reconnect() { active.reconnect() }

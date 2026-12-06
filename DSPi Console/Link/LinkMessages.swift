@@ -279,13 +279,20 @@ struct LinkDeviceInfo: Codable, Equatable {
     /// Absent for a legacy device.  A client sends paged commands and polls
     /// only to a device whose protocol major is 1.
     var protocolVersion: LinkDeviceProtocol?
+    /// Console hubs only, with `state` offline: why the hub let go, for
+    /// example `wifi_control_taken`, and the other controller's name.
+    var offlineReason: String?
+    var offlineHolder: String?
 
     init(handle: Int, serial: String, name: String? = nil, platform: Int? = nil,
          fw: String? = nil, fwBeta: Int? = nil, outputs: Int? = nil, inputs: Int? = nil,
          wireVersion: Int? = nil, state: LinkDeviceState? = nil,
          link: LinkDeviceLinkKind? = nil, lockedBy: Int? = nil,
-         protocolVersion: LinkDeviceProtocol? = nil) {
+         protocolVersion: LinkDeviceProtocol? = nil,
+         offlineReason: String? = nil, offlineHolder: String? = nil) {
         self.protocolVersion = protocolVersion
+        self.offlineReason = offlineReason
+        self.offlineHolder = offlineHolder
         self.handle = handle
         self.serial = serial
         self.name = name
@@ -307,6 +314,8 @@ struct LinkDeviceInfo: Codable, Equatable {
         case state, link
         case lockedBy = "locked_by"
         case protocolVersion = "protocol"
+        case offlineReason = "offline_reason"
+        case offlineHolder = "offline_holder"
     }
 
     /// `state` and `link` are vocabularies a later hub may extend; an unknown
@@ -326,6 +335,8 @@ struct LinkDeviceInfo: Codable, Equatable {
         link = (try? c.decodeIfPresent(LinkDeviceLinkKind.self, forKey: .link)) ?? nil
         lockedBy = try c.decodeIfPresent(Int.self, forKey: .lockedBy)
         protocolVersion = try c.decodeIfPresent(LinkDeviceProtocol.self, forKey: .protocolVersion)
+        offlineReason = try? c.decodeIfPresent(String.self, forKey: .offlineReason)
+        offlineHolder = try? c.decodeIfPresent(String.self, forKey: .offlineHolder)
     }
 }
 

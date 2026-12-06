@@ -87,6 +87,56 @@ final class DeviceLinkSnapshotTests: XCTestCase {
                status(.wifi, liveness: .offline, problem: .controlDisabled))
     }
 
+    // MARK: One network controller
+
+    private func conflicted(_ problem: WiFiAccessProblem) -> DeviceLinkStatus {
+        let s = status(nil)
+        s.conflict = WiFiControlConflict(serial: Self.serial, problem: problem)
+        s.takeControl = { _ in }
+        return s
+    }
+
+    func testInUseByNamedHolder() {
+        render("in_use", connected: false, conflicted(.inUse(holder: "Studio MacBook Pro")))
+    }
+
+    func testInUseByAnonymousHolder() {
+        render("in_use_anonymous", connected: false, conflicted(.inUse(holder: nil)))
+    }
+
+    func testControlTaken() {
+        render("control_taken", connected: false, conflicted(.controlTaken(by: "Studio MacBook Pro")))
+    }
+
+    func testControlTakenByAnonymousHolder() {
+        render("control_taken_anonymous", connected: false, conflicted(.controlTaken(by: nil)))
+    }
+
+    /// A long holder name: 24 UTF-8 bytes is the firmware's limit.
+    func testInUseLongName() {
+        render("in_use_long_name", connected: false, conflicted(.inUse(holder: "Mixing Room Mac Studio 2")))
+    }
+
+    func testInUseDeviceEntry() {
+        var device = localDevice
+        device.link = .wifi
+        device.inUseBy = WiFiHolder(clientID: Data([1, 2, 3, 4, 5, 6, 7, 8]), name: "Studio MacBook Pro")
+        XCTAssertEqual(DevicePickerButton.inUseLine(device), "In use by Studio MacBook Pro")
+        device.inUseBy = WiFiHolder(clientID: Data(count: 8), name: "")
+        XCTAssertEqual(DevicePickerButton.inUseLine(device), "In use by another controller")
+        XCTAssertNil(DevicePickerButton.inUseLine(localDevice))
+    }
+
+    func testConflictMessagesNameTheDevice() {
+        let taken = WiFiControlConflict(serial: Self.serial, problem: .controlTaken(by: "Studio Mac"))
+        XCTAssertEqual(taken.message(deviceName: "Living Room"), "Disconnected from Living Room because Studio Mac took control.")
+        XCTAssertEqual(taken.message(deviceName: nil), "Disconnected because Studio Mac took control of this DSPi.")
+        let inUse = WiFiControlConflict(serial: Self.serial, problem: .inUse(holder: nil))
+        XCTAssertEqual(inUse.message(deviceName: "Living Room"), "Living Room is in use by another controller.")
+        XCTAssertEqual(inUse.message(deviceName: " "), "This DSPi is in use by another controller.")
+        XCTAssertEqual(inUse.takeControlHelp, "Disconnects the other controller and controls this DSPi from this Mac.")
+    }
+
     func testHubWhoseLinkIsWiFi() {
         let device = DSPiDevice(serial: Self.serial, locationID: 0,
                                 hub: RemoteHubRef(hubID: "hub-1", hubName: "Kitchen", handle: 1),

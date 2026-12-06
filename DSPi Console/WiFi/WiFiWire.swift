@@ -25,6 +25,9 @@ enum WiFiTuning {
     /// Silence after which a link reads as degraded, then offline.
     static let degradedAfter: TimeInterval = 4
     static let offlineAfter: TimeInterval = 10
+    /// Silence after which this Mac may no longer hold control: the device
+    /// lapses a silent holder after 10 s, so the next request starts with HELLO.
+    static let reclaimAfter: TimeInterval = 8
     /// How long a USB detach may wait for the Wi-Fi path before the device
     /// goes offline like any other detach.
     static let failoverWindow: TimeInterval = 2
@@ -52,10 +55,16 @@ enum WiFiWire {
     static let notifyHeaderSize = 6
     static let tokenLength = 8
     static let discoverPayloadSize = 48
+    /// HELLO identity payload and the holder name field (firmware "One network controller").
+    static let clientIDLength = 8
+    static let holderNameLength = 24
+    static let helloPayloadSize = 33
 
     enum PacketType: UInt8 {
-        case set = 0x01, get = 0x02, discover = 0x10, hello = 0x20, notify = 0x40
+        case set = 0x01, get = 0x02, discover = 0x10, hello = 0x20, bye = 0x21, notify = 0x40
     }
+    /// The control-taken notice, sent once to a holder another client displaced.
+    static let controlTakenType: UInt8 = 0x41
     static let replyBit: UInt8 = 0x80
 
     /// Firmware statuses that exist only on this transport.  The hub consumes
@@ -63,6 +72,7 @@ enum WiFiWire {
     enum AccessStatus: UInt8 {
         case auth = 0x08       // wrong or no token
         case disabled = 0x09   // Wi-Fi control switched off
+        case inUse = 0x0A      // another client holds control; the request did not run
     }
 
     /// The UDP `wIndex` carries the page in its high byte and 0 below; USB
@@ -129,12 +139,19 @@ enum WiFiWire {
         case reply(Reply)
         /// One notification packet, as on USB.
         case notification(Data)
+        /// Another client took control; the new holder's name, empty when anonymous.
+        case controlTaken(String)
     }
 
     /// nil for anything that is not a well-formed reply or notification.
     static func decode(_ d: Data) -> Datagram? {
         let b = [UInt8](d)
         guard b.count >= 2, b[0] == sync else { return nil }
+        if b[1] == controlTakenType {
+            guard b.count >= notifyHeaderSize else { return nil }
+            let n = min(Int(le16(b, 4)), b.count - notifyHeaderSize)
+            return .controlTaken(holderName(Array(b[notifyHeaderSize..<(notifyHeaderSize + n)])))
+        }
         if b[1] == PacketType.notify.rawValue {
             guard b.count >= notifyHeaderSize else { return nil }
             let n = Int(le16(b, 4))
@@ -149,9 +166,9 @@ enum WiFiWire {
                             payload: Data(b[replyHeaderSize..<(replyHeaderSize + n)])))
     }
 
-    /// A reply status as the command layer sees it.  AUTH and DISABLED mean
-    /// the device is out of reach for control, so they read as NO_DEVICE; the
-    /// link reports which one through `WiFiAccessProblem`.
+    /// A reply status as the command layer sees it.  AUTH, DISABLED and IN_USE
+    /// mean the device is out of reach for control, so they read as NO_DEVICE;
+    /// the link reports which one through `WiFiAccessProblem`.
     static func linkStatus(_ raw: UInt8) -> LinkStatus {
         if AccessStatus(rawValue: raw) != nil { return .noDevice }
         return LinkStatus(decoding: raw)
@@ -168,6 +185,59 @@ enum WiFiWire {
     }
 
     static func le16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
+
+    /// HELLO payload: client ID[8], name[24] UTF-8 NUL padded, flags (bit 0 take control).
+    static func helloPayload(clientID: Data, name: String, take: Bool) -> Data {
+        var d = Data(clientID.prefix(clientIDLength))
+        if d.count < clientIDLength { d.append(Data(count: clientIDLength - d.count)) }
+        var n = Data(truncatedName(name, maxBytes: holderNameLength).utf8)
+        n.append(Data(count: holderNameLength - n.count))
+        d.append(n)
+        d.append(take ? 1 : 0)
+        return d
+    }
+
+    /// A name cut to at most `maxBytes` of UTF-8 on a character boundary.
+    static func truncatedName(_ name: String, maxBytes: Int) -> String {
+        var out = ""
+        var used = 0
+        for ch in name {
+            let n = String(ch).utf8.count
+            if used + n > maxBytes { break }
+            out.append(ch)
+            used += n
+        }
+        return out
+    }
+
+    /// A NUL-padded name off the wire, control characters dropped.  Empty for
+    /// an anonymous client; bad UTF-8 is replaced, never fatal.
+    static func holderName(_ bytes: [UInt8]) -> String {
+        let raw = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+        return String(String.UnicodeScalarView(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
+// MARK: - Control holder
+
+/// Who holds a device's network control, from DISCOVER.  The firmware serves
+/// one network client at a time; USB, UART and I2C are never blocked.
+struct WiFiHolder: Equatable {
+    /// 8 bytes; all zero for an anonymous client (one that sent no HELLO identity).
+    var clientID: Data
+    /// Empty for an anonymous client.
+    var name: String
+
+    var isAnonymous: Bool { clientID.allSatisfy { $0 == 0 } }
+}
+
+/// DISCOVER payload bytes 64 to 96, from firmware built after 2026-12-06.
+struct WiFiControlAdvert: Equatable {
+    /// Open mode: any client on the network may control the device, no token checked.
+    var openMode: Bool
+    /// nil while control is free.
+    var holder: WiFiHolder?
 }
 
 // MARK: - Liveness and access
@@ -189,6 +259,36 @@ enum WiFiAccessProblem: Equatable {
     case tokenRejected
     /// DISABLED: Wi-Fi control was switched off on the device.
     case controlDisabled
+    /// AUTH to a link with no token: the device left open mode.
+    case openModeOff
+    /// IN_USE before this Mac held control.  `holder` nil or empty: anonymous.
+    case inUse(holder: String?)
+    /// Another client took control from this Mac: the notice, or IN_USE after holding it.
+    case controlTaken(by: String?)
+
+    /// The terminal cases: the link sends nothing more until a person acts
+    /// (Take Control, picking the device again, or USB).  Never retried on a timer.
+    var isTerminal: Bool {
+        switch self {
+        case .controlDisabled: return false
+        default: return true
+        }
+    }
+
+    /// Another controller holds the device: listed, and Take Control offered.
+    var isHeldElsewhere: Bool {
+        switch self {
+        case .inUse, .controlTaken: return true
+        default: return false
+        }
+    }
+
+    var holderName: String? {
+        switch self {
+        case .inUse(let n), .controlTaken(let n): return n.flatMap { $0.isEmpty ? nil : $0 }
+        default: return nil
+        }
+    }
 
     var userMessage: String {
         switch self {
@@ -196,6 +296,29 @@ enum WiFiAccessProblem: Equatable {
             return "The device rejected this Mac's access token. Connect it over USB to set it up again."
         case .controlDisabled:
             return "Wi-Fi control is off on the device. Connect it over USB to turn it on."
+        case .openModeOff:
+            return "This DSPi no longer allows any Console on the network. Connect it over USB to set up Wi-Fi control from this Mac."
+        case .inUse:
+            return "This DSPi is in use by \(holderName ?? "another controller")."
+        case .controlTaken:
+            return holderName.map { "Disconnected because \($0) took control of this DSPi." }
+                ?? "Disconnected because another controller took control of this DSPi."
+        }
+    }
+
+    /// "In use by <name>", or the anonymous wording, for the picker and the prompt.
+    static func inUseText(_ holder: String?) -> String {
+        guard let holder, !holder.isEmpty else { return "In use by another controller" }
+        return "In use by \(holder)"
+    }
+
+    /// The same problem with the holder's name filled in when the device did not send it.
+    func naming(_ holder: String?) -> WiFiAccessProblem {
+        guard holderName == nil, let holder, !holder.isEmpty else { return self }
+        switch self {
+        case .inUse: return .inUse(holder: holder)
+        case .controlTaken: return .controlTaken(by: holder)
+        default: return self
         }
     }
 }
@@ -224,6 +347,8 @@ struct WiFiAdvert: Equatable {
     var tokenProvisioned: Bool?
     /// DNS-SD instance name, for resolving and for withdrawal.
     var instance: String?
+    /// Open mode and the holder, nil from firmware whose reply stops at 64 bytes.
+    var control: WiFiControlAdvert? = nil
 }
 
 /// Where the serial sits in each advert: the USB iSerialNumber, 16 upper-case
@@ -244,6 +369,22 @@ enum WiFiIdentityField {
 
     static func serial(fromTXT txt: [String: String]) -> String? {
         txt[txtSerialKey].flatMap { validSerial(Array($0.utf8)) }
+    }
+
+    static let discoverControlOffset = 64
+    static let discoverControlEnd = 97
+
+    /// Open mode is read only from offset 64 bit 0, never from byte 7: some
+    /// builds keep "token required" set while open.  The holder needs all 97 bytes.
+    static func control(fromDiscoverPayload p: [UInt8]) -> WiFiControlAdvert? {
+        let o = discoverControlOffset
+        guard p.count > o else { return nil }
+        guard p.count >= discoverControlEnd else { return WiFiControlAdvert(openMode: p[o] & 0x01 != 0, holder: nil) }
+        let held = p[o] & 0x02 != 0
+        let idEnd = o + 1 + WiFiWire.clientIDLength
+        let holder = held ? WiFiHolder(clientID: Data(p[(o + 1)..<idEnd]),
+                                       name: WiFiWire.holderName(Array(p[idEnd..<discoverControlEnd]))) : nil
+        return WiFiControlAdvert(openMode: p[o] & 0x01 != 0, holder: holder)
     }
 
     private static func validSerial(_ bytes: [UInt8]) -> String? {
@@ -269,7 +410,8 @@ extension WiFiWire {
                           firmware: FirmwareVersion(Int(p[2]), Int(p[3]), Int(p[4]), Int(p[5])),
                           vendorMajor: p[6], wireVersion: p[0],
                           name: nameBytes.isEmpty ? nil : String(decoding: nameBytes, as: UTF8.self),
-                          tokenProvisioned: p[7] & 0x02 != 0, instance: nil)
+                          tokenProvisioned: p[7] & 0x02 != 0, instance: nil,
+                          control: WiFiIdentityField.control(fromDiscoverPayload: p))
     }
 
     /// A resolved `_dspi._udp` instance.  nil when its framing version is
@@ -289,7 +431,7 @@ extension WiFiWire {
                           mac: nil, host: host, port: port, platform: platform,
                           firmware: txt["fw"].flatMap { FirmwareVersion($0) },
                           vendorMajor: txt["vc"].flatMap { UInt8($0) }, wireVersion: wire,
-                          name: nil, tokenProvisioned: nil, instance: instance)
+                          name: nil, tokenProvisioned: nil, instance: instance, control: nil)
     }
 }
 

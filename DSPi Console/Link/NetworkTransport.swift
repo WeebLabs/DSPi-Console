@@ -414,11 +414,12 @@ final class NetworkTransport: DeviceTransport {
     /// locally and drop the socket, which reconnected into the same failure
     /// every few seconds; such a board now stays not-connected with a reason.
     private func publishConnected() {
-        let online = boundHandle != nil && client.devices.first { UInt8(truncatingIfNeeded: $0.handle) == boundHandle }?.state != .offline
+        let bound = boundHandle.flatMap { h in client.devices.first { UInt8(truncatingIfNeeded: $0.handle) == h } }
+        let online = boundHandle != nil && bound?.state != .offline
         let reachable = client.state == .ready && online
         let reason = reachable
             ? Self.unusableReason(protocolSubject.value, hubMinor: client.hubProto?.minor, hubName: hubName)
-            : nil
+            : bound.flatMap { Self.offlineReason($0, hubName: hubName) }
         let value = reachable && reason == nil
         if connectedSubject.value != value { connectedSubject.send(value) }
         // Shown and cleared without disturbing another error, such as a
@@ -430,6 +431,17 @@ final class NetworkTransport: DeviceTransport {
                 errorSubject.send(nil)
             }
             protocolNotice = reason
+        }
+    }
+
+    /// A hub that let go of a board because another controller took its Wi-Fi control says so.
+    static func offlineReason(_ d: LinkDeviceInfo, hubName: String) -> String? {
+        guard d.state == .offline, let code = d.offlineReason else { return nil }
+        let who = d.offlineHolder.flatMap { $0.isEmpty ? nil : $0 } ?? "another controller"
+        switch code {
+        case LinkOfflineReason.controlTaken: return "\(hubName) was disconnected because \(who) took control of this DSPi."
+        case LinkOfflineReason.inUse: return "\(hubName) cannot reach this DSPi: it is in use by \(who)."
+        default: return nil
         }
     }
 

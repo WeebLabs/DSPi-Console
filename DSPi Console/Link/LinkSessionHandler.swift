@@ -529,7 +529,8 @@ final class LinkSessionHandler {
                        wireVersion: d.info.wireVersion,
                        state: d.state, link: LinkDeviceLinkKind(rawValue: d.info.link.rawValue) ?? .usb,
                        lockedBy: d.lockedBy.map { Int($0) },
-                       protocolVersion: d.info.protocolVersion)
+                       protocolVersion: d.info.protocolVersion,
+                       offlineReason: d.offlineReason?.code, offlineHolder: d.offlineReason?.holder)
     }
 
     private func send(_ message: LinkMessage) {

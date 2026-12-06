@@ -233,6 +233,7 @@ struct WirelessSettingsView: View {
 
     @State private var showingJoin = false
     @State private var confirmingRegenerate = false
+    @State private var confirmingOpenMode = false
     /// The network a join was started for, for the progress and error lines.
     @State private var joinSSID: String?
     /// Which section a failure from a shared error case belongs under.
@@ -296,6 +297,15 @@ struct WirelessSettingsView: View {
         } message: {
             Text("Any other Mac using the current token loses Wi-Fi access to this device until it is set up again over USB.")
         }
+        .alert(Self.openModeAlertTitle, isPresented: $confirmingOpenMode) {
+            Button("Allow", role: .destructive) {
+                lastAction = .control
+                adoption.setOpenMode(true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(Self.openModeAlertMessage)
+        }
         .alert(resetConfirmation.title, isPresented: resetAlertBinding) {
             Button(resetConfirmation.action, role: .destructive) {
                 resetDone = nil
@@ -307,7 +317,7 @@ struct WirelessSettingsView: View {
         }
         .onChange(of: adoption.state) { old, new in
             switch (old, new) {
-            case (.enablingControl, .controlOn), (.forgettingNetwork, .ready):
+            case (.enablingControl, .controlOn), (.forgettingNetwork, .ready), (.changingOpenMode, .ready):
                 onAdoptionChanged()
             case (.resettingWireless, _):
                 // Console's token and record are gone once the device accepted the reset, even if the wait failed.
@@ -320,6 +330,13 @@ struct WirelessSettingsView: View {
     }
 
     private let resetConfirmation = Self.confirmation(.everything)
+
+    static let openModeTitle = "Allow Any Console on This Network"
+    static let openModeCaption = "No access token is needed, so anything on this network can control this DSPi."
+    static let openModeAlertTitle = "Allow any Console on this network?"
+    static let openModeAlertMessage = "Any Mac or app on this network can then control this DSPi without an access token. Only one can control it at a time, and any of them can take control from another.\n\nTurn this off to require the access token again."
+    static let tokenOpenText = "Not needed while any Console is allowed"
+    static let tokenKeptText = "Set on this Mac. Not needed while any Console is allowed."
 
     /// The Inputs page asks for the pairings reset itself, so only the full reset alerts here.
     private var resetAlertBinding: Binding<Bool> {
@@ -417,6 +434,7 @@ struct WirelessSettingsView: View {
             .disabled(locked || snap == nil)
 
             if enabled {
+                if let snap { openModeRow(snap) }
                 tokenRow
                 if snap != nil {
                     RadioRows.settingRow(title: "Port", icon: "number") {
@@ -435,16 +453,38 @@ struct WirelessSettingsView: View {
             }
         } header: {
             RadioRows.sectionHeader("Wi-Fi Control", icon: "antenna.radiowaves.left.and.right",
-                                    loading: adoption.state == .enablingControl || adoption.state == .disablingControl)
+                                    loading: adoption.state == .enablingControl || adoption.state == .disablingControl
+                                        || adoption.state == .changingOpenMode)
         }
+    }
+
+    /// USB only, like every setting here.  Turning it on asks first; turning it off does not.
+    private func openModeRow(_ snap: RadioSnapshot) -> some View {
+        Toggle(isOn: Binding(get: { snap.openMode }, set: { on in
+            lastAction = .control
+            if on { confirmingOpenMode = true } else { adoption.setOpenMode(false) }
+        })) {
+            RadioRows.settingLabel(title: Self.openModeTitle, icon: "person.2") {
+                Text(Self.openModeCaption)
+                    .font(.caption2)
+                    .foregroundColor(snap.openMode ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .toggleStyle(.switch)
+        .disabled(locked)
     }
 
     @ViewBuilder
     private var tokenRow: some View {
         let state = snap?.tokenState ?? (reachedOverWiFi ? .setOnThisMac : .notSet)
+        let open = snap?.openMode == true
         RadioRows.settingRow(title: "Access Token", icon: "key") {
             switch state {
-            case .setOnThisMac: RadioRows.detailText("Set on this Mac")
+            case _ where open && state != .setOnThisMac:
+                RadioRows.detailText(Self.tokenOpenText)
+            case .setOnThisMac:
+                RadioRows.detailText(open ? Self.tokenKeptText : "Set on this Mac")
             case .notSet: RadioRows.detailText("Not set")
             case .setByAnotherMac:
                 Text("Set by another Mac. Regenerate to control it from this Mac; the other Mac then loses access.")
