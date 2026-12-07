@@ -8678,6 +8678,10 @@ struct HardwareSettingsTab: View {
             statusMessage = "ADAT output isn't supported on this device"
             statusIsError = true
             vm.fetchAdatStatus()
+        case PIN_CONFIG_WIRED_ONLY:
+            statusMessage = "ADAT \(label) not changed. \(DeviceLinkStatus.wiredOnlyHelp)"
+            statusIsError = true
+            vm.fetchAdatStatus()
         default:
             statusMessage = label == "pin" ? "Failed to set ADAT pin" : "Failed to \(label == "enabled" ? "enable" : "disable") ADAT output"
             statusIsError = true
@@ -9902,6 +9906,12 @@ struct HardwareSettingsTab: View {
                     statusIsError = true
                 case PIN_CONFIG_INVALID_PIN:
                     statusMessage = "GPIO \(pin) has no free PWM partner for \(output.name)"
+                    statusIsError = true
+                case PIN_CONFIG_WIRED_ONLY:
+                    statusMessage = "\(output.name) pins not changed. \(DeviceLinkStatus.wiredOnlyHelp)"
+                    statusIsError = true
+                case 0xFF:
+                    statusMessage = "\(output.name) pins not changed: the device did not answer"
                     statusIsError = true
                 default:
                     statusMessage = "Failed to set \(output.name) pin"

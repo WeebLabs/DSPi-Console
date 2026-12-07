@@ -7,7 +7,8 @@
 //  slot, one network controller (HELLO identity, take, BYE, IN_USE, lapse,
 //  the control-taken notice) and a STORE.ALL_PARAMS_CHUNK session that a
 //  holder change aborts.  Reference: firmware tools/radio_test/ctrl_wire_test.c.
-//  Hooks drop and delay traffic so the client's resend rules can be tested.
+//  Hooks drop and delay traffic so the client's resend rules can be tested;
+//  `conditions` injects seeded loss, delay, jitter and spikes (and so reordering).
 //
 
 import Foundation
@@ -78,6 +79,30 @@ final class WiFiFakeDevice {
     func receptions(seq: UInt16) -> Int { locked { _received.filter { $0.request.seq == seq }.count } }
     func executions(seq: UInt16) -> Int { locked { _executed.filter { $0 == seq }.count } }
 
+    /// A lossy, slow radio, drawn from one seeded generator per fake.  nil: a clean link.
+    struct LinkConditions {
+        /// Chance a request is lost on the way in, and a reply on the way out.
+        var requestLoss = 0.0
+        var replyLoss = 0.0
+        /// Reply delay: `meanDelay` plus or minus `jitter`, uniform; a spike replaces it.
+        var meanDelay: TimeInterval = 0
+        var jitter: TimeInterval = 0
+        var spikeChance = 0.0
+        var spikeDelay: TimeInterval = 0
+        var seed: UInt64 = 1
+    }
+    var conditions: LinkConditions? {
+        get { locked { _conditions } }
+        set { locked { _conditions = newValue; rng = SeededGenerator(seed: newValue?.seed ?? 1) } }
+    }
+    /// Per-request reply delay, ahead of `conditions` and `replyDelay`; nil falls through.
+    var delayRule: ((Received) -> TimeInterval?)? {
+        get { locked { _delayRule } } set { locked { _delayRule = newValue } }
+    }
+    /// Datagrams `conditions` threw away, each way.
+    var lostRequests: Int { locked { _lostRequests } }
+    var lostReplies: Int { locked { _lostReplies } }
+
     // Scripting.
     /// Drop the next `n` requests unread, as if lost on the way in.
     func dropNextRequests(_ n: Int) { locked { _dropRequests += n } }
@@ -121,6 +146,10 @@ final class WiFiFakeDevice {
     private var _peerExpiry: TimeInterval = 10
     private var _silent = false
     private var _replyDelay: TimeInterval = 0
+    private var _conditions: LinkConditions?
+    private var _delayRule: ((Received) -> TimeInterval?)?
+    private var rng = SeededGenerator(seed: 1)
+    private var _lostRequests = 0, _lostReplies = 0
     private var _serial = "0123456789ABCDEF"
     private var _platform = Data([1, 1, 0x17, 8, 1, 7, 0])
     private var _name = "Fake DSPi"
@@ -214,6 +243,7 @@ final class WiFiFakeDevice {
         let reply: WiFiWire.Reply? = locked {
             if _silent { return nil }
             if _dropRequests > 0 { _dropRequests -= 1; return nil }
+            if let c = _conditions, c.requestLoss > 0, rng.unit() < c.requestLoss { _lostRequests += 1; return nil }
             _received.append(rx)
             if let a = _awaiting, a != req.seq { _violations += 1 }
             return process(rx, from: from)
@@ -237,7 +267,16 @@ final class WiFiFakeDevice {
         guard let r = reply else { return }
         let drop: Bool = locked { takeRule(&_replyDrops, rx) != nil }
         if drop { return }
-        let delay = replyDelay
+        let (lost, delay): (Bool, TimeInterval) = locked {
+            if let d = _delayRule?(rx) { return (false, d) }
+            guard let c = _conditions else { return (false, _replyDelay) }
+            let lost = c.replyLoss > 0 && rng.unit() < c.replyLoss
+            let spike = c.spikeChance > 0 && rng.unit() < c.spikeChance
+            let d = spike ? c.spikeDelay : max(0, c.meanDelay + (rng.unit() * 2 - 1) * c.jitter)
+            if lost { _lostReplies += 1 }
+            return (lost, d)
+        }
+        if lost { return }
         var to = from
         let send = { [weak self] in
             guard let self else { return }
@@ -245,7 +284,7 @@ final class WiFiFakeDevice {
             self.locked { if self._awaiting == r.seq { self._awaiting = nil } }
         }
         if delay > 0 {
-            locked { _awaiting = req.seq }
+            locked { if _conditions == nil && _delayRule == nil { _awaiting = req.seq } }
             replyQueue.asyncAfter(deadline: .now() + delay, execute: send)
         } else {
             send()
@@ -431,4 +470,21 @@ extension WiFiFakeDevice {
     static func patternBlob(_ count: Int) -> Data {
         Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 8) })
     }
+}
+
+/// SplitMix64: a small generator whose stream is fixed by its seed.
+struct SeededGenerator: RandomNumberGenerator {
+    private var state: UInt64
+    init(seed: UInt64) { state = seed }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+
+    /// Uniform in [0, 1).
+    mutating func unit() -> Double { Double(next() >> 11) / Double(1 << 53) }
 }

@@ -1066,7 +1066,7 @@ struct TestSignalsView: View {
     private func refreshStatus() {
         guard vm.isDeviceConnected else { return }
         DispatchQueue.global(qos: .userInitiated).async {
-            vm.fetchSiggenStatus()
+            vm.fetchSiggenStatus(poll: true)
         }
     }
 }

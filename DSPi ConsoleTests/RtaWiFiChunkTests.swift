@@ -32,11 +32,14 @@ private final class BinChunkTransport: DeviceTransport {
     var replyCap = 256
     /// Republishes the frame (new seq) after this many chunk reads; nil never.
     var republishAfter: Int? = nil
+    /// The chunk read at this index (0 based) is lost in transit.
+    var loseRead: Int? = nil
     private(set) var reads: [(offset: Int, length: Int)] = []
 
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
         guard VendorCommand((index & 0xFF00) | UInt16(request)) == VC.MEAS.RTA_BINS else { return .failure(.vcUnknown) }
         reads.append((Int(value), Int(length)))
+        if let k = loseRead, reads.count == k + 1 { return .failure(.timeout) }
         let off = Int(value)
         guard off < frame.count else { return .failure(.vcAddress) }
         let n = min(Int(length), replyCap, frame.count - off)
@@ -87,5 +90,14 @@ final class RtaWiFiChunkTests: XCTestCase {
         let f = RtaEngine.readBinFrame(transport: t, length: RTA_BIN_FRAME_MAX)
         XCTAssertEqual(f?.seq, 8)
         XCTAssertEqual(t.reads.count, 6)
+    }
+
+    /// A lost chunk abandons the frame at once: the display holds its last frame until the next tick.
+    func testLostChunkAbandonsTheFrameWithoutASecondAttempt() {
+        let t = BinChunkTransport()
+        t.frame = BinChunkTransport.frame(seq: 7, nBins: 512)
+        t.loseRead = 1
+        XCTAssertNil(RtaEngine.readBinFrame(transport: t, length: RTA_BIN_FRAME_MAX))
+        XCTAssertEqual(t.reads.count, 2)
     }
 }

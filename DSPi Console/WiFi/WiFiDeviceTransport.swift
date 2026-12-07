@@ -101,6 +101,22 @@ final class WiFiDeviceTransport: DeviceTransport {
     var errorMessagePublisher: AnyPublisher<String?, Never> { errorSubject.eraseToAnyPublisher() }
     var deviceProtocol: DeviceProtocolState { protocolSubject.value }
     var deviceProtocolPublisher: AnyPublisher<DeviceProtocolState, Never> { protocolSubject.eraseToAnyPublisher() }
+
+    /// From the board's own SYS.PAGE_COMMANDS, read once per connection.
+    func implements(_ command: VendorCommand, set: Bool) -> Bool? {
+        commandCache.get(generation: generation)?.implements(command, set: set)
+    }
+
+    func prepareCapabilities() {
+        let gen = generation
+        guard commandCache.get(generation: gen) == nil else { return }
+        let set = DeviceCommandSet.read { page in
+            self.getControlResult(request: VC.SYS.PAGE_COMMANDS.number, value: page,
+                                  index: VC.SYS.PAGE_COMMANDS.usbIndex, length: 64)
+        }
+        if generation == gen { commandCache.set(set, generation: gen) }
+    }
+    private let commandCache = CommandSetCache()
     var retriesTimedOutReads: Bool { true }
 
     func selectDevice(_ device: DSPiDevice) {}
@@ -127,6 +143,12 @@ final class WiFiDeviceTransport: DeviceTransport {
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
         let r = link.execute(LinkCmdRequest(tag: 0, handle: 0, direction: .get, bRequest: request,
                                             wValue: value, wIndex: index, wLength: length))
+        return r.status == .ok ? .success(r.payload) : .failure(r.status)
+    }
+
+    func pollControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
+        let r = link.executePoll(LinkCmdRequest(tag: 0, handle: 0, direction: .get, bRequest: request,
+                                                wValue: value, wIndex: index, wLength: length))
         return r.status == .ok ? .success(r.payload) : .failure(r.status)
     }
 

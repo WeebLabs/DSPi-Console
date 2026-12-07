@@ -191,6 +191,17 @@ final class WiFiDeviceLink: WiFiDevicePath {
 
     // MARK: Execute
 
+    /// A display poll: one datagram on the disposable lane, TIMEOUT when the
+    /// reply is late or lost.  Anything that is not a plain GET runs reliably.
+    func executePoll(_ request: LinkCmdRequest) -> LinkCmdResponse {
+        let command = VendorCommand((request.wIndex & 0xFF00) | UInt16(request.bRequest))
+        guard request.direction == .get, !WiFiWire.isRefusedOverWiFi(command, isSet: false),
+              command != VC.STORE.ALL_PARAMS, command != VC.STORE.ALL_PARAMS_CHUNK else { return execute(request) }
+        return answer(request, roundTrip(.get, bRequest: request.bRequest, wValue: request.wValue,
+                                         wIndex: request.wIndex, wLength: request.wLength,
+                                         payload: Data(), delivery: .disposable))
+    }
+
     func execute(_ request: LinkCmdRequest) -> LinkCmdResponse {
         let command = VendorCommand((request.wIndex & 0xFF00) | UInt16(request.bRequest))
         let isSet = request.direction == .set
@@ -208,9 +219,13 @@ final class WiFiDeviceLink: WiFiDevicePath {
             case .failure(let status): return LinkCmdResponse(tag: request.tag, status: status)
             }
         }
-        let r = roundTrip(isSet ? .set : .get, bRequest: request.bRequest, wValue: request.wValue,
-                          wIndex: request.wIndex, wLength: request.wLength,
-                          payload: isSet ? request.payload : Data())
+        return answer(request, roundTrip(isSet ? .set : .get, bRequest: request.bRequest, wValue: request.wValue,
+                                         wIndex: request.wIndex, wLength: request.wLength,
+                                         payload: isSet ? request.payload : Data()))
+    }
+
+    private func answer(_ request: LinkCmdRequest, _ r: Result<UDPControlReply, LinkStatus>) -> LinkCmdResponse {
+        let isSet = request.direction == .set
         switch r {
         case .success(let reply):
             let status = WiFiWire.linkStatus(reply.status)
@@ -224,17 +239,18 @@ final class WiFiDeviceLink: WiFiDevicePath {
 
     /// One request, blocking the caller until the engine answers.
     private func roundTrip(_ type: WiFiWire.PacketType, bRequest: UInt8, wValue: UInt16, wIndex: UInt16,
-                           wLength: UInt16, payload: Data) -> Result<UDPControlReply, LinkStatus> {
+                           wLength: UInt16, payload: Data,
+                           delivery: UDPDelivery = .reliable) -> Result<UDPControlReply, LinkStatus> {
         guard ensureEngine() else { return .failure(.noDevice) }
         let sem = DispatchSemaphore(value: 0)
         var out: Result<UDPControlReply, LinkStatus> = .failure(.timeout)
         engine.send(type, bRequest: bRequest, wValue: wValue, wIndex: WiFiWire.wireIndex(wIndex),
-                    wLength: wLength, payload: payload) { result in
+                    wLength: wLength, payload: payload, delivery: delivery) { result in
             out = result
             sem.signal()
         }
         // The engine always answers; this bound only guards against a wedged queue.
-        let bound = tuning.resendInterval * Double(tuning.sendsPerRequest) + 5
+        let bound = tuning.reliableBudget + 5
         guard sem.wait(timeout: .now() + bound) == .success else { return .failure(.timeout) }
         return out
     }

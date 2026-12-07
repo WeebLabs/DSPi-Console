@@ -46,4 +46,12 @@ protocol HubDevice: AnyObject {
     /// Run one vendor request and return the Link result.  A SET returns an
     /// empty payload on success; a GET returns the device's bytes.
     func execute(_ request: LinkCmdRequest) -> LinkCmdResponse
+
+    /// A periodic display read whose loss costs nothing.  Over Wi-Fi it is sent
+    /// once and dropped on a late reply; every other link runs it as `execute`.
+    func executePoll(_ request: LinkCmdRequest) -> LinkCmdResponse
+}
+
+extension HubDevice {
+    func executePoll(_ request: LinkCmdRequest) -> LinkCmdResponse { execute(request) }
 }

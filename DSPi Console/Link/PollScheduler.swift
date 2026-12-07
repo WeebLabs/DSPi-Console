@@ -276,7 +276,8 @@ final class PollScheduler {
                 let request = LinkCmdRequest(tag: 0, handle: state.spec.handle, direction: .get,
                                              bRequest: state.spec.req, wValue: state.spec.wValue,
                                              wIndex: state.spec.wIndex, wLength: state.spec.len)
-                let response = device.execute(request)
+                // Disposable over Wi-Fi: a lost reply skips one result instead of stalling the tick.
+                let response = device.executePoll(request)
 
                 if response.status == .ok {
                     state.consecutiveFailures = 0

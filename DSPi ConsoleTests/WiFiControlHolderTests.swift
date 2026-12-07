@@ -131,7 +131,7 @@ final class WiFiControlEngineTests: XCTestCase {
 
     private func tuning() -> UDPControlTuning {
         var t = UDPControlTuning()
-        t.resendInterval = 0.05
+        t.resendSchedule = Array(repeating: 0.05, count: 4)
         t.helloInterval = 60
         t.livenessCheckInterval = 0.05
         t.busyRetryDelay = 0.01

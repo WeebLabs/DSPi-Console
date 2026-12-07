@@ -104,8 +104,15 @@ final class FakeWiFiPath: WiFiDevicePath {
         DispatchQueue.global().async { completion(true) }
     }
 
+    private var _responder: ((LinkCmdRequest) -> LinkCmdResponse?)?
+    /// Per-request answer; nil falls through to OK with zeros.
+    var responder: ((LinkCmdRequest) -> LinkCmdResponse?)? {
+        get { locked { _responder } } set { locked { _responder = newValue } }
+    }
+
     func execute(_ request: LinkCmdRequest) -> LinkCmdResponse {
         locked { _log.append(request) }
+        if let r = responder?(request) { return r }
         return LinkCmdResponse(tag: request.tag, status: .ok,
                                payload: request.direction == .get ? Data(count: Int(request.wLength)) : Data())
     }

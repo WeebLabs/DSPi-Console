@@ -86,10 +86,26 @@ final class HubTransport: DeviceTransport, ObservableObject {
     /// Straight to USB: the hub never attaches a legacy board, so no router
     /// could carry it.
     func enterLegacyBootloader() -> LinkStatus { usb.enterLegacyBootloader() }
-    /// Unknown over Wi-Fi: USB's answer would describe whichever board it has open.
+    /// Over Wi-Fi, from the attached board's own SYS.PAGE_COMMANDS: USB's
+    /// answer would describe whichever board it has open.
     func implements(_ command: VendorCommand, set: Bool) -> Bool? {
-        hub.attachment?.link == .wifi ? nil : usb.implements(command, set: set)
+        guard hub.attachment?.link == .wifi else { return usb.implements(command, set: set) }
+        return wifiCommands.get(generation: generation)?.implements(command, set: set)
     }
+
+    /// Reads SYS.PAGE_COMMANDS through the hub once per Wi-Fi attachment; USB
+    /// reads its own when it opens the board.
+    func prepareCapabilities() {
+        guard hub.attachment?.link == .wifi else { return }
+        let gen = generation
+        guard wifiCommands.get(generation: gen) == nil else { return }
+        let set = DeviceCommandSet.read { page in
+            self.getControlResult(request: VC.SYS.PAGE_COMMANDS.number, value: page,
+                                  index: VC.SYS.PAGE_COMMANDS.usbIndex, length: 64)
+        }
+        if generation == gen { wifiCommands.set(set, generation: gen) }
+    }
+    private let wifiCommands = CommandSetCache()
     var deviceProtocolPublisher: AnyPublisher<DeviceProtocolState, Never> { protocolSubject.eraseToAnyPublisher() }
 
     func selectDevice(_ device: DSPiDevice) {
@@ -278,8 +294,19 @@ final class HubTransport: DeviceTransport, ObservableObject {
 
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16)
         -> Result<Data, LinkStatus> {
-        let req = LinkCmdRequest(tag: 0, handle: hub.currentHandle, direction: .get,
+        get(request: request, value: value, index: index, length: length, disposable: false)
+    }
+
+    func pollControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16)
+        -> Result<Data, LinkStatus> {
+        get(request: request, value: value, index: index, length: length, disposable: true)
+    }
+
+    private func get(request: UInt8, value: UInt16, index: UInt16, length: UInt16,
+                     disposable: Bool) -> Result<Data, LinkStatus> {
+        var req = LinkCmdRequest(tag: 0, handle: hub.currentHandle, direction: .get,
                                  bRequest: request, wValue: value, wIndex: index, wLength: length)
+        req.disposable = disposable
         // The command layer calls this synchronously off the main thread and
         // expects the bytes back, so block on the hub's completion.  The router
         // always completes exactly once, and runs the device call on its own

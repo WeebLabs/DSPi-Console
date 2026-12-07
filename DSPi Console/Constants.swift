@@ -583,6 +583,9 @@ let PIN_CONFIG_OUTPUT_ACTIVE: UInt8  = 0x04
 // A non-pin field is out of range (UART baud, I2C address).  Shared with the
 // control-interface SET commands (0xF5 / 0xF7); see control_interfaces_spec.md §2.3.
 let PIN_CONFIG_INVALID_PARAM: UInt8  = 0x05
+// Console only, never on the wire: refused over this link (VC_ERR_BLOCKED, a
+// wired-only SET over Wi-Fi).  Distinct from 0xFF, which means no answer.
+let PIN_CONFIG_WIRED_ONLY: UInt8     = 0xFE
 
 // Preset request codes (0x90-0x9A)
 // 0x98/0x99 were REQ_PRESET_SET/GET_INCLUDE_PINS; repurposed as the

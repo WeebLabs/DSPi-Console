@@ -60,6 +60,9 @@ struct LinkCmdRequest: Equatable {
     /// SET: the payload length.  GET: the number of bytes requested.
     var wLength: UInt16
     var payload: Data
+    /// In-process only, never on the wire: a display poll the caller can lose
+    /// (see `HubDevice.executePoll`).  Meaningful for a GET.
+    var disposable = false
 
     /// Normalises the two fields the spec ties together: a SET carries its
     /// payload and `wLength` counts it, a GET carries none.

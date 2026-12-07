@@ -70,6 +70,10 @@ enum LinkStatus: UInt8, Error, Equatable {
         }
     }
 
+    /// A poll that went unanswered: the display keeps its last value rather
+    /// than reading this as "not supported".
+    var isPollLoss: Bool { self == .timeout }
+
     /// A paged-protocol result code from the device.
     var isVendorResult: Bool { (0x10...0x1A).contains(rawValue) }
 
@@ -204,6 +208,14 @@ protocol DeviceTransport: AnyObject {
     /// Blocking GET that reports why it failed.
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus>
 
+    /// A display poll whose loss costs nothing.  Over Wi-Fi it is sent once and
+    /// answers TIMEOUT when late; elsewhere it is `getControlResult`.
+    func pollControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus>
+
+    /// Read what the connected board implements where the transport does not
+    /// know it yet (a Wi-Fi link).  Blocking; the connect path calls it.
+    func prepareCapabilities()
+
     /// SET that reports its outcome without blocking the caller.  `completion`
     /// runs once, on an arbitrary queue.  `.ok` means the device accepted the
     /// write, which for a deferred command means queued, not applied.
@@ -296,7 +308,7 @@ struct VendorRefusal: Equatable {
         case .vcAddress: return "no such channel, output or slot"
         case .vcUnknown: return "not supported by this firmware"
         case .vcLength, .vcDirection: return "malformed request"
-        case .vcBlocked: return "not allowed over this connection"
+        case .vcBlocked: return "available over USB only"
         case .vcPinInvalid: return "that pin cannot be used for this"
         case .vcPinInUse: return "that pin is already in use"
         case .vcBusy, .busy, .bulkLocked: return "the device stayed busy"
@@ -437,12 +449,19 @@ extension DeviceTransport {
 
     /// GET a paged command.  `value` is the command's address, 0 for none.
     func get(_ command: VendorCommand, value: UInt16 = 0, length: UInt16) -> Result<Data, LinkStatus> {
+        read(command, value: value, length: length, poll: false)
+    }
+
+    /// A poll is never retried after a timeout: the next one is already due.
+    private func read(_ command: VendorCommand, value: UInt16, length: UInt16, poll: Bool) -> Result<Data, LinkStatus> {
         if let refusal = Self.localRefusal(command, isGet: true, payload: nil) { return .failure(refusal) }
         // A command this build lacks: answer as the board would, without
         // spending a transfer on it.
         if implements(command, set: false) == false { return .failure(.vcUnknown) }
-        let read = { self.getControlResult(request: command.number, value: value,
-                                           index: command.usbIndex, length: length) }
+        let read = {
+            poll ? self.pollControlResult(request: command.number, value: value, index: command.usbIndex, length: length)
+                 : self.getControlResult(request: command.number, value: value, index: command.usbIndex, length: length)
+        }
         var result = read()
         // Spec 8.1: resend on a status that says it did not run; retry a
         // timed-out read once, as a read changes nothing.
@@ -451,11 +470,30 @@ extension DeviceTransport {
             Thread.sleep(forTimeInterval: delay)
             result = read()
         }
-        if retriesTimedOutReads, case .failure(.timeout) = result {
+        if !poll, retriesTimedOutReads, case .failure(.timeout) = result {
             Thread.sleep(forTimeInterval: CommandRetry.timedOutReadDelay)
             result = read()
         }
         return result
+    }
+
+    func pollControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
+        getControlResult(request: request, value: value, index: index, length: length)
+    }
+
+    func prepareCapabilities() {}
+
+    /// A periodic display read: one attempt, no retries, because the next
+    /// poll is already due.  Over Wi-Fi a late or lost reply is dropped.
+    func poll(_ command: VendorCommand, value: UInt16 = 0, length: UInt16) -> Result<Data, LinkStatus> {
+        read(command, value: value, length: length, poll: true)
+    }
+
+    /// `poll`, nil on any failure.  A display that hides on nil should use
+    /// `poll` and keep its last value on `isPollLoss`.
+    func pollData(_ command: VendorCommand, value: UInt16 = 0, length: UInt16) -> Data? {
+        if case .success(let data) = poll(command, value: value, length: length) { return data }
+        return nil
     }
 
     /// GET a paged command, nil on any failure.
@@ -567,5 +605,20 @@ extension DeviceTransport {
         guard acquireDeviceLock(reason: reason, timeout: timeout) else { return nil }
         defer { releaseDeviceLock() }
         return try body()
+    }
+}
+
+/// One connection's command set, keyed by the transport generation it was read on.
+final class CommandSetCache {
+    private var entry: (generation: UInt64, set: DeviceCommandSet)?
+    private let lock = NSLock()
+
+    func get(generation: UInt64) -> DeviceCommandSet? {
+        lock.lock(); defer { lock.unlock() }
+        return entry?.generation == generation ? entry?.set : nil
+    }
+
+    func set(_ set: DeviceCommandSet, generation: UInt64) {
+        lock.lock(); entry = (generation, set); lock.unlock()
     }
 }

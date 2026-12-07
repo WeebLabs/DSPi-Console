@@ -20,7 +20,7 @@ final class WiFiTransportTests: XCTestCase {
 
     private func fast(resend: TimeInterval = 0.05) -> UDPControlTuning {
         var t = UDPControlTuning()
-        t.resendInterval = resend
+        t.resendSchedule = Array(repeating: resend, count: 4)
         t.helloInterval = 60
         t.livenessCheckInterval = 0.05
         t.busyRetryDelay = 0.01
@@ -127,7 +127,7 @@ final class WiFiTransportTests: XCTestCase {
         fake.silent = true
         let r = link.execute(get(VC.SYS.PROTOCOL_INFO, length: 16))
         XCTAssertEqual(r.status, .timeout)
-        XCTAssertEqual(link.engine.datagramsSent, WiFiTuning.sendsPerRequest)
+        XCTAssertEqual(link.engine.datagramsSent, WiFiTuning.resendSchedule.count)
     }
 
     func testOneRequestInFlight() throws {

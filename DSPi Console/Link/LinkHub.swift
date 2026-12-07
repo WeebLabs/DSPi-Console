@@ -214,7 +214,7 @@ final class LinkHub {
         return sessions.keys.filter { Self.isRemote($0) }.count
     }
 
-    private static func isRemote(_ id: LinkSessionID) -> Bool {
+    static func isRemote(_ id: LinkSessionID) -> Bool {
         id != localSessionID && id != internalSessionID
     }
 
@@ -770,7 +770,8 @@ final class LinkHub {
 
     private func routerSession(_ session: LinkHubSession) -> RouterSession {
         RouterSession(id: session.id, role: session.role,
-                      exemptFromInflightCap: session.id == Self.localSessionID)
+                      exemptFromInflightCap: session.id == Self.localSessionID,
+                      isRemote: Self.isRemote(session.id))
     }
 
     // MARK: - Command submission
@@ -1380,6 +1381,11 @@ final class HubLinkSlot: HubDevice {
     func execute(_ request: LinkCmdRequest) -> LinkCmdResponse {
         lock.lock(); let d = inner; lock.unlock()
         return d?.execute(request) ?? LinkCmdResponse(tag: request.tag, status: .noDevice)
+    }
+
+    func executePoll(_ request: LinkCmdRequest) -> LinkCmdResponse {
+        lock.lock(); let d = inner; lock.unlock()
+        return d?.executePoll(request) ?? LinkCmdResponse(tag: request.tag, status: .noDevice)
     }
 
     func replace(with inner: HubDevice?, info: HubDeviceInfo) {

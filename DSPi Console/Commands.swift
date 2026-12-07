@@ -31,6 +31,9 @@ extension DSPViewModel {
                 if transport.generation == generation { self.transport.markDisconnected() }
                 return
             }
+            // Before anything publishes, so capability gates read the board's
+            // own command set over Wi-Fi and through a hub, as over USB.
+            transport.prepareCapabilities()
         } else {
             _ = fetchPlatform()
         }
@@ -182,7 +185,8 @@ extension DSPViewModel {
         // cpu1 + clip_flags (u32) + active_input_channels (u8).
         let responseSize = numChannels * 2 + 2 + 4 + 1
 
-        guard let data = transport.getData(VC.MEAS.LEVELS, length: UInt16(responseSize)),
+        // A lost poll leaves the meters on their last reading until the next one.
+        guard let data = transport.pollData(VC.MEAS.LEVELS, length: UInt16(responseSize)),
               data.count >= responseSize else { return }
 
         var peaks = [Float](repeating: 0, count: numChannels)
@@ -237,7 +241,7 @@ extension DSPViewModel {
         struct SampleRatePollState { static var decimator = 0 }
         SampleRatePollState.decimator = (SampleRatePollState.decimator + 1) & 0x0F
         if SampleRatePollState.decimator == 0 {
-            fetchSampleRate()
+            fetchSampleRate(poll: true)
         }
 
         // Decode state.  SPDIF_FORMAT events drive it, but a lost event would
@@ -255,10 +259,12 @@ extension DSPViewModel {
         }
     }
 
-    func fetchSampleRate() {
+    /// `poll`: the periodic read from the meter timer, which a lost reply only delays.
+    func fetchSampleRate(poll: Bool = false) {
         // SYS.SYSTEM_STATUS: the device sample rate is the u32 at offset 4.
-        guard let data = transport.getData(VC.SYS.SYSTEM_STATUS, length: 16),
-              data.count >= 8 else { return }
+        let read = poll ? transport.pollData(VC.SYS.SYSTEM_STATUS, length: 16)
+                        : transport.getData(VC.SYS.SYSTEM_STATUS, length: 16)
+        guard let data = read, data.count >= 8 else { return }
         let rate = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }
         DispatchQueue.main.async {
             // @Published fires on assignment, not on change; the rate repeats
@@ -552,7 +558,22 @@ extension DSPViewModel {
     /// than the optimistic guess. (Firmware contract: confirm via GET 0xEB.)
     func setDacHwMuteConfig(_ config: DacHwMuteConfig) {
         DispatchQueue.main.async { self.dacHwMuteConfig = config }
-        transport.send(VC.OUTPUT.DAC_MUTE_CONFIG, data: config.toData())
+        let command = VC.OUTPUT.DAC_MUTE_CONFIG
+        transport.set(command, data: config.toData()) { [weak self] status in
+            guard let self else { return }
+            guard status == .ok else {
+                // Refused outright (BLOCKED over Wi-Fi on firmware that keeps it
+                // wired-only, say): say why and show what the device still holds.
+                DeviceRefusal.notice.post(VendorRefusal(command: command, value: 0, status: status))
+                self.fetchDacHwMuteConfig()
+                DispatchQueue.main.async { self.refreshPinMap() }
+                return
+            }
+            self.confirmDacHwMuteConfig(config)
+        }
+    }
+
+    private func confirmDacHwMuteConfig(_ config: DacHwMuteConfig) {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
             // The device applies the config on its main loop and claims the
             // pin there, so an enable on a held pin is refused only now: the
@@ -1051,7 +1072,7 @@ extension DSPViewModel {
     func fetchSubharmMeter() {
         let want = numOutputChannels
         guard want > 0 else { return }
-        guard let d = transport.getData(VC.FX.SUBHARM_METER, length: UInt16(want * 2)), d.count >= 2 else { return }
+        guard let d = transport.pollData(VC.FX.SUBHARM_METER, length: UInt16(want * 2)), d.count >= 2 else { return }
         var levels: [Float] = []
         levels.reserveCapacity(min(want, d.count / 2))
         for i in 0..<min(want, d.count / 2) {
@@ -1384,7 +1405,7 @@ extension DSPViewModel {
             }
             return
         }
-        guard let d = transport.getData(VC.DYN.LIMITER_METERS, length: UInt16(want * 2)), d.count >= 2 else { return }
+        guard let d = transport.pollData(VC.DYN.LIMITER_METERS, length: UInt16(want * 2)), d.count >= 2 else { return }
         var gr: [Float] = []
         gr.reserveCapacity(min(want, d.count / 2))
         for i in 0..<min(want, d.count / 2) {
@@ -1533,7 +1554,7 @@ extension DSPViewModel {
     /// Polls the 32-byte UpmixStatus telemetry (v2 spec §7.4). Called from the
     /// shared poll timer only while the upmixer window is open.
     func fetchUpmixStatus() {
-        guard let d = transport.getData(VC.FX.UPMIX_STATUS, length: UPMIX_STATUS_SIZE),
+        guard let d = transport.pollData(VC.FX.UPMIX_STATUS, length: UPMIX_STATUS_SIZE),
               d.count >= Int(UPMIX_STATUS_SIZE) else { return }
         func u16(_ o: Int) -> UInt16 { UInt16(d[d.startIndex + o]) | UInt16(d[d.startIndex + o + 1]) << 8 }
         let active = d[d.startIndex] != 0
@@ -3382,8 +3403,11 @@ extension DSPViewModel {
 
     /// Read the 16-byte live status (state, elapsed, cycles, sweep freq)
     /// into `siggenStatus`.  Cheap enough to poll while running.
-    func fetchSiggenStatus() {
-        guard let d = transport.getData(VC.MEAS.SIGGEN_STATUS, length: 16),
+    /// `poll`: the Test Signals window's periodic refresh.
+    func fetchSiggenStatus(poll: Bool = false) {
+        let read = poll ? transport.pollData(VC.MEAS.SIGGEN_STATUS, length: 16)
+                        : transport.getData(VC.MEAS.SIGGEN_STATUS, length: 16)
+        guard let d = read,
               let st = SiggenStatus.fromData(d) else { return }
         DispatchQueue.main.async { self.siggenStatus = st }
     }

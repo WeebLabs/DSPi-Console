@@ -2,10 +2,12 @@
 //  UDPControlLink.swift
 //  DSPi Console
 //
-//  The datagram engine for one device's UDP control port: one request in
-//  flight, resends on the same seq, access refusals, notification datagrams,
-//  liveness, and this Mac's claim on the device's one network controller.  Framing lives in WiFiWire.swift; the device side is the
-//  firmware's radio/ctrl_wire.c and DSPi-Link spec 9.1.2.
+//  The datagram engine for one device's UDP control port: a reliable lane
+//  (one request in flight, resends on the same seq) and a disposable lane for
+//  display polls (one send, short deadline, never resent), access refusals,
+//  notification datagrams, liveness, and this Mac's claim on the device's one
+//  network controller.  Framing lives in WiFiWire.swift; the device side is
+//  the firmware's radio/ctrl_wire.c.  Delivery classes: wifi_device_support_plan.md.
 //
 
 import Foundation
@@ -14,18 +16,31 @@ import Combine
 
 /// Timings of one link.  Defaults are `WiFiTuning`; tests shrink them.
 struct UDPControlTuning {
-    var resendInterval: TimeInterval = WiFiTuning.resendInterval
-    var sendsPerRequest: Int = WiFiTuning.sendsPerRequest
+    /// Waits before each resend of a reliable request; its count is the sends.
+    var resendSchedule: [TimeInterval] = WiFiTuning.resendSchedule
+    /// How long a disposable poll waits for its one reply.
+    var pollDeadline: TimeInterval = WiFiTuning.pollDeadline
     var helloInterval: TimeInterval = WiFiTuning.helloInterval
     var degradedAfter: TimeInterval = WiFiTuning.degradedAfter
     var offlineAfter: TimeInterval = WiFiTuning.offlineAfter
     /// Silence after which the next request is preceded by HELLO (device lapse: 10 s).
     var reclaimAfter: TimeInterval = WiFiTuning.reclaimAfter
+    var reliableBudget: TimeInterval { resendSchedule.reduce(0, +) }
     /// How often liveness is re-evaluated from the last reply's age.
     var livenessCheckInterval: TimeInterval = 0.5
     /// Pause and window for a bulk chunk the device answered busy.
     var busyRetryDelay: TimeInterval = 0.05
     var busyRetryWindow: TimeInterval = 3
+}
+
+/// How a request is delivered over Wi-Fi.
+enum UDPDelivery: Equatable {
+    /// Resent on the same seq until answered or the schedule runs out.  SETs
+    /// stay one at a time on this lane: the device keeps one SET dedupe record.
+    case reliable
+    /// A display poll (GET only): sent once, dropped silently after the poll
+    /// deadline.  Its own lane, so it never waits behind a reliable resend.
+    case disposable
 }
 
 /// One answered request.
@@ -54,6 +69,10 @@ final class UDPControlLink {
 
     /// Datagrams put on the wire since creation, resends included.
     var datagramsSent: Int { locked { sentCount } }
+    /// Disposable polls that met their deadline unanswered.
+    var pollsDropped: Int { locked { droppedPolls } }
+    /// Replies whose seq matched nothing in flight (late, duplicate or stray).
+    var staleReplies: Int { locked { staleCount } }
     /// Time since the last reply, nil before the first.
     var timeSinceLastReply: TimeInterval? { locked { lastReply.map { Date().timeIntervalSince($0) } } }
     var isRunning: Bool { locked { running } }
@@ -67,6 +86,7 @@ final class UDPControlLink {
         var completion: (Result<UDPControlReply, LinkStatus>) -> Void
         /// A HELLO the engine put ahead of a request; its failure fails that request.
         var guardHello = false
+        var delivery: UDPDelivery = .reliable
     }
 
     private struct InFlight {
@@ -97,6 +117,11 @@ final class UDPControlLink {
     private var queue: [Pending] = []
     private var inFlight: InFlight?
     private var resendTimer: DispatchSourceTimer?
+    private var polls: [Pending] = []
+    private var pollInFlight: InFlight?
+    private var pollTimer: DispatchSourceTimer?
+    private var droppedPolls = 0
+    private var staleCount = 0
     private var livenessTimer: DispatchSourceTimer?
     private var lastReply: Date?
     private var startedAt = Date()
@@ -131,6 +156,7 @@ final class UDPControlLink {
     deinit {
         connection?.cancel()
         resendTimer?.cancel()
+        pollTimer?.cancel()
         livenessTimer?.cancel()
     }
 
@@ -221,12 +247,14 @@ final class UDPControlLink {
 
     // MARK: Requests
 
-    /// Queue one request.  `completion` runs once, on the engine's queue.
+    /// Queue one request.  `completion` runs once, on the engine's queue.  Only
+    /// a GET may be disposable; anything else is sent reliably.
     func send(_ type: WiFiWire.PacketType, bRequest: UInt8 = 0, wValue: UInt16 = 0, wIndex: UInt16 = 0,
-              wLength: UInt16 = 0, payload: Data = Data(),
+              wLength: UInt16 = 0, payload: Data = Data(), delivery: UDPDelivery = .reliable,
               completion: @escaping (Result<UDPControlReply, LinkStatus>) -> Void) {
-        let p = Pending(type: type, bRequest: bRequest, wValue: wValue, wIndex: wIndex, wLength: wLength,
+        var p = Pending(type: type, bRequest: bRequest, wValue: wValue, wIndex: wIndex, wLength: wLength,
                         payload: payload, completion: completion)
+        p.delivery = type == .get ? delivery : .reliable
         q.async {
             // After AUTH the device mutes bad-token replies, and after IN_USE this
             // Mac is not the controller: nothing more is sent until a person acts.
@@ -234,9 +262,60 @@ final class UDPControlLink {
                 completion(.failure(.noDevice))
                 return
             }
-            self.queue.append(p)
-            self.pump()
+            if p.delivery == .disposable {
+                self.polls.append(p)
+                self.pumpPoll()
+            } else {
+                self.queue.append(p)
+                self.pump()
+            }
         }
+    }
+
+    /// The disposable lane.  A poll never says HELLO itself: while one is due
+    /// the polls are dropped and the reliable lane is given a HELLO to send.
+    private func pumpPoll() {
+        guard pollInFlight == nil, running, !polls.isEmpty else { return }
+        if identity != nil, needsHello {
+            let helloQueued = inFlight?.pending.type == .hello || queue.contains { $0.type == .hello }
+            if !helloQueued {
+                queue.append(Pending(type: .hello, bRequest: 0, wValue: 0, wIndex: 0, wLength: 0,
+                                     payload: Data(), completion: { _ in }))
+                pump()
+            }
+            let dropped = polls
+            polls.removeAll()
+            locked { droppedPolls += dropped.count }
+            dropped.forEach { $0.completion(.failure(.timeout)) }
+            return
+        }
+        let p = polls.removeFirst()
+        seq &+= 1
+        let datagram = WiFiWire.Request(type: p.type, seq: seq, token: token, bRequest: p.bRequest,
+                                        wValue: p.wValue, wIndex: p.wIndex, wLength: p.wLength).encode()
+        pollInFlight = InFlight(pending: p, seq: seq, datagram: datagram, sends: 1)
+        locked { sentCount += 1 }
+        connection?.send(content: datagram, completion: .idempotent)
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + tuning.pollDeadline)
+        let sent = seq
+        t.setEventHandler { [weak self] in
+            guard let self, self.pollInFlight?.seq == sent else { return }
+            self.locked { self.droppedPolls += 1 }
+            self.finishPoll(.failure(.timeout))
+        }
+        pollTimer?.cancel()
+        pollTimer = t
+        t.resume()
+    }
+
+    private func finishPoll(_ result: Result<UDPControlReply, LinkStatus>) {
+        guard let f = pollInFlight else { return }
+        pollTimer?.cancel()
+        pollTimer = nil
+        pollInFlight = nil
+        f.pending.completion(result)
+        pumpPoll()
     }
 
     private func pump() {
@@ -291,7 +370,7 @@ final class UDPControlLink {
         locked { sentCount += 1 }
         connection?.send(content: f.datagram, completion: .idempotent)
         let t = DispatchSource.makeTimerSource(queue: q)
-        t.schedule(deadline: .now() + tuning.resendInterval)
+        t.schedule(deadline: .now() + tuning.resendSchedule[min(f.sends, tuning.resendSchedule.count) - 1])
         let seq = f.seq
         t.setEventHandler { [weak self] in self?.resendDue(seq: seq) }
         resendTimer?.cancel()
@@ -301,7 +380,7 @@ final class UDPControlLink {
 
     private func resendDue(seq: UInt16) {
         guard let f = inFlight, f.seq == seq else { return }
-        if f.sends < tuning.sendsPerRequest {
+        if f.sends < tuning.resendSchedule.count {
             transmit()
         } else {
             finish(.failure(.timeout))
@@ -320,9 +399,14 @@ final class UDPControlLink {
     private func failAll(_ status: LinkStatus) {
         resendTimer?.cancel()
         resendTimer = nil
+        pollTimer?.cancel()
+        pollTimer = nil
         let waiting = (inFlight.map { [$0.pending] } ?? []) + queue
+            + (pollInFlight.map { [$0.pending] } ?? []) + polls
         inFlight = nil
         queue.removeAll()
+        pollInFlight = nil
+        polls.removeAll()
         waiting.forEach { $0.completion(.failure(status)) }
     }
 
@@ -379,7 +463,18 @@ final class UDPControlLink {
             guard locked({ holding }), !taking else { return }
             becomeTerminal(.controlTaken(by: name))
         case .reply(let r):
-            guard let f = inFlight, r.seq == f.seq, r.type == f.pending.type else { return }
+            // Seqs are never reused across requests, so a late reply to a dropped
+            // poll matches nothing and cannot answer a later request.
+            let lane: UDPDelivery
+            let f: InFlight
+            if let x = inFlight, r.seq == x.seq, r.type == x.pending.type {
+                lane = .reliable; f = x
+            } else if let x = pollInFlight, r.seq == x.seq, r.type == x.pending.type {
+                lane = .disposable; f = x
+            } else {
+                locked { staleCount += 1 }
+                return
+            }
             switch WiFiWire.AccessStatus(rawValue: r.status) {
             case .auth?:
                 becomeTerminal(token.allSatisfy { $0 == 0 } ? .openModeOff : .tokenRejected)
@@ -403,7 +498,8 @@ final class UDPControlLink {
                 }
                 evaluateLiveness()
             }
-            finish(.success(UDPControlReply(status: r.status, payload: r.payload, sends: f.sends)))
+            let reply = UDPControlReply(status: r.status, payload: r.payload, sends: f.sends)
+            if lane == .reliable { finish(.success(reply)) } else { finishPoll(.success(reply)) }
         }
     }
 

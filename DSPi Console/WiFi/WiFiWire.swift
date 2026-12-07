@@ -10,24 +10,28 @@
 
 import Foundation
 
-/// Every Wi-Fi timing and size in one place.  The resend, send count and
-/// offline figures come from the unreviewed Link spec draft (9.1.2).
+/// Every Wi-Fi timing and size in one place.  The basis of each figure is in
+/// Documentation/wifi_device_support_plan.md, "Delivery classes and timing".
 enum WiFiTuning {
     static let defaultPort: UInt16 = 43715
     static let bonjourServiceType = "_dspi._udp"
-    /// Wait for a reply before sending the same datagram again.
-    static let resendInterval: TimeInterval = 0.25
-    /// Sends per request, the first included, before answering TIMEOUT.
-    static let sendsPerRequest = 4
+    /// Waits before each resend of a reliable request, the same seq every time;
+    /// the firmware's own client (tools/dspi_test/device.py UDP_RETRY_S).
+    static let resendSchedule: [TimeInterval] = [0.15, 0.3, 0.6, 1.2]
+    /// Longest a reliable request can wait before answering TIMEOUT.
+    static var reliableBudget: TimeInterval { resendSchedule.reduce(0, +) }
+    /// A disposable poll is sent once and dropped after this: the longest round
+    /// trip measured under Bluetooth load (170 ms) plus a margin.
+    static let pollDeadline: TimeInterval = 0.2
     /// HELLO period while notifications are wanted.  The device drops its
     /// notification peer 10 s after the last authenticated request.
     static let helloInterval: TimeInterval = 3
     /// Silence after which a link reads as degraded, then offline.
     static let degradedAfter: TimeInterval = 4
     static let offlineAfter: TimeInterval = 10
-    /// Silence after which this Mac may no longer hold control: the device
-    /// lapses a silent holder after 10 s, so the next request starts with HELLO.
-    static let reclaimAfter: TimeInterval = 8
+    /// Silence after which the next request starts with HELLO.  The device
+    /// lapses a silent holder after 10 s; this plus `reliableBudget` stays under it.
+    static let reclaimAfter: TimeInterval = 7
     /// How long a USB detach may wait for the Wi-Fi path before the device
     /// goes offline like any other detach.
     static let failoverWindow: TimeInterval = 2
@@ -41,10 +45,24 @@ enum WiFiTuning {
     /// trying for the registry's offline grace (60 s).
     static let reconnectInterval: TimeInterval = 3
     /// Ceiling on all Link polls the hub sends one device over Wi-Fi.  The bench
-    /// kept audio clean at 5 req/s and through a 200 req/s soak (one request in
-    /// flight, median round trip about 2.4 ms); 50 leaves a 4x margin for the
-    /// UI's own reads and a busier radio.
+    /// kept audio clean through a 200 req/s soak; 50 leaves a 4x margin for the
+    /// UI's own reads and a radio shared with Bluetooth.
     static let maxPollRequestsPerSecond: Double = 50
+}
+
+/// GETs that only feed a live display: meters, analyser frames, status
+/// counters.  A hub uses it for remote sessions, whose requests cannot say which
+/// reads are polls; the local UI marks its polls itself (`DeviceTransport.poll`).
+enum WiFiPollClass {
+    static let displayTelemetry: Set<VendorCommand> = [
+        VC.MEAS.LEVELS, VC.MEAS.RTA_BANDS, VC.MEAS.RTA_BANDS_ALL, VC.MEAS.RTA_BINS, VC.MEAS.RTA_STATUS,
+        VC.MEAS.SIGGEN_STATUS, VC.DYN.LIMITER_METERS, VC.FX.UPMIX_STATUS, VC.FX.SUBHARM_METER,
+        VC.OUTPUT.LATENCY_STATUS, VC.SYS.PIPELINE_STATS, VC.SYS.USB_AUDIO_STATUS, VC.SYS.SPDIF_TX_STATS,
+        VC.CLOCK.I2S_SLAVE_STATUS, VC.SYS.BUFFER_STATS, VC.OUTPUT.ADAT_TX_STATUS, VC.INPUT.LG_SOUND_SYNC_STATUS,
+        VC.INPUT.SPDIF_RX_STATUS,
+    ]
+
+    static func isDisplayTelemetry(_ command: VendorCommand) -> Bool { displayTelemetry.contains(command) }
 }
 
 enum WiFiWire {

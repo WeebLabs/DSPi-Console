@@ -511,3 +511,27 @@ final class WiFiLinkStatusFeederTests: XCTestCase {
         withExtendedLifetime(f) {}
     }
 }
+
+// MARK: - Command set over a Wi-Fi attachment
+
+final class WiFiHubCommandSetTests: XCTestCase {
+    /// Settings > Wireless gates on RADIO.STATUS: over Wi-Fi the hub reads the board's own pages.
+    func testHubTransportReadsTheWiFiBoardsCommandSet() {
+        let rig = Rig(attachUSB: false)
+        rig.links.update(discovered: [discovered(serial)])
+        rig.hub.selectWiFiDevice(serial: serial)
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+        rig.path?.responder = { req in
+            guard VendorCommand(req.commandID) == VC.SYS.PAGE_COMMANDS else { return nil }
+            return LinkCmdResponse(tag: req.tag, status: .ok, payload: registryBitmap(page: UInt8(req.wValue)))
+        }
+        XCTAssertNil(rig.transport.implements(VC.RADIO.STATUS, set: false), "unknown until read")
+        var done = false
+        DispatchQueue.global().async { rig.transport.prepareCapabilities(); DispatchQueue.main.async { done = true } }
+        XCTAssertTrue(spin(5) { done })
+        XCTAssertEqual(rig.transport.implements(VC.RADIO.STATUS, set: false), true)
+        XCTAssertEqual(rig.transport.implements(VC.RADIO.BT_AUDIO_STATUS, set: false), true)
+        XCTAssertEqual(rig.transport.implements(VC.SYS.SERIAL, set: true), false)
+        XCTAssertTrue(rig.path?.executed.contains { VendorCommand($0.commandID) == VC.SYS.PAGE_COMMANDS } == true)
+    }
+}

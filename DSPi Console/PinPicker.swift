@@ -85,7 +85,8 @@ extension DSPViewModel {
 }
 
 extension PinFunction {
-    /// The SET that moves this function's pin; every one is wired-only on the device.
+    /// The SET that moves this function's pin.  Its registry flag alone decides
+    /// whether Wi-Fi may send it, so a registry refresh is the only gate.
     var pinSetCommand: VendorCommand {
         switch self {
         case .output, .pwmOut: return VC.OUTPUT.PIN

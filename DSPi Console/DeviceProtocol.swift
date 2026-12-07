@@ -187,7 +187,7 @@ enum LegacyStatusFamily {
         switch self {
         case .pin:
             return [.vcPinInvalid: 1, .vcPinInUse: 2, .vcAddress: 3, .vcUnknown: 3,
-                    .vcUnsupported: 3, .vcState: 4, .vcValue: 5]
+                    .vcUnsupported: 3, .vcState: 4, .vcValue: 5, .vcBlocked: PIN_CONFIG_WIRED_ONLY]
         case .preset:
             return [.vcAddress: 1, .vcState: 2]
         case .flash, .ack1:

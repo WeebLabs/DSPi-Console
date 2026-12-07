@@ -466,6 +466,13 @@ final class CompositeTransport: DeviceTransport {
         active.getControlResult(request: request, value: value, index: index, length: length)
     }
 
+    func pollControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16)
+        -> Result<Data, LinkStatus> {
+        active.pollControlResult(request: request, value: value, index: index, length: length)
+    }
+
+    func prepareCapabilities() { active.prepareCapabilities() }
+
     func sendControlResult(request: UInt8, value: UInt16, index: UInt16, data: Data,
                            completion: @escaping (LinkStatus) -> Void) {
         active.sendControlResult(request: request, value: value, index: index, data: data,

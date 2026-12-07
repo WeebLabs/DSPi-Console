@@ -25,11 +25,11 @@ Wi-Fi is added as a second kind of `HubDevice` under the same hub, not as a para
 
 ## Behaviour, briefly
 
-- **Requests.** One in flight per device, random starting seq, same seq and bytes on resend every 250 ms, 4 sends, then TIMEOUT. AUTH (0x08) and DISABLED (0x09) read as NO_DEVICE to callers and set a `WiFiAccessProblem` ("access token rejected" / "Wi-Fi control is off"). After AUTH nothing more is sent with that token.
+- **Requests.** Two lanes per device, see "Delivery classes and timing". Reliable requests go one at a time, random starting seq, same seq and bytes on resend at 150, 300, 600 and 1200 ms, then TIMEOUT. Display polls are sent once and dropped at a 200 ms deadline. AUTH (0x08) and DISABLED (0x09) read as NO_DEVICE to callers and set a `WiFiAccessProblem` ("access token rejected" / "Wi-Fi control is off"). After AUTH nothing more is sent with that token.
 - **Refusals.** `WiFiWire.isRefusedOverWiFi` refuses USB-only commands and wired-only or SET-USB-only SETs locally as VC_ERR_BLOCKED, so they go down the existing refusal path and the UI can disable them first.
 - **Bulk.** `STORE.ALL_PARAMS` becomes 512 B `STORE.ALL_PARAMS_CHUNK` transfers with wValue = offset. A resent chunk answered VC_ERR_STATE means the reply to the last chunk was lost and the session closed: the read restarts at offset 0.
 - **Notifications.** HELLO at once and every 3 s while wanted. Datagrams feed the hub's `ingest`. Over Wi-Fi the firmware tags our writes PARAM_SRC_UDP (10), which the hub attributes.
-- **Liveness.** Degraded after 4 s of silence, offline after 10 s. Offline or an access problem while attached is a normal drop.
+- **Liveness.** Degraded after 4 s of silence, offline after 10 s, measured from the last reply on either lane. A timed-out request or a dropped poll never changes the state by itself. Offline or an access problem while attached is a normal drop.
 - **Identity.** The serial (16 upper-case hex, compared exactly) from DISCOVER payload bytes 48 to 63 or TXT `sn`. A 48-byte reply or no `sn`: match the MAC recorded over USB. The path then reads `SYS.SERIAL` and attaches only on an exact match. A device with no stored token is never contacted.
 - **Token.** 8 bytes from `SecRandomCopyBytes`, Keychain only, keyed by serial. A remote Link session's SET of any RADIO page command is refused DENIED whatever its role. Radio settings are local only, and GETs stay readable. Adoption asks before replacing a token this Mac does not hold.
 - **Link.** `link: "wifi"` in device.list and device.changed. `fw.install` on a Wi-Fi device answers `unsupported`.
@@ -61,6 +61,8 @@ DEVELOPER_DIR=/Applications/Xcode-26.2.0.app/Contents/Developer TEST_RUNNER_DSPI
 | `WiFiDiscoveryTests` | directed broadcasts (VPN tunnel skipped), DISCOVER destinations through an injected socket, merge and de-dupe, expiry, Bonjour withdrawal |
 | `WiFiTokenStoreTests`, `WiFiAdoptionTests` | Keychain round trip under a test service, adoption happy path and every error, token replace confirmation, rollback on failed token write, busy retry, passphrase never in state |
 | `WiFiControlWireTests`, `WiFiControlEngineTests`, `WiFiControlHubTests` | the one-controller rules against `WiFiFakeDevice`, which models the firmware's holder rules (`tools/radio_test/ctrl_wire_test.c` is the reference): see "One network controller" |
+| `WiFiDeliveryTests` with seeded loss, delay, jitter and spikes in `WiFiFakeDevice` | a poll sent once and dropped at its deadline, only plain GETs disposable, late and reordered replies never misattributed, a lost poll never delays a SET, polls flowing while a SET resends, SETs exactly once under loss, dropped polls never mark the device offline, a dead device offline on the same clock, IN_USE and the control-taken notice terminal on a poll, HELLO before any poll, the router's Wi-Fi poll bypass, measured frame delivery before and after |
+| `WiFiWiredOnlyTests`, `WiFiCommandSetTests`, `WiFiHubCommandSetTests`, `RtaWiFiChunkTests` | every wired-only command refused locally with no datagram, pin pickers driven by the registry flag alone, BLOCKED and timeout worded apart, SYS.PAGE_COMMANDS read over Wi-Fi directly and through the hub, a USB router keeping a poll in order, a lost RTA chunk abandoning the frame |
 | `WiFiFailoverTests` | USB to Wi-Fi and back with the same handle and no disconnect, failed failover, access problem, notification gating and attribution, remote CTRL_TOKEN denied, fw.install unsupported, `link: "wifi"`, untokened devices never contacted, merged device list |
 
 Not tested: real Network.framework browse and broadcast on a LAN, the Keychain under a signed release build, the real device. The owner tests on hardware.
@@ -95,7 +97,7 @@ The firmware (after `cd89c0c`, see its `current_architecture.md` "One network co
 
 **Identity.** `WiFiClientIdentity`: 8 random bytes made once per install and kept in UserDefaults (`wifiClientID`, never all zero), and the Mac's Computer Name cut to 24 UTF-8 bytes on a character boundary. Every HELLO carries the 33-byte payload (ID, name, flags with bit 0 = take control). The same install reclaims silently from a new socket.
 
-**Engine.** `UDPControlLink` sends HELLO first on every new socket, and a guard HELLO before any request after `WiFiTuning.reclaimAfter` (8 s) of silence, so a lapse (10 s on the device) is noticed before a request runs. Keepalive is unchanged: HELLO every 3 s while notifications are wanted, otherwise a GET after 3 s quiet. Resends stay at 250 ms x 4. IN_USE before this socket ever held control is `.inUse(holder:)`. IN_USE after holding it, or the `A5 41` notice, is `.controlTaken(by:)`. Both are terminal: `send()` refuses everything until the user acts. BYE (0x21) is sent once, unacknowledged, when the link is released while holding control: on quit, on switching device, on switching to USB and when Wi-Fi control is turned off.
+**Engine.** `UDPControlLink` sends HELLO first on every new socket, and a guard HELLO before any request after `WiFiTuning.reclaimAfter` (7 s) of silence, so a lapse (10 s on the device) is noticed before a request runs. Keepalive is unchanged: HELLO every 3 s while notifications are wanted, otherwise a GET after 3 s quiet. Resends follow `WiFiTuning.resendSchedule` (see "Delivery classes and timing"). IN_USE before this socket ever held control is `.inUse(holder:)`. IN_USE after holding it, or the `A5 41` notice, is `.controlTaken(by:)`. Both are terminal: `send()` refuses everything until the user acts. BYE (0x21) is sent once, unacknowledged, when the link is released while holding control: on quit, on switching device, on switching to USB and when Wi-Fi control is turned off.
 
 **No ping-pong.** Three layers. The engine's terminal states (`inUse`, `controlTaken`, `tokenRejected`, `openModeOff`). The hub's `wifiHeldElsewhere` ledger by serial, checked before every retry, failover and USB-detach failover. The coordinator's DISCOVER holder view, so a device shown as held receives no datagram unless the user takes control. Only the user picking the device (one plain HELLO), Take Control (HELLO with the take flag) or a USB attach of that serial clears the ledger. Nothing reconnects on a timer.
 
@@ -108,3 +110,40 @@ The firmware (after `cd89c0c`, see its `current_architecture.md` "One network co
 **Old firmware.** A 33-byte HELLO is accepted and its payload ignored, a 64-byte DISCOVER carries no control fields and BYE is dropped, so everything works as before.
 
 **Tests.** `WiFiControlWireTests` (9), `WiFiControlEngineTests` (15) and `WiFiControlHubTests` (15) cover: DISCOVER 64 / 65 / 97 bytes and byte 7 ignored, HELLO layout and name truncation, holder name sanitising, the notice, a second controller refused and left silent, take with notice, a lost notice then IN_USE, two takeovers in quick succession, take when free, reclaim from a new socket, sleep past the lapse to a free or held device, reboot, BYE on stop, kicked mid-bulk with the taker at offset 0, old firmware, open mode and its loss, in-use listed and not contacted, no retry once kicked, failover meeting a held device, a notice for a device that is not the current one, USB clearing the ledger, hub route preferred and the Link offline reason. `WiFiAdoptionTests` covers the open-mode switch keeping the other bits and the port, refusal off USB and set-up keeping open mode.
+
+## Delivery classes and timing
+
+*Last updated: 2026-12-07*
+
+**Why.** Every Wi-Fi request used to be reliable and ran one at a time, both in `UDPControlLink` and in the hub's `CommandRouter`. On a radio shared with Bluetooth audio, a lost meter or spectrum read held everything behind it for a resend interval, so SETs waited behind display polls and the poll timer coalesced ticks. Frames arrived in bursts with long gaps.
+
+**Two classes.** Reliable covers SETs, one-off reads, bulk transfers, HELLO and BYE. They resend on the same seq and run one at a time, because the firmware keeps one SET dedupe record and a resend of an earlier SET after a later one would run it twice. Disposable covers periodic display polls (`WiFiPollClass.displayTelemetry`). Each is sent once, waits at most `pollDeadline`, and a lost or late one is dropped without a word. The display keeps its last value. At most one poll and one reliable request are outstanding, which the firmware's single 640 B packet buffer allows. Each datagram is answered on its own seq, and a GET never touches the dedupe record. A reply that matches neither outstanding seq is counted as stale and ignored, so a late reply is never taken for a later request.
+
+**Where polls are marked.** `DeviceTransport.poll` and `pollData` (default: the ordinary read, so USB is unchanged) set `LinkCmdRequest.disposable`, an in-process flag. Over Wi-Fi the router sends such a GET beside its ordered queue through `HubDevice.executePoll`. A remote Link session cannot mark a request, so its display-telemetry GETs are treated as polls by command. The hub-client protocol is unchanged. `PollScheduler` uses `executePoll` as well.
+
+**Disposable polls.** MEAS.LEVELS, RTA_BANDS, RTA_BANDS_ALL, RTA_BINS, RTA_STATUS and RTA_CONFIG, SIGGEN_STATUS (Test Signals page), DYN.LIMITER_METERS, FX.UPMIX_STATUS, FX.SUBHARM_METER, SYS.SYSTEM_STATUS (the sample-rate read in the status poll), and the Stats page reads (OUTPUT.LATENCY_STATUS, SYS.PIPELINE_STATS, SYS.USB_AUDIO_STATUS, SYS.SPDIF_TX_STATS, CLOCK.I2S_SLAVE_STATUS, SYS.BUFFER_STATS, OUTPUT.ADAT_TX_STATUS, INPUT.LG_SOUND_SYNC_STATUS, INPUT.SPDIF_RX_STATUS). A lost RTA_BINS chunk abandons that frame. A frame torn by a republish between chunks is still caught by its seq header and trailer and read once more.
+
+**Liveness.** Measured from the last reply on either lane. Dropped polls alone never degrade or drop the link: the keepalive HELLO or GET is reliable and keeps it honest. A dead device goes degraded at 4 s and offline at 10 s, as before. A poll that finds HELLO due is dropped and the HELLO goes first, so a poll never claims control on its own.
+
+| Figure | Before | After | Basis |
+|---|---|---|---|
+| Reliable resends | 250 ms x 4 (1.0 s) | 150, 300, 600, 1200 ms (2.25 s) | the firmware's own client, `tools/dspi_test/device.py` `UDP_RETRY_S` |
+| Poll deadline | none, polls were reliable | 200 ms | 170 ms spikes measured under Bluetooth load, plus margin |
+| `reclaimAfter` | 8 s | 7 s | 7 s + 2.25 s stays under the device's 10 s holder lapse |
+| HELLO keepalive | 3 s | 3 s | the 2.25 s budget ends inside it, so HELLOs never pile up |
+| Degraded / offline | 4 s / 10 s | 4 s / 10 s | unchanged |
+| Router timeout over Wi-Fi | 2 s | 2.75 s (`reliableBudget` + 0.5 s) | must outlast the reliable schedule; USB keeps 2 s |
+| Failover window, retry, offline grace | 2 s, 3 s, 60 s | unchanged | not tied to the schedule |
+| `bulkTimeout`, Link `requestTimeout` | 5 s, 10 s | unchanged | both outlast 2.25 s |
+| `maxPollRequestsPerSecond` | 50 | 50 | no extra load: one send per poll, never a resend |
+
+**Measured** (`WiFiDeliveryTests.testFrameDeliveryUnderBluetoothLikeConditions`, fake device, 6 s per seed, 60 ms poll tick with a meter then a spectrum read, a SET every 100 ms, 2.5 % loss each way, 48 +/- 20 ms, 4 % spikes of 170 ms). Across three seeds the meter and spectrum rates rose from 4.1-5.3 frames/s to 6.2-7.9 frames/s, and the worst SET fell from 368-576 ms to 182-222 ms. The longest display gap stayed between 0.27 and 0.81 s in both: it is set by runs of lost datagrams, which no delivery rule can fill. The device itself was not measured.
+
+## Capabilities and wired-only commands over Wi-Fi
+
+*Last updated: 2026-12-07*
+
+**Command set.** Over Wi-Fi the transport reads SYS.PAGE_COMMANDS once per attachment (`DeviceTransport.prepareCapabilities`, called after connect), so `implements` answers for the board on the far end. Before this, every Wi-Fi transport answered nil and Settings > Wireless stayed hidden. All the RADIO GETs that page reads are permitted over UDP.
+
+**Wired-only.** The registry flags alone decide what Wi-Fi may send (`WiFiWire.isRefusedOverWiFi`). The pin pickers read the same rule through `PinFunction.pinSetCommand`, so a registry refresh is enough to enable a command. A BLOCKED refusal reads "available over USB only" and a timeout reads "the device did not answer". A refused or timed-out pin change re-reads the device so the picker shows its real value.
+

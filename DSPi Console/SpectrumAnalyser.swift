@@ -896,14 +896,18 @@ final class RtaEngine: ObservableObject {
         var readAll = false
         if tryAll {
             let maxFrames = 16
-            if let d = transport.getData(VC.MEAS.RTA_BANDS_ALL, length: UInt16(bandFrameSize * maxFrames)) {
+            switch transport.poll(VC.MEAS.RTA_BANDS_ALL, length: UInt16(bandFrameSize * maxFrames)) {
+            case .success(let d):
                 readAll = true
                 var off = 0
                 while off + bandFrameSize <= d.count {
                     if let f = RtaBandFrame.fromData(d, at: off, maxBands: bandSlots) { frames[f.channel] = f }
                     off += bandFrameSize
                 }
-            } else {
+            case .failure(let status) where status.isPollLoss:
+                // Lost, not refused: skip this frame and keep the frames held.
+                readAll = true
+            case .failure:
                 // Behind a bridge this is answered USB-only; read per channel,
                 // now and for the rest of this connection.
                 lock.lock(); bandsAllUnavailable = true; lock.unlock()
@@ -911,7 +915,7 @@ final class RtaEngine: ObservableObject {
         }
         if !readAll {
             for ch in 0..<16 where want.channelMask & (UInt16(1) << ch) != 0 {
-                if let d = transport.getData(VC.MEAS.RTA_BANDS, value: UInt16(ch), length: UInt16(bandFrameSize)),
+                if let d = transport.pollData(VC.MEAS.RTA_BANDS, value: UInt16(ch), length: UInt16(bandFrameSize)),
                    let f = RtaBandFrame.fromData(d, maxBands: bandSlots) {
                     frames[f.channel] = f
                 }
@@ -927,12 +931,12 @@ final class RtaEngine: ObservableObject {
         var status: RtaStatus? = nil
         var applied: RtaConfig? = nil
         if readStatus {
-            if let d = transport.getData(VC.MEAS.RTA_STATUS, length: UInt16(RTA_STATUS_SIZE)) {
+            if let d = transport.pollData(VC.MEAS.RTA_STATUS, length: UInt16(RTA_STATUS_SIZE)) {
                 status = RtaStatus.fromData(d)
             }
         }
         if readConfig {
-            if let d = transport.getData(VC.MEAS.RTA_CONFIG, length: UInt16(RTA_CONFIG_SIZE)) {
+            if let d = transport.pollData(VC.MEAS.RTA_CONFIG, length: UInt16(RTA_CONFIG_SIZE)) {
                 applied = RtaConfig.fromData(d)
             }
         }
@@ -1129,13 +1133,15 @@ final class RtaEngine: ObservableObject {
     /// short answer here is picked up from where it stopped.  The frame is
     /// published without a lock and carries its sequence number in the header
     /// and again as its last byte, so a disagreement means the engine
-    /// republished mid-read: read it again rather than draw half of each.
+    /// republished mid-read: read it again rather than draw half of each.  A
+    /// lost chunk abandons the frame: the next poll reads a newer one.
     static func readBinFrame(transport: any DeviceTransport, length: Int) -> RtaBinFrame? {
         for _ in 0..<2 {
             var frame = Data()
             while frame.count < length {
-                guard let chunk = transport.getData(VC.MEAS.RTA_BINS, value: UInt16(frame.count), length: UInt16(length - frame.count)),
-                      !chunk.isEmpty else { break }
+                let read = transport.poll(VC.MEAS.RTA_BINS, value: UInt16(frame.count), length: UInt16(length - frame.count))
+                if case .failure(let status) = read, status.isPollLoss { return nil }
+                guard let chunk = try? read.get(), !chunk.isEmpty else { break }
                 frame.append(chunk)
                 // A complete frame is shorter than the ceiling at every size
                 // below the largest, so stop once the header's own length is in.

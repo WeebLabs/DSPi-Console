@@ -183,7 +183,7 @@ final class PinIOApply {
         case PIN_CONFIG_INVALID_OUTPUT: return "not available on this device"
         case PIN_CONFIG_OUTPUT_ACTIVE:  return "busy, switch it off first"
         case PIN_CONFIG_INVALID_PARAM:  return "invalid value"
-        case 0xFF:                      return "no answer from the device"
+        case PIN_CONFIG_WIRED_ONLY:     return "available over USB only"
         default:                        return String(format: "status 0x%02X", status)
         }
     }
@@ -196,7 +196,12 @@ final class PinIOApply {
         let status = device.perform(op)
         guard status == PIN_CONFIG_SUCCESS else {
             if !quiet {
-                var text = "\(name(op)) rejected by the device (\(Self.describe(status, op: op)))"
+                var text: String
+                switch status {
+                case 0xFF: text = "\(name(op)) not changed: the device did not answer"
+                case PIN_CONFIG_WIRED_ONLY: text = "\(name(op)) not changed: available over USB only"
+                default: text = "\(name(op)) rejected by the device (\(Self.describe(status, op: op)))"
+                }
                 if status == PIN_CONFIG_PIN_IN_USE, let who = device.conflictText(op, pins: pinsNeeded(op)) {
                     text += ": \(who)"
                 }

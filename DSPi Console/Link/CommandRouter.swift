@@ -21,6 +21,9 @@ struct RouterSession {
     /// dozens) and cannot retry a rejection, so it is never capped.  Remote
     /// sessions are, since they can and must retry RATE_LIMITED.
     var exemptFromInflightCap: Bool = false
+    /// A session across the network.  Its requests cannot say which GETs are
+    /// polls, so the router treats its display-telemetry reads as polls.
+    var isRemote: Bool = false
 }
 
 /// Outcome of a completed command plus the attribution the notify relay needs.
@@ -90,7 +93,9 @@ final class CommandRouter {
     var now: () -> Date = Date.init
 
     /// How long to wait for the device before giving up.  Bulk gets longer.
+    /// Over Wi-Fi it must outlast a reliable request's whole resend schedule.
     var commandTimeout: TimeInterval = 2.0
+    var wifiCommandTimeout: TimeInterval = WiFiTuning.reliableBudget + 0.5
     var bulkTimeout: TimeInterval = 5.0
     var maxInflightPerSession: Int = 8
 
@@ -158,7 +163,15 @@ final class CommandRouter {
         inflight[session.id] = count + 1
         stateLock.unlock()
 
-        let timeout = Self.isBulk(request) ? bulkTimeout : commandTimeout
+        let onWiFi = device?.info.link == .wifi
+        let timeout = Self.isBulk(request) ? bulkTimeout : onWiFi ? wifiCommandTimeout : commandTimeout
+
+        // Over Wi-Fi a display poll skips the ordered queue: it must not wait
+        // behind a reliable request's resends, nor hold up a SET behind it.
+        if onWiFi, request.direction == .get,
+           request.disposable || (session.isRemote && WiFiPollClass.isDisplayTelemetry(VendorCommand(request.commandID))) {
+            return submitPoll(request, session: session, completion: completion)
+        }
 
         // Bind the command to the attachment that is current now, as USBDevice
         // binds its own transfers: a switch (close/open) landing before the
@@ -249,6 +262,36 @@ final class CommandRouter {
             completion(RoutedResult(response: response, attributedTo: attributed))
         }
     }
+
+    /// A display poll over Wi-Fi, on its own queue so it overtakes nothing it
+    /// could disturb: GETs of telemetry change no state and need no ordering.
+    private func submitPoll(_ request: LinkCmdRequest, session: RouterSession,
+                            completion: @escaping (RoutedResult) -> Void) {
+        let gen = device?.generation
+        // Recorded now, as the ordered queue would, so a STOP sent later sees it.
+        _ = rtaStopIsSwallowed(request, session: session.id)
+        pollQueue.async {
+            defer {
+                self.stateLock.lock()
+                self.inflight[session.id, default: 1] -= 1
+                if self.inflight[session.id] == 0 { self.inflight[session.id] = nil }
+                self.stateLock.unlock()
+            }
+            self.stateLock.lock(); let shutDown = self.isShutDown; self.stateLock.unlock()
+            guard !shutDown, let device = self.device, device.isConnected, device.generation == gen else {
+                return completion(self.reject(request, .noDevice))
+            }
+            let response = device.executePoll(request)
+            guard device.generation == gen else {
+                return completion(RoutedResult(response: LinkCmdResponse(tag: request.tag, status: .noDevice),
+                                               attributedTo: 0))
+            }
+            completion(RoutedResult(response: response, attributedTo: 0))
+        }
+    }
+
+    /// Display polls over Wi-Fi run here, beside the ordered queue.
+    private let pollQueue = DispatchQueue(label: "com.foxdac.link.poll")
 
     /// Record analyser watching, and answer whether this request is an RTA
     /// STOP that must not reach the device because another session watches.

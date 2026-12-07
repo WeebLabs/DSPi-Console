@@ -406,15 +406,15 @@ class StatsViewModel: ObservableObject {
         // 1.1.6 read each counter with its own GET_STATUS selector; 1.1.7
         // groups them into struct reads.  A short reply leaves its rows alone.
         // spdif_overruns (old selector 7) always read 0 and is retired.
-        if let d = transport.getData(VC.SYS.SPDIF_TX_STATS, length: 24), d.count >= 4 {
+        if let d = transport.pollData(VC.SYS.SPDIF_TX_STATS, length: 24), d.count >= 4 {
             let value = Self.u32(d, 0)   // USB audio packet gaps of 2 to 50 ms
             DispatchQueue.main.async { self.spdifUnderruns = value }
         }
-        if let d = transport.getData(VC.SYS.USB_AUDIO_STATUS, length: 16), d.count >= 8 {
+        if let d = transport.pollData(VC.SYS.USB_AUDIO_STATUS, length: 16), d.count >= 8 {
             let value = Self.u32(d, 4)
             DispatchQueue.main.async { self.usbRingOverruns = value }
         }
-        if let d = transport.getData(VC.SYS.SYSTEM_STATUS, length: 16), d.count >= 12 {
+        if let d = transport.pollData(VC.SYS.SYSTEM_STATUS, length: 16), d.count >= 12 {
             let clock = Self.u32(d, 0), rate = Self.u32(d, 4)
             // Core voltage is a u16 and the temperature an i16 here; reading 4
             // bytes would fold the neighbouring field into the high half.
@@ -438,15 +438,20 @@ class StatsViewModel: ObservableObject {
 
     private func fetchRingHealth() {
         guard let transport = transport, isConnected else { return }
-        guard let d = transport.getData(VC.OUTPUT.LATENCY_STATUS, length: UInt16(OUTPUT_LATENCY_STATUS_SIZE)),
-              let latency = OutputLatencyStatus.fromData(d) else {
+        let read = transport.poll(VC.OUTPUT.LATENCY_STATUS, length: UInt16(OUTPUT_LATENCY_STATUS_SIZE))
+        if case .failure(let status) = read, status.isPollLoss { return }
+        guard let d = try? read.get(), let latency = OutputLatencyStatus.fromData(d) else {
             fillOnRingScale = false
             DispatchQueue.main.async { self.ringHealth = nil }
             return
         }
         fillOnRingScale = true
-        let pipe = transport.getData(VC.SYS.PIPELINE_STATS, length: 24).flatMap { $0.count >= 20 ? $0 : nil }
-        let usbAudio = transport.getData(VC.SYS.USB_AUDIO_STATUS, length: 16).flatMap { $0.count >= 12 ? $0 : nil }
+        let pipeRead = transport.poll(VC.SYS.PIPELINE_STATS, length: 24)
+        let usbRead = transport.poll(VC.SYS.USB_AUDIO_STATUS, length: 16)
+        // Either side lost: keep the row as it was rather than show zeros.
+        for r in [pipeRead, usbRead] { if case .failure(let s) = r, s.isPollLoss { return } }
+        let pipe = (try? pipeRead.get()).flatMap { $0.count >= 20 ? $0 : nil }
+        let usbAudio = (try? usbRead.get()).flatMap { $0.count >= 12 ? $0 : nil }
         let health = RingHealth(
             targetFrames: latency.targetFrames,
             targetUs: latency.effectiveUs,
@@ -468,8 +473,9 @@ class StatsViewModel: ObservableObject {
     /// section stays hidden on firmware that predates the feature.
     private func fetchI2SSlaveStatus() {
         guard let transport = transport, isConnected else { return }
-        guard let data = transport.getData(VC.CLOCK.I2S_SLAVE_STATUS, length: 16),
-              let status = I2sSlaveStatus.fromData(data) else {
+        let read = transport.poll(VC.CLOCK.I2S_SLAVE_STATUS, length: 16)
+        if case .failure(let s) = read, s.isPollLoss { return }
+        guard let data = try? read.get(), let status = I2sSlaveStatus.fromData(data) else {
             DispatchQueue.main.async { self.i2sClockModeSupported = false }
             return
         }
@@ -484,8 +490,9 @@ class StatsViewModel: ObservableObject {
     /// section stays hidden.  RP2040 returns all-zero, also treated as absent.
     private func fetchAdatStatus() {
         guard let transport = transport, isConnected else { return }
-        guard let data = transport.getData(VC.OUTPUT.ADAT_TX_STATUS, length: 8),
-              let status = AdatStatus.fromData(data) else {
+        let read = transport.poll(VC.OUTPUT.ADAT_TX_STATUS, length: 8)
+        if case .failure(let s) = read, s.isPollLoss { return }
+        guard let data = try? read.get(), let status = AdatStatus.fromData(data) else {
             DispatchQueue.main.async { self.adatSupported = false }
             return
         }
@@ -501,7 +508,7 @@ class StatsViewModel: ObservableObject {
     /// false, which hides the section in the UI.
     private func fetchLgSoundSyncStatus() {
         guard let transport = transport, isConnected else { return }
-        guard let data = transport.getData(VC.INPUT.LG_SOUND_SYNC_STATUS, length: 16),
+        guard let data = transport.pollData(VC.INPUT.LG_SOUND_SYNC_STATUS, length: 16),
               data.count >= 4 else { return }
 
         var status = LgSoundSyncStatus()
@@ -518,7 +525,7 @@ class StatsViewModel: ObservableObject {
 
     private func readBufferStats() {
         guard let transport = transport, isConnected else { return }
-        guard let data = transport.getData(VC.SYS.BUFFER_STATS, length: 44),
+        guard let data = transport.pollData(VC.SYS.BUFFER_STATS, length: 44),
               data.count >= 44 else { return }
 
         var packet = BufferStatsPacket()
@@ -551,7 +558,7 @@ class StatsViewModel: ObservableObject {
 
         // SYS.SPDIF_TX_STATS: total output DMA starvations at 4, then one
         // counter per slot at 8, 12, 16 and 20.
-        guard let data = transport.getData(VC.SYS.SPDIF_TX_STATS, length: 24), data.count >= 24 else { return }
+        guard let data = transport.pollData(VC.SYS.SPDIF_TX_STATS, length: 24), data.count >= 24 else { return }
         let total = Self.u32(data, 4)
 
         var delta: UInt32 = 0
@@ -585,7 +592,7 @@ class StatsViewModel: ObservableObject {
     private func fetchSpdifRxStatus() {
         guard let transport = transport, isConnected, inputSourceSupported else { return }
 
-        guard let data = transport.getData(VC.INPUT.SPDIF_RX_STATUS, length: 16),
+        guard let data = transport.pollData(VC.INPUT.SPDIF_RX_STATUS, length: 16),
               data.count >= 16 else { return }
 
         var status = SpdifRxStatus()
