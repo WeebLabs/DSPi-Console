@@ -139,6 +139,36 @@ The firmware (after `cd89c0c`, see its `current_architecture.md` "One network co
 
 **Measured** (`WiFiDeliveryTests.testFrameDeliveryUnderBluetoothLikeConditions`, fake device, 6 s per seed, 60 ms poll tick with a meter then a spectrum read, a SET every 100 ms, 2.5 % loss each way, 48 +/- 20 ms, 4 % spikes of 170 ms). Across three seeds the meter and spectrum rates rose from 4.1-5.3 frames/s to 6.2-7.9 frames/s, and the worst SET fell from 368-576 ms to 182-222 ms. The longest display gap stayed between 0.27 and 0.81 s in both: it is set by runs of lost datagrams, which no delivery rule can fill. The device itself was not measured.
 
+## Telemetry push
+
+*Last updated: 2026-12-07 (13-byte header with epoch)*
+
+**What.** Firmware with `RADIO.TELEMETRY` (wire format: firmware `current_architecture.md`, "Telemetry push") sends the holder one datagram per refresh carrying the replies of eight display GETs: MEAS.LEVELS, RTA_BANDS per channel, RTA_STATUS, DYN.LIMITER_METERS, FX.SUBHARM_METER, FX.UPMIX_STATUS, SYS.SYSTEM_STATUS and MEAS.SIGGEN_STATUS. `WiFiTelemetry` (one per `WiFiDeviceLink`) subscribes and keeps the latest copy of each section.
+
+**Routing.** The pollers are unchanged. `WiFiDeviceLink.executePoll` asks `WiFiTelemetry.serve` first: a covered (command, wValue) with a fresh pushed copy is answered from it, cut to wLength as the GET would be, and no datagram goes out. Anything else, and every covered read without a fresh copy, is polled as before. The section is the GET reply byte for byte, so `fetchStatus`, `SpectrumAnalyser.tick`, `pollLimiter`, `fetchSubharmMeter`, `fetchUpmixStatus`, `fetchSampleRate` and `fetchSiggenStatus` decode it with their own code. Remote Link sessions polling through this hub are served the same way.
+
+**What is subscribed.** Whatever the display reads. Each covered poll marks its key as wanted for three of its own periods, at least 1 s, so the subscription follows page changes, RTA channel changes and the analyser going off without any view knowing about it. Sections 3, 7 and 8 (polled every 0.3 s or slower) ride the slow mask with divider 4, 240 ms at the 60 ms interval. Nothing read for 1 s: interval 0 unsubscribes.
+
+**Idle analyser.** The firmware omits section 2 while the analyser is idle and never arms it from a push; only a polled RTA_BANDS GET arms it. A refresh that carries section 3 but no section 2 (with its matching part 0, when split) therefore drops the cached bands, so the view's next band read goes out as a GET and arms the analyser exactly as the polled path always has. When the view lets go it stops reading bands before sending RTA_STOP, so nothing re-arms it. Console no longer drops section 2 ahead of an RTA_STOP: pushes cannot arm the analyser, and the device leaves section 2 out after the STOP anyway.
+
+**Rules.**
+
+| Rule | Value |
+|---|---|
+| Interval | 60 ms (`WiFiTuning.telemetryInterval`), the view model's meter tick |
+| Support | the RADIO page of SYS.PAGE_COMMANDS, read once per link generation; a SET answered unknown, direction, address or blocked also ends it for that generation |
+| Subscribe | when holding control and something covered is read; again after every claim the engine sees (connect, take, reclaim, a HELLO after silence) |
+| Keepalive | the same SET every 3 s, which also repairs a subscription the device dropped unseen |
+| Stall | no push for 1 s: covered reads poll again, and the SET is retried after 0.5, 1, 2, 4, 8, 15, then 30 s; a push resets the backoff |
+| Serve | only while holding control and pushes are arriving; a copy older than 1 s (1.24 s for slow sections) is polled instead |
+| Epoch | the u8 at header byte 12 names the subscription; it changes on every unsubscribed-to-subscribed step and wraps 255 to 0, so epochs are only compared for equality. After a subscribing SET everything is dropped until the reply; the first push after the reply supplies the epoch, and a GET of `RADIO.TELEMETRY` (epoch at byte 11, next seq at 12-13) after every subscribing SET, keepalive included, confirms or corrects it. A push of another epoch is dropped |
+| Order | within an epoch, a seq ahead of the last taken by less than half the u16 space is taken; anything else is a duplicate or late and dropped. Device time plays no part. A GET showing a next seq behind the last taken under the same epoch value (a reboot that landed on the same number) restarts ordering |
+| Two parts | each datagram is applied as it arrives; a lost part 1 leaves its sections to age out into polling |
+
+**Liveness.** A push counts as hearing from the device, so meters served by pushes keep the link online. Holder lapse still needs requests: the SET keepalive and the HELLO keepalive provide them.
+
+**Tests.** `WiFiTelemetryWireTests` (5) and `WiFiTelemetryTests` (22) against `WiFiFakeDevice`, which emulates the firmware's schedule, split, slow divider, epoch, idle-analyser omission and holder-change end. They cover an epoch wrap with a late datagram of the previous epoch, and silent reboots landing on the same and on another epoch value.
+
 ## Capabilities and wired-only commands over Wi-Fi
 
 *Last updated: 2026-12-07*

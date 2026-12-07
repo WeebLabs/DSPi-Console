@@ -74,7 +74,7 @@ final class WiFiFakeDevice {
     var inUseAnswers: Int { locked { _inUse } }
     var noticesSent: Int { locked { _noticesSent } }
     /// A reboot: no holder, no sessions.
-    func reboot() { locked { _peer = nil; _peerUntil = .distantPast; holderClean() } }
+    func reboot() { locked { _peer = nil; _peerUntil = .distantPast; holderClean(); _epoch = 0; _rtaRunning = false } }
 
     func receptions(seq: UInt16) -> Int { locked { _received.filter { $0.request.seq == seq }.count } }
     func executions(seq: UInt16) -> Int { locked { _executed.filter { $0 == seq }.count } }
@@ -114,6 +114,47 @@ final class WiFiFakeDevice {
     /// instead of running them; dedupe still applies, as on the device.
     func forceStatus(_ status: UInt8, count: Int = 1, where match: @escaping (Received) -> Bool) {
         locked { _forced.append(Rule(remaining: count, match: match, status: status)) }
+    }
+
+    // Telemetry push (firmware ctrl_wire.c telem_poll), off unless `telemetrySupported`.
+    /// RADIO.TELEMETRY is built: listed in SYS.PAGE_COMMANDS and its SET runs.
+    var telemetrySupported: Bool { get { locked { _telemSupported } } set { locked { _telemSupported = newValue } } }
+    /// Stop sending pushes while staying subscribed, as a radio that went quiet.
+    var telemetryPaused: Bool { get { locked { _telemPaused } } set { locked { _telemPaused = newValue } } }
+    /// Section bytes one datagram may carry; firmware 568 (580 less the 12 B header).
+    var telemetryMaxBody: Int { get { locked { _telemMaxBody } } set { locked { _telemMaxBody = newValue } } }
+    /// Lose every part 1 of 2.
+    var telemetryDropPart1: Bool { get { locked { _telemDropPart1 } } set { locked { _telemDropPart1 = newValue } } }
+    /// The SET payload in effect, nil while unsubscribed.
+    var telemetrySubscription: Data? { locked { _telem?.raw } }
+    /// Every RADIO.TELEMETRY SET payload that ran, in order.
+    var telemetrySets: [Data] { locked { _telemSets } }
+    /// Push datagrams put on the wire.
+    var telemetrySent: Int { locked { _telemSent } }
+    /// The device's subscription epoch (GET byte 11); set it to test the u8 wrap.
+    var telemetryEpoch: UInt8 { get { locked { _epoch } } set { locked { _epoch = newValue } } }
+    /// The analyser runs: armed by a RTA_BANDS GET or RTA_START, idled by RTA_STOP.
+    /// Pushes leave section 2 out while it is idle and never arm it.
+    var analyserRunning: Bool { get { locked { _rtaRunning } } set { locked { _rtaRunning = newValue } } }
+    /// GETs of `cmd` that reached the dispatcher.
+    func gets(of cmd: VendorCommand, value: UInt16? = nil) -> Int {
+        locked { _received.filter { $0.request.type == .get && $0.command == cmd && (value == nil || $0.request.wValue == value) }.count }
+    }
+
+    /// One crafted datagram to the holder, bypassing the schedule.
+    @discardableResult
+    func sendTelemetry(_ t: WiFiWire.Telemetry) -> Bool {
+        let peer: sockaddr_in? = locked { peerValid(Date()) ? _peer : nil }
+        guard var to = peer else { return false }
+        return sendRaw(t.encode(), to: &to)
+    }
+
+    /// Device time for pushes, µs since the fake started, wrapping like time_us_32().
+    var deviceTimeUs: UInt32 { UInt32(truncatingIfNeeded: Int64(Date().timeIntervalSince(started) * 1_000_000)) }
+
+    /// The reply a GET of a telemetry command gets, which is also its section.
+    func telemetryReply(_ cmd: VendorCommand, value: UInt16) -> Data? {
+        locked { runGet(cmd, wValue: value, want: WiFiTuning.chunkSize).1 }
     }
 
     /// Send one notification packet to the registered peer.  False when there is none.
@@ -178,6 +219,25 @@ final class WiFiFakeDevice {
     private var _takeovers = 0, _releases = 0, _inUse = 0, _noticesSent = 0
     /// Owed after a takeover: (address of the displaced holder, the new holder's name).
     private var _noticeOwed: (to: sockaddr_in, name: String)?
+    private struct Telem {
+        var raw: Data
+        var intervalMs: UInt16, mask: UInt16, rta: UInt16, slow: UInt16, div: UInt8
+        var seq: UInt16 = 0
+        var slowN: UInt8 = 0
+    }
+    private var _telemSupported = false
+    private var _telemPaused = false
+    private var _telemMaxBody = 568
+    private var _telemDropPart1 = false
+    private var _telem: Telem?
+    private var _telemSets: [Data] = []
+    private var _telemSent = 0
+    private var _epoch: UInt8 = 0
+    private var _rtaRunning = false
+    private var _tick: UInt8 = 0
+    private var telemTimer: DispatchSourceTimer?
+    private let telemQueue = DispatchQueue(label: "wifi.fake.telemetry")
+    private let started = Date()
 
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock(); defer { lock.unlock() }
@@ -216,6 +276,7 @@ final class WiFiFakeDevice {
     func stop() {
         let wasRunning: Bool = locked { defer { running = false }; return running }
         guard wasRunning else { return }
+        telemQueue.sync { telemTimer?.cancel(); telemTimer = nil }
         while thread?.isFinished == false { usleep(10_000) }
         close(fd)
     }
@@ -341,6 +402,7 @@ final class WiFiFakeDevice {
             if let rule = takeRule(&_forced, rx) { return status(rule.status) }
             var want = Int(q.wLength)
             if want == 0 || want > WiFiTuning.chunkSize { want = WiFiTuning.chunkSize }
+            if rx.command == VC.MEAS.RTA_BANDS { _rtaRunning = true }
             let (st, data) = runGet(rx.command, wValue: q.wValue, want: want)
             return WiFiWire.Reply(type: .get, seq: q.seq, status: st, payload: st == 0 ? data.prefix(want) : Data())
         }
@@ -357,6 +419,7 @@ final class WiFiFakeDevice {
     // MARK: Holder (ctrl_wire.c hello_bye, holder_claim, holder_clean)
 
     private func holderClean() {
+        _telem = nil   // a holder change ends the subscription
         ded = nil
         getSessionOpen = false
         setImage = Data()
@@ -420,9 +483,120 @@ final class WiFiFakeDevice {
             return (0, d)
         case VC.STORE.ALL_PARAMS_CHUNK:
             return chunkGet(offset: Int(wValue), want: want)
+        case VC.RADIO.TELEMETRY where _telemSupported:
+            var d = [UInt8](repeating: 0, count: 24)
+            d[0] = _telem == nil ? 0 : 1
+            if let t = _telem { d[2] = UInt8(t.intervalMs & 0xFF); d[3] = UInt8(t.intervalMs >> 8); d[12] = UInt8(t.seq & 0xFF); d[13] = UInt8(t.seq >> 8) }
+            d[11] = _epoch
+            return (0, Data(d))
+        case VC.SYS.PAGE_COMMANDS where wValue == UInt16(VC.RADIO.TELEMETRY.page) && _telemSupported:
+            var map = [UInt8](repeating: 0, count: 64)
+            let n = Int(VC.RADIO.TELEMETRY.number)
+            map[n >> 3] |= 1 << (n & 7)
+            map[32 + (n >> 3)] |= 1 << (n & 7)
+            return (0, Data(map))
         default:
+            if _telemSupported, let d = telemetryGet(cmd, wValue: wValue) { return (0, d.prefix(want)) }
             return (0, Data(count: want))
         }
+    }
+
+    /// RP2350-sized replies whose bytes move with `_tick`, so a stale copy shows.
+    private func telemetryGet(_ cmd: VendorCommand, wValue: UInt16) -> Data? {
+        let size: Int
+        switch cmd {
+        case VC.MEAS.LEVELS: size = 39
+        case VC.MEAS.RTA_BANDS:
+            guard wValue < 16 else { return nil }
+            var f = [UInt8](repeating: _tick, count: 82)
+            f[0] = UInt8(RTA_CFG_VERSION); f[1] = UInt8(wValue); f[2] = _tick; f[3] = 10; f[4] = 5; f[5] = 0
+            return Data(f)
+        case VC.MEAS.RTA_STATUS: size = 24
+        case VC.DYN.LIMITER_METERS, VC.FX.SUBHARM_METER, VC.SYS.SYSTEM_STATUS, VC.MEAS.SIGGEN_STATUS: size = 16
+        case VC.FX.UPMIX_STATUS: size = 32
+        default: return nil
+        }
+        return Data((0..<size).map { UInt8(truncatingIfNeeded: Int(_tick) &+ $0 &* 3 &+ Int(cmd.number)) })
+    }
+
+    /// ctrl_wire_telem_set, under the lock.
+    private func telemetrySet(_ p: Data) -> UInt8 {
+        guard _telemSupported else { return LinkStatus.vcUnknown.rawValue }
+        guard p.count == 10 else { return LinkStatus.vcLength.rawValue }
+        let b = [UInt8](p)
+        func u16(_ i: Int) -> UInt16 { UInt16(b[i]) | UInt16(b[i + 1]) << 8 }
+        var ms = u16(0)
+        let mask = u16(2), slow = u16(6)
+        if ms == 0 { _telem = nil; _telemSets.append(p); return 0 }
+        let valid: UInt16 = 0x1FE
+        if mask == 0 || mask & ~valid != 0 || slow & ~valid != 0 { return LinkStatus.vcValue.rawValue }
+        guard _peer != nil else { return LinkStatus.vcState.rawValue }
+        ms = max(33, min(5000, ms))
+        _telemSets.append(p)
+        let restart = _telem == nil || _telem?.intervalMs != ms
+        if _telem == nil { _epoch &+= 1 }
+        var t = _telem ?? Telem(raw: p, intervalMs: ms, mask: mask, rta: 0, slow: 0, div: 1)
+        t.raw = p; t.intervalMs = ms; t.mask = mask; t.rta = u16(4); t.slow = slow; t.div = b[8] == 0 ? 1 : b[8]
+        if t.slowN >= t.div { t.slowN = 0 }
+        _telem = t
+        if restart { scheduleTelemetry(intervalMs: ms) }
+        return 0
+    }
+
+    private func scheduleTelemetry(intervalMs: UInt16) {
+        telemQueue.async { [weak self] in
+            guard let self, self.locked({ self.running }) else { return }
+            let t = DispatchSource.makeTimerSource(queue: self.telemQueue)
+            t.schedule(deadline: .now(), repeating: Double(intervalMs) / 1000)
+            t.setEventHandler { [weak self] in self?.pushRefresh() }
+            self.telemTimer?.cancel()
+            self.telemTimer = t
+            t.resume()
+        }
+    }
+
+    /// One refresh: sections in firmware order, split at `telemetryMaxBody`, never a third part.
+    private func pushRefresh() {
+        let out: (sockaddr_in, [Data])? = locked {
+            guard var t = _telem, !_telemPaused, peerValid(Date()), let peer = _peer else { return nil }
+            _tick &+= 1
+            let slowNow = t.slowN == 0
+            t.slowN = slowNow ? t.div - 1 : t.slowN - 1
+            var items: [(UInt8, UInt16)] = []
+            if t.mask & 2 != 0 { items.append((1, 0)) }
+            if t.mask & 4 != 0 { for ch in 0..<16 where t.rta & (1 << ch) != 0 { items.append((2, UInt16(ch))) } }
+            for sec in UInt8(3)...8 where t.mask & (1 << sec) != 0 { items.append((sec, 0)) }
+            items = items.filter { (slowNow || t.slow & (1 << $0.0) == 0) && ($0.0 != 2 || _rtaRunning) }
+            var parts: [[WiFiWire.Telemetry.Section]] = [[]]
+            var used = 0
+            for (sec, wv) in items {
+                guard let cmd = WiFiTelemetry.commandOf[sec] else { continue }
+                let (st, payload) = runGet(cmd, wValue: wv, want: WiFiTuning.chunkSize)
+                guard st == 0 else { continue }
+                if used + 3 + payload.count > _telemMaxBody {
+                    guard parts.count == 1 else { break }
+                    parts.append([])
+                    used = 0
+                }
+                parts[parts.count - 1].append(WiFiWire.Telemetry.Section(id: sec, payload: payload))
+                used += 3 + payload.count
+            }
+            let time = deviceTimeUs
+            var datagrams: [Data] = []
+            for (i, sections) in parts.enumerated() {
+                let d = WiFiWire.Telemetry(seq: t.seq, deviceTimeUs: time &+ UInt32(i * 100), part: UInt8(i),
+                                           partCount: UInt8(parts.count), epoch: _epoch, sections: sections).encode()
+                t.seq &+= 1
+                if i == 1 && _telemDropPart1 { continue }
+                datagrams.append(d)
+            }
+            _telem = t
+            _telemSent += datagrams.count
+            return (peer, datagrams)
+        }
+        guard let out else { return }
+        var to = out.0
+        for d in out.1 { _ = sendRaw(d, to: &to) }
     }
 
     /// The session opens at offset 0 and closes once its final chunk is served.
@@ -438,6 +612,9 @@ final class WiFiFakeDevice {
 
     private func runSet(_ cmd: VendorCommand, wValue: UInt16, payload: Data) -> UInt8 {
         if let h = _setHandler, let st = h(cmd, wValue, payload) { return st }
+        if cmd == VC.RADIO.TELEMETRY { return telemetrySet(payload) }
+        if cmd == VC.MEAS.RTA_START { _rtaRunning = true }
+        if cmd == VC.MEAS.RTA_STOP { _rtaRunning = false }
         guard cmd == VC.STORE.ALL_PARAMS_CHUNK else { return 0 }
         let offset = Int(wValue)
         if offset == 0 { setImage = Data() }

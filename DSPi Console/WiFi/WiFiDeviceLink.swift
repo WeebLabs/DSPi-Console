@@ -27,6 +27,10 @@ final class WiFiDeviceLink: WiFiDevicePath {
     let serial: String
     let engine: UDPControlLink
     var tuning: UDPControlTuning { engine.tuning }
+    /// Push subscription and the cache that answers covered display polls.
+    private(set) lazy var telemetry = WiFiTelemetry(engine: engine, tuning: engine.tuning) { [weak self] in
+        self?.generation ?? 0
+    }
 
     private let lock = NSLock()
     private var cachedInfo: HubDeviceInfo
@@ -51,6 +55,10 @@ final class WiFiDeviceLink: WiFiDevicePath {
             let handler: ((LinkNotification) -> Void)? = self.locked { self.wants ? self.notificationHandler : nil }
             handler?(LinkNotification(packet: packet, origin: 0, receivedAt: Date()))
         }
+        // Built here, before any queue can reach it: a lazy var is not thread safe.
+        let telemetry = self.telemetry
+        engine.onTelemetry = { [weak telemetry] in telemetry?.receive($0) }
+        engine.onClaim = { [weak telemetry] in telemetry?.claimed() }
     }
 
     deinit {
@@ -112,6 +120,7 @@ final class WiFiDeviceLink: WiFiDevicePath {
     func release(wait: TimeInterval) {
         locked { stopped = true; started = false; keepaliveOutstanding = false }
         updateKeepalive()
+        telemetry.reset()
         engine.stop(releaseWait: wait)
     }
 
@@ -121,6 +130,7 @@ final class WiFiDeviceLink: WiFiDevicePath {
     /// Take a new token after re-adoption; clears a token refusal.
     func reset(token: Data) {
         locked { identified = false; generationValue &+= 1 }
+        telemetry.reset()
         engine.reset(token: token)
     }
 
@@ -191,12 +201,17 @@ final class WiFiDeviceLink: WiFiDevicePath {
 
     // MARK: Execute
 
-    /// A display poll: one datagram on the disposable lane, TIMEOUT when the
-    /// reply is late or lost.  Anything that is not a plain GET runs reliably.
+    /// A display poll: answered from the latest telemetry push when one covers
+    /// it, else one datagram on the disposable lane, TIMEOUT when the reply is
+    /// late or lost.  Anything that is not a plain GET runs reliably.
     func executePoll(_ request: LinkCmdRequest) -> LinkCmdResponse {
         let command = VendorCommand((request.wIndex & 0xFF00) | UInt16(request.bRequest))
         guard request.direction == .get, !WiFiWire.isRefusedOverWiFi(command, isSet: false),
               command != VC.STORE.ALL_PARAMS, command != VC.STORE.ALL_PARAMS_CHUNK else { return execute(request) }
+        if !locked({ stopped }),
+           let pushed = telemetry.serve(command, value: request.wValue, length: request.wLength) {
+            return LinkCmdResponse(tag: request.tag, status: .ok, payload: pushed)
+        }
         return answer(request, roundTrip(.get, bRequest: request.bRequest, wValue: request.wValue,
                                          wIndex: request.wIndex, wLength: request.wLength,
                                          payload: Data(), delivery: .disposable))

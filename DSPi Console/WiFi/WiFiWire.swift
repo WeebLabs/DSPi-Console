@@ -48,6 +48,15 @@ enum WiFiTuning {
     /// kept audio clean through a 200 req/s soak; 50 leaves a 4x margin for the
     /// UI's own reads and a radio shared with Bluetooth.
     static let maxPollRequestsPerSecond: Double = 50
+    /// Telemetry push period: the view model's meter timer, so a push serves each tick.
+    static let telemetryInterval: TimeInterval = 0.06
+    /// Slow sections (status reads polled at 0.3 s or slower) ride every 4th push, 240 ms.
+    static let telemetrySlowDivider: UInt8 = 4
+    /// No push for this long while subscribed: poll again and resubscribe after a backoff.
+    static let telemetryStallAfter: TimeInterval = 1.0
+    /// The SET is re-sent this often: a keepalive, and a repair if the device dropped us unseen.
+    static let telemetryKeepalive: TimeInterval = 3
+    static let telemetryRetryBackoff: [TimeInterval] = [0.5, 1, 2, 4, 8, 15, 30]
 }
 
 /// GETs that only feed a live display: meters, analyser frames, status
@@ -83,6 +92,10 @@ enum WiFiWire {
     }
     /// The control-taken notice, sent once to a holder another client displaced.
     static let controlTakenType: UInt8 = 0x41
+    /// A telemetry push to the subscribed holder (firmware "Telemetry push").
+    static let telemetryType: UInt8 = 0x42
+    static let telemetryHeaderSize = 13
+    static let telemetrySectionHeaderSize = 3
     static let replyBit: UInt8 = 0x80
 
     /// Firmware statuses that exist only on this transport.  The hub consumes
@@ -159,12 +172,75 @@ enum WiFiWire {
         case notification(Data)
         /// Another client took control; the new holder's name, empty when anonymous.
         case controlTaken(String)
+        case telemetry(Telemetry)
     }
 
-    /// nil for anything that is not a well-formed reply or notification.
+    /// One telemetry datagram.  Each section's payload is byte for byte the
+    /// reply of the GET it replaces.
+    struct Telemetry: Equatable {
+        struct Section: Equatable {
+            var id: UInt8
+            var payload: Data
+        }
+        var seq: UInt16
+        /// Device `time_us_32()` when the sections began to be read; wraps.  Not used
+        /// for ordering: within an epoch the sequence alone is enough.
+        var deviceTimeUs: UInt32
+        var part: UInt8
+        var partCount: UInt8
+        /// +1 each time a subscription starts from unsubscribed, wrapping; seq restarts with it.
+        var epoch: UInt8
+        var sections: [Section]
+
+        func encode() -> Data {
+            var body = Data()
+            for s in sections {
+                body.append(s.id)
+                body.appendLE(UInt16(s.payload.count))
+                body.append(s.payload)
+            }
+            var d = Data([WiFiWire.sync, WiFiWire.telemetryType])
+            d.appendLE(seq)
+            d.appendLE(UInt16(body.count))
+            d.appendLE32(deviceTimeUs)
+            d.append(part)
+            d.append(partCount)
+            d.append(epoch)
+            d.append(body)
+            return d
+        }
+
+        /// Strict: the body length must match the datagram, every section must
+        /// fit exactly, and the part fields must be 0 of 1, or 0 or 1 of 2.
+        static func decode(_ b: [UInt8]) -> Telemetry? {
+            let h = WiFiWire.telemetryHeaderSize
+            guard b.count >= h, b[0] == WiFiWire.sync, b[1] == WiFiWire.telemetryType,
+                  Int(le16(b, 4)) == b.count - h else { return nil }
+            let part = b[10], count = b[11]
+            guard (1...2).contains(count), part < count else { return nil }
+            var sections: [Section] = []
+            var i = h
+            while i < b.count {
+                guard b.count - i >= WiFiWire.telemetrySectionHeaderSize else { return nil }
+                let n = Int(le16(b, i + 1))
+                let start = i + WiFiWire.telemetrySectionHeaderSize
+                guard b.count - start >= n else { return nil }
+                sections.append(Section(id: b[i], payload: Data(b[start..<(start + n)])))
+                i = start + n
+            }
+            let time = UInt32(b[6]) | UInt32(b[7]) << 8 | UInt32(b[8]) << 16 | UInt32(b[9]) << 24
+            return Telemetry(seq: le16(b, 2), deviceTimeUs: time, part: part, partCount: count, epoch: b[12],
+                             sections: sections)
+        }
+    }
+
+    /// nil for anything that is not a well-formed reply, notification or push.
     static func decode(_ d: Data) -> Datagram? {
         let b = [UInt8](d)
         guard b.count >= 2, b[0] == sync else { return nil }
+        if b[1] == telemetryType {
+            return Telemetry.decode(b).map { .telemetry($0) }
+        }
         if b[1] == controlTakenType {
             guard b.count >= notifyHeaderSize else { return nil }
             let n = min(Int(le16(b, 4)), b.count - notifyHeaderSize)
@@ -457,5 +533,10 @@ fileprivate extension Data {
     mutating func appendLE(_ v: UInt16) {
         append(UInt8(truncatingIfNeeded: v))
         append(UInt8(truncatingIfNeeded: v >> 8))
+    }
+
+    mutating func appendLE32(_ v: UInt32) {
+        appendLE(UInt16(truncatingIfNeeded: v))
+        appendLE(UInt16(truncatingIfNeeded: v >> 16))
     }
 }

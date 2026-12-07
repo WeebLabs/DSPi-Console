@@ -198,11 +198,20 @@ final class WiFiTransportTests: XCTestCase {
 
     func testWiredOnlyAndUsbOnlyCommandsAreRefusedLocally() throws {
         let (fake, link) = try setup()
-        XCTAssertEqual(link.execute(set(VC.OUTPUT.PIN, Data([5]))).status, .vcBlocked)
+        XCTAssertEqual(link.execute(set(VC.INPUT.SPDIF_RX_PIN, value: 0, Data([5]))).status, .vcBlocked)
         XCTAssertEqual(link.execute(get(VC.MEAS.RTA_BANDS_ALL, length: 256)).status, .vcBlocked)
         Thread.sleep(forTimeInterval: 0.05)
         XCTAssertEqual(link.engine.datagramsSent, 0)
         XCTAssertEqual(fake.requestCount, 0)
+    }
+
+    /// Firmware 0ae2558 allows the output pin SETs over Wi-Fi: they reach the device.
+    func testOutputPinSetsGoToTheDevice() throws {
+        let (fake, link) = try setup()
+        XCTAssertEqual(link.execute(set(VC.OUTPUT.PIN, Data([5]))).status, .ok)
+        XCTAssertEqual(link.execute(set(VC.OUTPUT.PIN_R, Data([6]))).status, .ok)
+        XCTAssertTrue(fake.received.contains { $0.request.type == .set && $0.command == VC.OUTPUT.PIN })
+        XCTAssertTrue(fake.received.contains { $0.request.type == .set && $0.command == VC.OUTPUT.PIN_R })
     }
 
     // MARK: Bulk

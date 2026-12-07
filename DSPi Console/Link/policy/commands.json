@@ -266,6 +266,7 @@
     {"id": 3396, "name": "RADIO.AIRPLAY_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3397, "name": "RADIO.AIRPLAY_STREAM", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
     {"id": 3398, "name": "RADIO.CTRL_HOLDER", "classes": {"get": "read"}, "note": "radio builds only"},
+    {"id": 3399, "name": "RADIO.TELEMETRY", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; the SET subscribes the UDP holder and is refused on every other transport"},
     {"id": 3408, "name": "RADIO.BT_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3412, "name": "RADIO.BT_AUDIO_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3413, "name": "RADIO.BT_CONFIG", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},

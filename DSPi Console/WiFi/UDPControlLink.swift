@@ -31,6 +31,15 @@ struct UDPControlTuning {
     /// Pause and window for a bulk chunk the device answered busy.
     var busyRetryDelay: TimeInterval = 0.05
     var busyRetryWindow: TimeInterval = 3
+    /// Telemetry push (WiFiTelemetry).  `telemetryEnabled` false keeps every display read a poll.
+    var telemetryEnabled = true
+    var telemetryInterval: TimeInterval = WiFiTuning.telemetryInterval
+    var telemetrySlowDivider: UInt8 = WiFiTuning.telemetrySlowDivider
+    var telemetryStallAfter: TimeInterval = WiFiTuning.telemetryStallAfter
+    var telemetryKeepalive: TimeInterval = WiFiTuning.telemetryKeepalive
+    var telemetryRetryBackoff: [TimeInterval] = WiFiTuning.telemetryRetryBackoff
+    /// How often the subscription is compared with what the display reads.
+    var telemetryEvaluateInterval: TimeInterval = 0.25
 }
 
 /// How a request is delivered over Wi-Fi.
@@ -62,6 +71,19 @@ final class UDPControlLink {
         set { locked { notificationHandler = newValue } }
     }
 
+    /// Telemetry pushes, on the engine's queue, only while this Mac holds control.
+    var onTelemetry: ((WiFiWire.Telemetry) -> Void)? {
+        get { locked { telemetryHandler } }
+        set { locked { telemetryHandler = newValue } }
+    }
+
+    /// A HELLO that may have changed the holder was answered OK (connect, reclaim,
+    /// take, or one after a silence).  The device then has no subscription for us.
+    var onClaim: (() -> Void)? {
+        get { locked { claimHandler } }
+        set { locked { claimHandler = newValue } }
+    }
+
     var liveness: WiFiLiveness { livenessSubject.value }
     var livenessPublisher: AnyPublisher<WiFiLiveness, Never> { livenessSubject.removeDuplicates().eraseToAnyPublisher() }
     var accessProblem: WiFiAccessProblem? { accessSubject.value }
@@ -87,6 +109,8 @@ final class UDPControlLink {
         /// A HELLO the engine put ahead of a request; its failure fails that request.
         var guardHello = false
         var delivery: UDPDelivery = .reliable
+        /// A HELLO sent when the device may not count us as holder (see `onClaim`).
+        var claims = false
     }
 
     private struct InFlight {
@@ -127,6 +151,11 @@ final class UDPControlLink {
     private var startedAt = Date()
     private var sentCount = 0
     private var notificationHandler: ((Data) -> Void)?
+    private var telemetryHandler: ((WiFiWire.Telemetry) -> Void)?
+    private var claimHandler: (() -> Void)?
+    /// Pushes prove the device alive for liveness, but are not replies: the
+    /// device lapses a holder that sends no requests, so `needsHello` ignores them.
+    private var lastPush: Date?
     private let livenessSubject = CurrentValueSubject<WiFiLiveness, Never>(.idle)
     private let accessSubject = CurrentValueSubject<WiFiAccessProblem?, Never>(nil)
 
@@ -167,7 +196,7 @@ final class UDPControlLink {
     func start() -> Bool {
         onQueue {
             guard !running else { return false }
-            locked { running = true; lastReply = nil }
+            locked { running = true; lastReply = nil; lastPush = nil }
             startedAt = Date()
             openConnection()
             startLivenessTimer()
@@ -324,6 +353,9 @@ final class UDPControlLink {
             queue.insert(guardHello(), at: 0)
         }
         var p = queue.removeFirst()
+        if p.type == .hello {
+            p.claims = needsHello || takeNext || !locked({ holding })
+        }
         if p.type == .hello, let identity {
             p.payload = WiFiWire.helloPayload(clientID: identity.clientID, name: identity.name, take: takeNext)
             p.wLength = UInt16(p.payload.count)
@@ -457,6 +489,10 @@ final class UDPControlLink {
         case .notification(let packet):
             guard packet.first == 0x02 else { return }
             locked { notificationHandler }?(packet)
+        case .telemetry(let t):
+            guard locked({ holding }), accessProblem == nil else { return }
+            locked { lastPush = Date() }
+            locked { telemetryHandler }?(t)
         case .controlTaken(let name):
             // A notice racing this Mac's own take is from before it.
             let taking = inFlight.map { $0.pending.type == .hello && takeNext } ?? false
@@ -495,6 +531,7 @@ final class UDPControlLink {
                     takeNext = false
                     everHeld = true
                     locked { holding = true }
+                    if f.pending.claims { locked { claimHandler }?() }
                 }
                 evaluateLiveness()
             }
@@ -522,7 +559,8 @@ final class UDPControlLink {
         }
         let now = Date()
         let next: WiFiLiveness
-        if let last = locked({ lastReply }) {
+        let heard = locked { [lastReply, lastPush].compactMap { $0 }.max() }
+        if let last = heard {
             let age = now.timeIntervalSince(last)
             next = age < tuning.degradedAfter ? .online : age < tuning.offlineAfter ? .degraded : .offline
         } else {
