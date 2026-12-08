@@ -76,7 +76,12 @@ class AppState: ObservableObject {
     /// change made on either shows on the other.
     lazy var wifiAdoption = WiFiAdoption(transport: transport, isLocalUSB: WirelessSettingsTab.isLocalUSB)
     lazy var wirelessSwitches: WirelessSwitches = {
-        let switches = WirelessSwitches(transport: transport, canWrite: WirelessSettingsTab.isLocalUSB)
+        // Auto switch predates control surface caps v23 (the Bluetooth triggers); the
+        // firmware version cannot tell them apart, since both shipped inside 1.1.7 beta 3.
+        let switches = WirelessSwitches(transport: transport, canWrite: WirelessSettingsTab.isLocalUSB,
+                                        autoSwitchFirmware: { [weak self] in
+                                            (self?.viewModel.csCaps.capsVersion ?? 0) >= 23
+                                        })
         switches.follow(wifiAdoption)
         // The source picker offers Bluetooth only while its stored switch is on.
         bluetoothSourceSync = switches.$bluetooth.compactMap { $0?.sink }
@@ -4429,9 +4434,8 @@ struct ControlSurfacesSettingsTab: View {
     /// Nouns a macro step can drive: those accepting at least one step action.
     private func macroStepNouns() -> [Int] {
         let mask = CS_MACRO_STEP_ACTIONS.reduce(UInt16(0)) { $0 | CS_ACT_BIT($1) }
-        return (0..<vm.csNounDescs.count).filter { n in
-            n != CS_NOUN_MACRO && n != CS_NOUN_PAGE_VALUE
-                && (vm.csNounDescs[n].actions & mask) != 0
+        return CsCatalog.bindableNouns(vm.csNounDescs, actions: mask).filter {
+            $0 != CS_NOUN_MACRO && $0 != CS_NOUN_PAGE_VALUE
         }
     }
 
@@ -4781,7 +4785,9 @@ struct ControlSurfacesSettingsTab: View {
         case CS_ACT_TOGGLE:  verb = "toggle \(noun)\(target)"
         case CS_ACT_INC:     verb = "raise \(noun)\(target)"
         case CS_ACT_DEC:     verb = "lower \(noun)\(target)"
-        case CS_ACT_TRIGGER: verb = noun.lowercased()
+        case CS_ACT_TRIGGER:
+            verb = CsCatalog.btTransportCommand(Int(step.noun)).map { "send \($0) to the Bluetooth device" }
+                ?? noun.lowercased()
         default:             verb = noun
         }
         return wait.isEmpty ? verb.prefix(1).uppercased() + verb.dropFirst() : wait + verb
@@ -5118,7 +5124,7 @@ struct ControlSurfacesSettingsTab: View {
     /// One selectable function inside the Controls menu, check-marked when it's
     /// the slot's current noun.
     private func nounMenuItem(_ slot: Int, _ noun: Int, type: Int, current: Int,
-                              in cat: NounCategory?) -> some View {
+                              in cat: CsNounCategory?) -> some View {
         let label = nounMenuLabel(noun, forType: type, in: cat)
         return Button { nounBinding(slot).wrappedValue = noun } label: {
             if noun == current {
@@ -6188,7 +6194,7 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     @ViewBuilder
-    private func irNounMenuItem(_ sub: Int, _ noun: Int, current: Int, in cat: NounCategory?) -> some View {
+    private func irNounMenuItem(_ sub: Int, _ noun: Int, current: Int, in cat: CsNounCategory?) -> some View {
         let label = nounMenuLabel(noun, forType: CS_TYPE_IR, in: cat)
         return Button { setIrNoun(sub, noun) } label: {
             if noun == current {
@@ -6628,110 +6634,18 @@ struct ControlSurfacesSettingsTab: View {
     /// Nouns a given component type can drive (non-empty action intersection).
     private func validNouns(forType type: Int) -> [Int] {
         guard let td = typeDesc(type) else { return [] }
-        return (0..<vm.csNounDescs.count).filter { n in
-            (vm.csNounDescs[n].actions & td.actions) != 0
-        }
+        return CsCatalog.bindableNouns(vm.csNounDescs, actions: td.actions)
     }
 
-    /// One submenu of the Controls picker.
-    private struct NounCategory {
-        let name: String
-        let nouns: [Int]
-        /// Name prefixes dropped from an item shown inside this submenu: the
-        /// submenu title already says it ("Crossfeed > Preset", not
-        /// "Crossfeed > Crossfeed Preset").
-        var strip: [String] = []
-        /// The family's on/off noun.  Its full name is just the family name, so
-        /// inside the submenu it reads "Enable/Disable" instead.
-        var enableNoun: Int? = nil
-    }
-
-    /// Display grouping for the Controls picker.  Ordered categories, each
-    /// listing the nouns it contains; the menu filters these to the ones a
-    /// given component type can actually drive.  A noun not named here (a future
-    /// firmware's addition) still appears, under "Other".
-    private static let nounCategories: [NounCategory] = [
-        NounCategory(name: "Volume & Mute",
-                     nouns: [CS_NOUN_USER_VOLUME, CS_NOUN_MASTER_VOLUME, CS_NOUN_USER_MUTE]),
-        NounCategory(name: "Loudness",
-                     nouns: [CS_NOUN_LOUDNESS, CS_NOUN_LOUDNESS_SPL, CS_NOUN_LOUDNESS_INTENSITY],
-                     strip: ["Loudness"], enableNoun: CS_NOUN_LOUDNESS),
-        NounCategory(name: "Crossfeed",
-                     nouns: [CS_NOUN_CROSSFEED, CS_NOUN_CROSSFEED_PRESET, CS_NOUN_CROSSFEED_ITD],
-                     strip: ["Crossfeed"], enableNoun: CS_NOUN_CROSSFEED),
-        NounCategory(name: "Volume Leveller",
-                     nouns: [CS_NOUN_LEVELLER, CS_NOUN_LEVELLER_AMOUNT,
-                             CS_NOUN_LEVELLER_SPEED, CS_NOUN_LEVELLER_LOOKAHEAD],
-                     strip: ["Leveller"], enableNoun: CS_NOUN_LEVELLER),
-        NounCategory(name: "Psychoacoustic Bass",
-                     nouns: [CS_NOUN_PSYBASS, CS_NOUN_PSYBASS_CUTOFF, CS_NOUN_PSYBASS_HARMONICS,
-                             CS_NOUN_PSYBASS_DRIVE, CS_NOUN_PSYBASS_CHARACTER,
-                             CS_NOUN_PSYBASS_ORIGINAL],
-                     strip: ["Psych Bass"], enableNoun: CS_NOUN_PSYBASS),
-        NounCategory(name: "Subharmonic Synth",
-                     nouns: [CS_NOUN_SUBHARM, CS_NOUN_SUBHARM_LOW, CS_NOUN_SUBHARM_HIGH,
-                             CS_NOUN_SUBHARM_TOP, CS_NOUN_SUBHARM_BOOST,
-                             CS_NOUN_SUBHARM_SELECT, CS_NOUN_SUBHARM_DEPTH,
-                             CS_NOUN_SUBHARM_HOLD, CS_NOUN_SUBHARM_CEILING,
-                             CS_NOUN_SUBHARM_LINK, CS_NOUN_SUBHARM_SOLO],
-                     strip: ["Subharm"], enableNoun: CS_NOUN_SUBHARM),
-        NounCategory(name: "Tube Modeller",
-                     nouns: [CS_NOUN_TUBE, CS_NOUN_TUBE_TYPE, CS_NOUN_TUBE_DRIVE, CS_NOUN_TUBE_MIX],
-                     strip: ["Tube"], enableNoun: CS_NOUN_TUBE),
-        NounCategory(name: "Upmixer",
-                     nouns: [CS_NOUN_UPMIX, CS_NOUN_UPMIX_CENTER_MODE, CS_NOUN_UPMIX_SURROUND_MODE,
-                             CS_NOUN_UPMIX_STRENGTH, CS_NOUN_UPMIX_WIDTH, CS_NOUN_UPMIX_PRESENCE],
-                     strip: ["Upmixer"], enableNoun: CS_NOUN_UPMIX),
-        NounCategory(name: "Output Limiter",
-                     nouns: [CS_NOUN_LIMITER, CS_NOUN_LIMITER_THRESHOLD, CS_NOUN_LIMITER_RELEASE,
-                             CS_NOUN_LIMITER_LINK, CS_NOUN_LIMITER_GR],
-                     strip: ["Limiter"], enableNoun: CS_NOUN_LIMITER),
-        NounCategory(name: "Device",
-                     nouns: [CS_NOUN_PRESET, CS_NOUN_PRESET_RELOAD, CS_NOUN_PRESET_SAVE, CS_NOUN_INPUT_SOURCE,
-                             CS_NOUN_LG_SYNC, CS_NOUN_OUTPUT_LATENCY]),
-        NounCategory(name: "Channels",
-                     nouns: [CS_NOUN_PREAMP, CS_NOUN_OUTPUT_GAIN, CS_NOUN_OUTPUT_MUTE,
-                             CS_NOUN_OUTPUT_ENABLE, CS_NOUN_OUTPUT_DELAY]),
-        NounCategory(name: "Filters",
-                     nouns: [CS_NOUN_EQ_BYPASS, CS_NOUN_FILTER_FREQ, CS_NOUN_FILTER_GAIN,
-                             CS_NOUN_FILTER_Q, CS_NOUN_FILTER_TYPE, CS_NOUN_FILTER_BYPASS],
-                     strip: ["Filter"]),
-        NounCategory(name: "Tools", nouns: [CS_NOUN_MACRO, CS_NOUN_SIGGEN,
-                                            CS_NOUN_DAC_MUTE_TEST, CS_NOUN_CLIP]),
-        NounCategory(name: "Display",
-                     nouns: [CS_NOUN_DISPLAY_PAGE, CS_NOUN_PAGE_VALUE, CS_NOUN_DISPLAY_EDIT],
-                     strip: ["Display"]),
-        NounCategory(name: "Auxiliary Outputs",
-                     nouns: [CS_NOUN_AUX, CS_NOUN_AUX_LEVEL],
-                     strip: ["Aux"], enableNoun: CS_NOUN_AUX),
-        NounCategory(name: "Status",
-                     nouns: [CS_NOUN_CPU_LOAD, CS_NOUN_CLIP_CH, CS_NOUN_LEVEL, CS_NOUN_INPUT_LEVEL_MAX,
-                             CS_NOUN_SPDIF_LOCK, CS_NOUN_SAMPLE_RATE,
-                             CS_NOUN_USB_STREAMING, CS_NOUN_ADAT_ACTIVE, CS_NOUN_LG_PRESENT,
-                             CS_NOUN_LG_MUTED]),
-    ]
-
-    /// The valid nouns for `type`, bucketed into the display categories above
+    /// The valid nouns for `type`, bucketed into `CsCatalog.categories`
     /// (empty categories dropped, unknown nouns collected under "Other").  Each
     /// group keeps its category so the menu can shorten its item labels.
-    private func nounGroups(forType type: Int) -> [(cat: NounCategory, nouns: [Int])] {
+    private func nounGroups(forType type: Int) -> [(cat: CsNounCategory, nouns: [Int])] {
         nounGroups(of: validNouns(forType: type))
     }
 
-    /// `valid` bucketed into the categories, as for `nounGroups(forType:)`.
-    private func nounGroups(of valid: [Int]) -> [(cat: NounCategory, nouns: [Int])] {
-        let validSet = Set(valid)
-        var used = Set<Int>()
-        var groups: [(cat: NounCategory, nouns: [Int])] = []
-        for cat in Self.nounCategories {
-            let ns = cat.nouns.filter { validSet.contains($0) }
-            guard !ns.isEmpty else { continue }
-            ns.forEach { used.insert($0) }
-            groups.append((cat, ns))
-        }
-        let others = valid.filter { !used.contains($0) }
-        if !others.isEmpty { groups.append((NounCategory(name: "Other", nouns: others), others)) }
-        return groups
+    private func nounGroups(of valid: [Int]) -> [(cat: CsNounCategory, nouns: [Int])] {
+        CsCatalog.groups(of: valid)
     }
 
     /// Legal actions for a (type, noun) pair = AND of their two action masks.
@@ -7079,6 +6993,25 @@ struct ControlSurfacesSettingsTab: View {
                             detail: "Horizontal placement of the current page's value.",
                             icon: "number", keyPath: \.valueAlign)
         }
+
+        if vm.csDisplayScrollSupported {
+            settingRow(title: "Text Scroll Speed",
+                       detail: "How long each character holds when a track name is too long for its line.",
+                       icon: "text.line.first.and.arrowtriangle.forward") {
+                Picker("", selection: displayCfgBinding(\.scrollStep)) {
+                    // A value another host set off this list still shows as itself.
+                    let current = vm.csDisplayCfg.scrollStep
+                    let choices = CsDisplayCfg.scrollStepChoices.contains(current)
+                        ? CsDisplayCfg.scrollStepChoices
+                        : (CsDisplayCfg.scrollStepChoices + [current]).sorted()
+                    ForEach(choices, id: \.self) { step in
+                        Text(CsDisplayCfg.scrollStepLabel(step)).tag(step)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        }
     }
 
     /// One line's horizontal alignment.  The two 2-bit fields live in the
@@ -7169,19 +7102,9 @@ struct ControlSurfacesSettingsTab: View {
         (0..<vm.csDisplayPageCount).first { !vm.csDisplayPages[$0].isActive }
     }
 
-    /// Nouns a page can show: anything the platform has, minus the three
-    /// display nouns themselves, which the firmware rejects as page nouns
-    /// (a page showing which page is shown says nothing).
-    ///
-    /// MACRO stays: the spec only skips it in the cycle-everything rotation,
-    /// not as an explicit page, and its live read is the running macro - worth
-    /// a page on a panel that fires them.
+    /// Nouns a page can show: display-only text included, trigger-only excluded.
     private func displayPageNouns() -> [Int] {
-        (0..<vm.csNounDescs.count).filter { n in
-            vm.csNounDescs[n].actions != 0
-                && n != CS_NOUN_DISPLAY_PAGE && n != CS_NOUN_DISPLAY_EDIT
-                && n != CS_NOUN_PAGE_VALUE
-        }
+        CsCatalog.displayPageNouns(vm.csNounDescs)
     }
 
     private func displayPageMenuLabel(_ index: Int) -> String {
@@ -7359,8 +7282,7 @@ struct ControlSurfacesSettingsTab: View {
             }
         } label: {
             // Page rows share a line with the channel and band pickers.
-            Text(nounName(current, forType: CS_TYPE_NONE)
-                .replacingOccurrences(of: "Frequency", with: "Freq"))
+            Text(CsCatalog.displayPageNounLabel(current))
         }
         .menuStyle(.button)
         .fixedSize()
@@ -7427,7 +7349,7 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     /// One item of a page's noun menu, check-marked when it's the page's noun.
-    private func displayPageNounItem(_ i: Int, _ noun: Int, current: Int, in cat: NounCategory?) -> some View {
+    private func displayPageNounItem(_ i: Int, _ noun: Int, current: Int, in cat: CsNounCategory?) -> some View {
         let label = nounMenuLabel(noun, forType: CS_TYPE_NONE, in: cat)
         return Button { setDisplayPageNoun(i, noun) } label: {
             if noun == current {
@@ -7452,13 +7374,10 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     /// Whether a page may carry a level bar (caps v13, display spec §5.2).  The
-    /// bar plots the value inside the noun's own range, so it needs one: the
-    /// firmware refuses the flag on every switch and mode, and on any continuous
-    /// noun whose range is empty.
+    /// firmware refuses the flag on every switch, mode and text page but Now
+    /// Playing, and on any continuous noun whose range is empty.
     private func displayPageBarAllowed(_ noun: Int) -> Bool {
-        guard vm.csDisplayBarSupported, let nd = nounDesc(noun),
-              nd.kind == CS_KIND_CONTINUOUS else { return false }
-        return csDecodeValue(nd.maxQ8, unit: nd.unit) > csDecodeValue(nd.minQ8, unit: nd.unit)
+        CsCatalog.barAllowed(noun, vm.csNounDescs, barSupported: vm.csDisplayBarSupported)
     }
 
     /// Where the bar ends up, which is worth saying: on a two-row character
@@ -7657,7 +7576,7 @@ struct ControlSurfacesSettingsTab: View {
     /// family's on/off noun reads "Enable/Disable".  `cat` is nil when the menu
     /// is flat (a single category), where the full name is what's wanted, as it
     /// is everywhere else a noun stands alone (the menu's own label, summaries).
-    private func nounMenuLabel(_ noun: Int, forType type: Int, in cat: NounCategory?) -> String {
+    private func nounMenuLabel(_ noun: Int, forType type: Int, in cat: CsNounCategory?) -> String {
         let full = nounName(noun, forType: type)
         guard let cat else { return full }
         if noun == cat.enableNoun {
@@ -7672,100 +7591,7 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     private func nounName(_ noun: Int, forType type: Int) -> String {
-        // A few nouns read differently as an indicator vs. a control: an LED
-        // "Clipping" shows the state, while a button's job is the clearing.
-        if !isIndicatorType(type) {
-            if noun == CS_NOUN_CLIP { return "Clear Clipping" }
-            if noun == CS_NOUN_DAC_MUTE_TEST { return "Test DAC Mute" }
-            if noun == CS_NOUN_PRESET_RELOAD { return "Reload Preset" }
-        }
-        // Trigger only, so it never shows as an indicator.
-        if noun == CS_NOUN_PRESET_SAVE { return "Save Preset" }
-        switch noun {
-        case CS_NOUN_USER_VOLUME:        return "Volume"
-        case CS_NOUN_MASTER_VOLUME:      return "Master Volume"
-        case CS_NOUN_USER_MUTE:          return "Mute"
-        case CS_NOUN_LOUDNESS:           return "Loudness"
-        case CS_NOUN_CROSSFEED:          return "Crossfeed"
-        case CS_NOUN_LEVELLER:           return "Volume Leveller"
-        case CS_NOUN_PRESET:             return "Preset"
-        case CS_NOUN_INPUT_SOURCE:       return "Input Source"
-        case CS_NOUN_CLIP:               return "Clipping"
-        case CS_NOUN_EQ_BYPASS:          return "EQ Bypass"
-        case CS_NOUN_LG_SYNC:            return "LG Sound Sync"
-        case CS_NOUN_CROSSFEED_PRESET:   return "Crossfeed Preset"
-        case CS_NOUN_CROSSFEED_ITD:      return "Crossfeed ITD"
-        case CS_NOUN_LEVELLER_AMOUNT:    return "Leveller Amount"
-        case CS_NOUN_LEVELLER_SPEED:     return "Leveller Speed"
-        case CS_NOUN_LEVELLER_LOOKAHEAD: return "Leveller Lookahead"
-        case CS_NOUN_PREAMP:             return "Input Preamp"
-        case CS_NOUN_OUTPUT_GAIN:        return "Output Gain"
-        case CS_NOUN_OUTPUT_MUTE:        return "Output Mute"
-        case CS_NOUN_OUTPUT_ENABLE:      return "Output Enable"
-        case CS_NOUN_FILTER_FREQ:        return "Filter Frequency"
-        case CS_NOUN_FILTER_GAIN:        return "Filter Gain"
-        case CS_NOUN_FILTER_Q:           return "Filter Q"
-        case CS_NOUN_FILTER_TYPE:        return "Filter Type"
-        case CS_NOUN_FILTER_BYPASS:      return "Filter Bypass"
-        case CS_NOUN_SIGGEN:             return "Signal Generator"
-        case CS_NOUN_DAC_MUTE_TEST:      return "DAC Mute Test"
-        case CS_NOUN_CLIP_CH:            return "Channel Clipping"
-        case CS_NOUN_LEVEL:              return "Channel Level"
-        case CS_NOUN_SPDIF_LOCK:         return "S/PDIF Lock"
-        case CS_NOUN_SAMPLE_RATE:        return "Sample Rate"
-        case CS_NOUN_USB_STREAMING:      return "USB Streaming"
-        case CS_NOUN_ADAT_ACTIVE:        return "ADAT Active"
-        case CS_NOUN_LG_PRESENT:         return "LG Source Present"
-        case CS_NOUN_LG_MUTED:           return "LG Muted"
-        case CS_NOUN_UPMIX:              return "Upmixer"
-        case CS_NOUN_UPMIX_CENTER_MODE:  return "Upmixer Centre Mode"
-        case CS_NOUN_UPMIX_SURROUND_MODE: return "Upmixer Surround Mode"
-        case CS_NOUN_UPMIX_STRENGTH:     return "Upmixer Strength"
-        case CS_NOUN_UPMIX_WIDTH:        return "Upmixer Width"
-        case CS_NOUN_UPMIX_PRESENCE:     return "Upmixer Presence"
-        case CS_NOUN_PSYBASS:            return "Psychoacoustic Bass"
-        case CS_NOUN_PSYBASS_CUTOFF:     return "Psych Bass Cutoff Frequency"
-        case CS_NOUN_PSYBASS_HARMONICS:  return "Psych Bass Harmonics"
-        case CS_NOUN_PSYBASS_DRIVE:      return "Psych Bass Drive"
-        case CS_NOUN_PSYBASS_CHARACTER:  return "Psych Bass Character"
-        case CS_NOUN_PSYBASS_ORIGINAL:   return "Psych Bass Original Level"
-        case CS_NOUN_SUBHARM:            return "Subharmonic Synthesizer"
-        case CS_NOUN_SUBHARM_LOW:        return "Subharm 24-36 Hz Level"
-        case CS_NOUN_SUBHARM_HIGH:       return "Subharm 36-56 Hz Level"
-        case CS_NOUN_SUBHARM_TOP:        return "Subharm 56-80 Hz Level"
-        case CS_NOUN_SUBHARM_BOOST:      return "Subharm LF Boost"
-        case CS_NOUN_SUBHARM_SELECT:     return "Subharm Selectivity"
-        case CS_NOUN_SUBHARM_DEPTH:      return "Subharm Selectivity Depth"
-        case CS_NOUN_SUBHARM_HOLD:       return "Subharm Selectivity Hold"
-        case CS_NOUN_SUBHARM_CEILING:    return "Subharm Sub Ceiling"
-        case CS_NOUN_SUBHARM_LINK:       return "Subharm Pair Link"
-        case CS_NOUN_SUBHARM_SOLO:       return "Subharm Solo"
-        case CS_NOUN_TUBE:               return "Tube Modeller"
-        case CS_NOUN_TUBE_DRIVE:         return "Tube Drive"
-        case CS_NOUN_TUBE_TYPE:          return "Tube Type"
-        case CS_NOUN_TUBE_MIX:           return "Tube Mix"
-        case CS_NOUN_LIMITER:            return "Output Limiter"
-        case CS_NOUN_LIMITER_THRESHOLD:  return "Limiter Threshold"
-        case CS_NOUN_LIMITER_RELEASE:    return "Limiter Release"
-        case CS_NOUN_LIMITER_LINK:       return "Limiter Link Group"
-        case CS_NOUN_LIMITER_GR:         return "Limiter Gain Reduction"
-        case CS_NOUN_OUTPUT_DELAY:       return "Output Delay"
-        case CS_NOUN_OUTPUT_LATENCY:     return "Target Latency"
-        case CS_NOUN_PRESET_RELOAD:      return "Preset Reload"
-        case CS_NOUN_LOUDNESS_SPL:       return "Loudness Reference SPL"
-        case CS_NOUN_LOUDNESS_INTENSITY: return "Loudness Intensity"
-        case CS_NOUN_INPUT_LEVEL_MAX:    return "Input Signal Level"
-        case CS_NOUN_MACRO:              return isIndicatorType(type) ? "Running Macro" : "Macro"
-        case CS_NOUN_CPU_LOAD:           return "CPU Load"
-        case CS_NOUN_DISPLAY_PAGE:       return "Show Page"
-        case CS_NOUN_DISPLAY_EDIT:       return "Allow Editing"
-        case CS_NOUN_PAGE_VALUE:         return "Browse/Adjust"
-        // Named after what they do, not what they are: "Aux Output" would be a
-        // second word for the target the picker already shows.
-        case CS_NOUN_AUX:                return "Aux Switch"
-        case CS_NOUN_AUX_LEVEL:          return "Aux Level"
-        default:                         return "Parameter \(noun)"
-        }
+        CsCatalog.nounName(noun, indicator: isIndicatorType(type))
     }
 
     private func actionName(_ action: Int, noun: Int) -> String {
@@ -7849,7 +7675,11 @@ struct ControlSurfacesSettingsTab: View {
         case CS_ACT_MOMENTARY:  return "Hold to engage \(noun); releases when let go."
         case CS_ACT_FOLLOW:     return "\(noun) follows the switch position."
         // The noun name carries the verb for a trigger ("Clear Clipping").
-        case CS_ACT_TRIGGER:    return "\(press) to \(noun.lowercased())."
+        case CS_ACT_TRIGGER:
+            if let cmd = CsCatalog.btTransportCommand(Int(b.noun)) {
+                return "\(press) to send \(cmd) to the Bluetooth device."
+            }
+            return "\(press) to \(noun.lowercased())."
         case CS_ACT_IND_EQUALS: return "Lights to indicate \(noun)."
         case CS_ACT_IND_ABOVE:  return "Lights when \(noun) is above a level."
         case CS_ACT_IND_LEVEL:  return "Brightness follows \(noun)."
@@ -7974,6 +7804,7 @@ struct ControlSurfacesSettingsTab: View {
         case CS_NOUN_SPDIF_LOCK:  return on ? "Locked" : "Unlocked"
         case CS_NOUN_USB_STREAMING, CS_NOUN_ADAT_ACTIVE, CS_NOUN_SIGGEN: return on ? "Active" : "Idle"
         case CS_NOUN_LG_PRESENT:  return on ? "Present" : "Absent"
+        case CS_NOUN_BT_PLAYING:  return on ? "Playing" : "Not playing"
         default:                  return on ? "On" : "Off"
         }
     }

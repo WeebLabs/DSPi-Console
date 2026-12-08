@@ -16,19 +16,39 @@ import Combine
 /// network (RADIO.WIFI_ENABLE) and the Bluetooth sink config (RADIO.BT_CONFIG).
 final class WirelessSwitches: ObservableObject {
     struct Bluetooth: Equatable {
+        static let autoSwitchBit: UInt8 = 0x08   // BT_CFG_AUTO_SWITCH
+        static let knownBits: UInt8 = 0x0F
+
         var sink = false
         var discoverable = false
         var connectable = false
+        var autoSwitch = false
+        /// Bits this Console does not know, written back as read: the device stored
+        /// them, so it accepts them, and dropping them would undo another host's setting.
+        var otherBits: UInt8 = 0
 
         init(raw: UInt8) {
             sink = raw & 0x01 != 0
             discoverable = raw & 0x02 != 0
             connectable = raw & 0x04 != 0
+            autoSwitch = raw & Self.autoSwitchBit != 0
+            otherBits = raw & ~Self.knownBits
+        }
+
+        /// The GET reply: stored config, flags, queued config.  While a write is
+        /// queued (flags bit 0) the queued byte is what the device will hold.
+        init?(reply d: Data) {
+            let b = [UInt8](d)
+            guard let stored = b.first else { return nil }
+            self.init(raw: b.count >= 3 && b[1] & 0x01 != 0 ? b[2] : stored)
         }
 
         init() {}
 
-        var raw: UInt8 { (sink ? 1 : 0) | (discoverable ? 2 : 0) | (connectable ? 4 : 0) }
+        var raw: UInt8 {
+            (sink ? 1 : 0) | (discoverable ? 2 : 0) | (connectable ? 4 : 0)
+                | (autoSwitch ? Self.autoSwitchBit : 0) | otherBits
+        }
     }
 
     /// From RADIO.BT_AUDIO_STATUS: byte 0, the bond count at 25, and from 168
@@ -84,10 +104,18 @@ final class WirelessSwitches: ObservableObject {
     private let queue = DispatchQueue(label: "com.weeblabs.dspi-console.wireless-switches")
     private var resetWatch: AnyCancellable?
 
-    init(transport: DeviceTransport, canWrite: @escaping () -> Bool) {
+    /// True when the firmware knows BT_CFG_AUTO_SWITCH; firmware that does not refuses the bit.
+    private let autoSwitchFirmware: () -> Bool
+
+    init(transport: DeviceTransport, canWrite: @escaping () -> Bool,
+         autoSwitchFirmware: @escaping () -> Bool = { false }) {
         self.transport = transport
         self.canWrite = canWrite
+        self.autoSwitchFirmware = autoSwitchFirmware
     }
+
+    /// The firmware gate, or the device already holding the bit, which proves it knows it.
+    var autoSwitchSupported: Bool { autoSwitchFirmware() || bluetooth?.autoSwitch == true }
 
     /// Re-reads after a pairing or wireless reset ends, whichever page started
     /// it.  Both run only once the user confirmed, so the device's new state
@@ -116,7 +144,7 @@ final class WirelessSwitches: ObservableObject {
     func refresh(discardingEdits: Bool = false) {
         queue.async { [self] in
             let generation = transport.generation
-            let config = transport.getData(VC.RADIO.BT_CONFIG, length: 4).flatMap { $0.first }.map(Bluetooth.init(raw:))
+            let config = transport.getData(VC.RADIO.BT_CONFIG, length: 4).flatMap(Bluetooth.init(reply:))
             let live = transport.getData(VC.RADIO.BT_AUDIO_STATUS, length: 256).flatMap(BluetoothLive.init(status:))
             DispatchQueue.main.async {
                 self.bluetooth = config
@@ -135,6 +163,8 @@ final class WirelessSwitches: ObservableObject {
     }
 
     func setBluetooth(_ config: Bluetooth, then done: @escaping () -> Void) {
+        var config = config
+        if !autoSwitchSupported { config.autoSwitch = false }
         write(VC.RADIO.BT_CONFIG, Data([config.raw]), error: \.bluetoothError,
               refusal: { config.sink ? nil : ($0 == .vcState ? BluetoothInputSection.inputSourceHoldsMessage : nil) },
               then: { [self] in refresh(); done() })

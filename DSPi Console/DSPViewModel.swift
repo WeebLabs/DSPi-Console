@@ -648,7 +648,8 @@ struct CsCapsHeader: Equatable {
 /// Per-noun descriptor returned by CS.NOUN_DESC, wValue = noun index
 /// (12 bytes in v2; spec §2.5).  Says the noun's kind, enum size, unit-encoded
 /// range, unit, target addressing, and the action mask it accepts.  An
-/// `actions == 0` noun is unavailable on this platform (e.g. ADAT on RP2040).
+/// `actions == 0` noun is unavailable on this platform (e.g. ADAT on RP2040),
+/// unless `dflags` carries CS_NDF_DISPLAY (caps v24): then it is a display page only.
 struct CsNounDesc: Equatable {
     var kind: UInt8 = 0        // CS_KIND_*
     var enumCount: UInt8 = 0   // valid enum values 0..enumCount-1 (ENUM only)
@@ -664,6 +665,11 @@ struct CsNounDesc: Equatable {
     var isTargeted: Bool { targetKind != CS_TARGET_NONE && targetCount > 0 }
     /// True when the noun addresses a filter band (needs an `index` picker too).
     var hasBand: Bool { targetKind == CS_TARGET_DSP_BAND }
+    /// A control, indicator or macro step may drive it.  Text never qualifies,
+    /// so a kind-3 noun cannot reach the value editors, which assume a number.
+    var isBindable: Bool { actions != 0 && kind != CS_KIND_TEXT }
+    /// A display page may show it.
+    var isDisplayable: Bool { actions != 0 || (dflags & CS_NDF_DISPLAY) != 0 }
 
     static func fromData(_ data: Data) -> CsNounDesc? {
         guard data.count >= 12 else { return nil }
@@ -1044,7 +1050,10 @@ struct CsDisplayCfg: Equatable {
     var brightness: UInt8 = 0      // Byte 6: 0 = the driver default
     var flags: UInt8 = 0           // Byte 7: CS_DCFG_*
     var editTimeout: UInt16 = 100  // Bytes 8-9: edit auto-disarm, 0.1 s; 0 = manual
-    // Bytes 10-11: reserved (0)
+    /// Byte 10 (caps v24): text page scroll time per column, 10 ms units; 0 = the
+    /// 350 ms default.  Kept as read so a rewrite never wipes another host's value.
+    var scrollStep: UInt8 = 0
+    // Byte 11: reserved (0)
 
     /// Horizontal alignment of the label line (caps v11; display spec §5.1),
     /// one of the two 2-bit CS_DALIGN_* fields inside `flags`.
@@ -1077,6 +1086,7 @@ struct CsDisplayCfg: Equatable {
         put(overlayHold, 4)
         d[6] = brightness; d[7] = flags
         put(editTimeout, 8)
+        d[10] = scrollStep
         return d
     }
 
@@ -1089,7 +1099,19 @@ struct CsDisplayCfg: Equatable {
         return CsDisplayCfg(mode: data[b], homePage: data[b + 1],
                             dwell: u16(2), overlayHold: u16(4),
                             brightness: data[b + 6], flags: data[b + 7],
-                            editTimeout: u16(8))
+                            editTimeout: u16(8), scrollStep: data[b + 10])
+    }
+
+    /// Choices for `scrollStep`, in 10 ms units.  The firmware takes 0 or 10..250.
+    static let scrollStepChoices: [UInt8] = [0, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200, 250]
+
+    /// "Default (350 ms)", "150 ms", "1.5 s": the time each column of scrolling text holds.
+    static func scrollStepLabel(_ step: UInt8) -> String {
+        if step == 0 { return "Default (\(CS_DISPLAY_SCROLL_DEFAULT_MS) ms)" }
+        let ms = Int(step) * 10
+        if ms < 1000 { return "\(ms) ms" }
+        let s = Double(ms) / 1000
+        return s == s.rounded() ? String(format: "%.0f s", s) : String(format: "%.2g s", s)
     }
 }
 
@@ -1816,6 +1838,12 @@ class DSPViewModel: ObservableObject {
     var csDisplayAlignSupported: Bool { csDisplaySupported && csCaps.capsVersion >= 11 }
     /// True when a page may carry CS_DPAGE_BAR (caps v13), same reasoning.
     var csDisplayBarSupported: Bool { csDisplaySupported && csCaps.capsVersion >= 13 }
+    /// True when the scroll speed means something: caps v24 honours the byte,
+    /// and only a build serving text pages (the radio) ever scrolls.
+    var csDisplayScrollSupported: Bool {
+        csDisplaySupported && csCaps.capsVersion >= 24
+            && csNounDescs.contains { $0.kind == CS_KIND_TEXT && $0.isDisplayable }
+    }
     /// Page slots to show, clamped to what the app allocates.
     var csDisplayPageCount: Int {
         let n = Int(csDisplayMaxPages)

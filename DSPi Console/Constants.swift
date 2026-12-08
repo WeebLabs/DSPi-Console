@@ -1009,6 +1009,9 @@ let CS_DISP_MODEL_SSD1306_128X32: Int = 7
 let CS_DISP_MODEL_SH1106_128X64: Int  = 8
 let CS_DISP_MODEL_COUNT: Int          = 9
 
+/// Scroll time per column of a text page when `CsDisplayCfg.scrollStep` is 0.
+let CS_DISPLAY_SCROLL_DEFAULT_MS = 350
+
 /// Display home-content mode (`CsDisplayCfg.mode`).
 let CS_DMODE_FIXED: UInt8          = 0   // show cfg.homePage
 let CS_DMODE_CYCLE_SELECTED: UInt8 = 1   // rotate the active pages at cfg.dwell
@@ -1225,6 +1228,23 @@ let CS_NOUN_PRESET_SAVE: Int        = 79
 // 8 ms).  Deferred like a host SET, so all outputs restart together.  Reads the
 // requested option, not the one in force on the current source.
 let CS_NOUN_OUTPUT_LATENCY: Int     = 80
+// Caps v23: Bluetooth transport triggers through RADIO.BT_REMOTE.  Radio
+// builds only; elsewhere their action masks read 0.
+let CS_NOUN_BT_PLAY: Int            = 81
+let CS_NOUN_BT_PAUSE: Int           = 82
+let CS_NOUN_BT_STOP: Int            = 83
+let CS_NOUN_BT_NEXT: Int            = 84
+let CS_NOUN_BT_PREV: Int            = 85
+let CS_NOUN_BT_PLAY_PAUSE: Int      = 86
+// Caps v24: what the phone is playing.  The text nouns have no value and are
+// display pages only (CS_NDF_DISPLAY); radio builds only, like the triggers.
+let CS_NOUN_BT_TITLE: Int           = 87   // text
+let CS_NOUN_BT_ARTIST: Int          = 88   // text
+let CS_NOUN_BT_ALBUM: Int           = 89   // text
+let CS_NOUN_BT_PLAYING: Int         = 90   // bool, read-only
+let CS_NOUN_BT_PROGRESS: Int        = 91   // continuous percent 0..100, read-only
+let CS_NOUN_BT_NOW_PLAYING: Int     = 92   // text, two lines; its bar plots BT_PROGRESS
+let CS_NOUN_BT_TRACK: Int           = 93   // text, two lines
 /// `CS_NOUN_MACRO` live value while no macro is running (also
 /// `CsExtStatusPacket.macroRunning` when idle).
 let CS_MACRO_NONE: UInt8            = 0xFF
@@ -1270,6 +1290,7 @@ let CS_EVENT_DOUBLE: UInt8 = 2   // two taps within 350 ms
 let CS_KIND_CONTINUOUS: UInt8 = 0   // numeric value, unit-encoded on the wire (see CS_UNIT_*)
 let CS_KIND_BOOL: UInt8       = 1
 let CS_KIND_ENUM: UInt8       = 2
+let CS_KIND_TEXT: UInt8       = 3   // caps v24: text with no value, display pages only
 
 // CsNounDesc.unit values (spec §2.1).  Fixes the wire encoding of
 // value/range/step and the stepping law.
@@ -1326,6 +1347,7 @@ let CS_TARGET_AUX: UInt8       = 5   // target = binding slot 0..15 holding an a
 
 // CsNounDesc.dflags bitfield.
 let CS_NDF_DEFERRED: UInt8 = 0x01   // apply is deferred; the engine steps from a target shadow
+let CS_NDF_DISPLAY: UInt8  = 0x02   // caps v24: a display page may show it although actions == 0
 
 // CsTypeDesc.pin_class values.
 let CS_PINCLASS_ANY: UInt8 = 0

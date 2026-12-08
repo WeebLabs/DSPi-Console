@@ -35,6 +35,8 @@ struct BluetoothInputSection: View {
     static func canForgetPairings(bonds: Int, locked: Bool) -> Bool { bonds > 0 && !locked }
 
     /// Under the switch while it is held on, and the refused-write line for the same case.
+    static let autoSwitchDetail = "Keeps Bluetooth reachable while another input is selected, switches to Bluetooth when a device starts playing, and returns to the previous input when it disconnects. Off, Bluetooth is reachable only while it is the selected input."
+
     static let inputSourceHoldsMessage = "Bluetooth is the input source. Choose another source before turning this input off."
 
     @State private var applyStatus: (message: String, isError: Bool)?
@@ -107,6 +109,17 @@ struct BluetoothInputSection: View {
                 .toggleStyle(.switch)
                 .disabled(locked)
                 .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
+
+                if switches.autoSwitchSupported {
+                    Toggle(isOn: binding(\.autoSwitch)) {
+                        RadioRows.settingLabel(title: "Auto Switch", icon: "arrow.triangle.swap") {
+                            RadioRows.detailText(Self.autoSwitchDetail)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .disabled(locked)
+                    .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
+                }
             }
 
             // Pairings outlive the sink switch, so the row stays while any are stored.

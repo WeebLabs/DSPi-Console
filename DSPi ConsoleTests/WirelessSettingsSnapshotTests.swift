@@ -26,6 +26,8 @@ private final class SnapshotRadio: DeviceTransport {
     var deviceToken = false
     var outcome = Outcome.joins
     var btConfig: UInt8 = 0
+    /// A BT_CONFIG write the device holds but has not stored yet (GET flags bit 0, byte 2).
+    var btQueued: UInt8?
     var btFlags: UInt8 = 0
     var btBonds: UInt8 = 0
     /// BT_AUDIO_STATUS from 168: Bluetooth is the input source, playing at `btRate`.
@@ -91,6 +93,7 @@ private final class SnapshotRadio: DeviceTransport {
             out[5] = UInt8(truncatingIfNeeded: WiFiTuning.defaultPort >> 8)
         case VC.RADIO.BT_CONFIG.id:
             out[0] = btConfig
+            if let q = btQueued, out.count >= 3 { out[1] = 0x01; out[2] = q }
         case VC.RADIO.BT_AUDIO_STATUS.id:
             out[0] = btFlags; out[25] = btBonds
             if btSelected, out.count >= 232 {
@@ -115,7 +118,7 @@ private final class SnapshotRadio: DeviceTransport {
         case VC.RADIO.CTRL_CONFIG.id: ctrlBits = b[0]
         case VC.RADIO.BT_CONFIG.id:
             if btIsSource && b[0] & 0x01 == 0 { lock.unlock(); completion(.vcState); return }
-            btConfig = b[0]
+            btConfig = b[0]; btQueued = nil
         case VC.RADIO.WIFI_FORGET.id:
             if !forgetScript.isEmpty {
                 let st = forgetScript.removeFirst()
@@ -181,8 +184,8 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         WiFiAdoption(transport: radio, isLocalUSB: { usb }, tokens: tokens, records: records, timing: timing ?? fast)
     }
 
-    private func switches(usb: Bool = true) -> WirelessSwitches {
-        let s = WirelessSwitches(transport: radio, canWrite: { usb })
+    private func switches(usb: Bool = true, autoSwitchFirmware: Bool = false) -> WirelessSwitches {
+        let s = WirelessSwitches(transport: radio, canWrite: { usb }, autoSwitchFirmware: { autoSwitchFirmware })
         s.refresh()
         return s
     }
@@ -640,4 +643,92 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         defer { status.link = nil }
         DarkSnapshot.write(ControlInterfacesSettingsTab(), name: "wireless_wired_only_control_interfaces", size: pane)
     }
+
+    // MARK: BT_CONFIG bits the Console does not own
+
+    private func apply(_ s: WirelessSwitches, _ change: (inout WirelessSwitches.Bluetooth) -> Void) {
+        var value = s.bluetoothDraft
+        change(&value)
+        var done = false
+        s.setBluetooth(value) { done = true }
+        spin(until: { done })
+        s.refresh()
+        spin(until: { s.bluetooth?.raw == self.radio.btConfig })
+    }
+
+    /// 0x40 stands for a bit a later firmware adds; it and auto switch ride through every toggle.
+    func testUnknownAndAutoSwitchBitsSurviveEachToggle() {
+        pairedRadio(bonds: 1)
+        radio.btConfig = 0x07 | 0x08 | 0x40
+        let s = switches(autoSwitchFirmware: true)
+        spin(until: { s.bluetooth != nil })
+        apply(s) { $0.discoverable = false }
+        XCTAssertEqual(radio.btConfig, 0x4D)
+        apply(s) { $0.connectable = false }
+        XCTAssertEqual(radio.btConfig, 0x49)
+        apply(s) { $0.sink = false }
+        XCTAssertEqual(radio.btConfig, 0x48)
+        apply(s) { $0.sink = true; $0.discoverable = true; $0.connectable = true }
+        XCTAssertEqual(radio.btConfig, 0x4F)
+    }
+
+    func testAutoSwitchToggleChangesOnlyItsBit() {
+        pairedRadio(bonds: 1)
+        radio.btConfig = 0x47
+        let s = switches(autoSwitchFirmware: true)
+        spin(until: { s.bluetooth != nil })
+        XCTAssertTrue(s.autoSwitchSupported)
+        apply(s) { $0.autoSwitch = true }
+        XCTAssertEqual(radio.btConfig, 0x4F)
+        apply(s) { $0.autoSwitch = false }
+        XCTAssertEqual(radio.btConfig, 0x47)
+        renderInputs(model(), s, "bluetooth_auto_switch")
+    }
+
+    /// Firmware without the bit refuses it, so it is never sent and the toggle is hidden.
+    func testOldFirmwareIsNeverSentAutoSwitch() {
+        pairedRadio(bonds: 1)
+        radio.btConfig = 0x07
+        let s = switches(autoSwitchFirmware: false)
+        spin(until: { s.bluetooth != nil })
+        XCTAssertFalse(s.autoSwitchSupported)
+        apply(s) { $0.autoSwitch = true; $0.discoverable = false }
+        XCTAssertEqual(radio.btConfig, 0x05)
+        renderInputs(model(), s, "bluetooth_no_auto_switch")
+    }
+
+    /// A device already holding the bit knows it, whatever the gate says, so it is kept.
+    func testStoredAutoSwitchProvesSupport() {
+        pairedRadio(bonds: 1)
+        radio.btConfig = 0x0F
+        let s = switches(autoSwitchFirmware: false)
+        spin(until: { s.bluetooth != nil })
+        XCTAssertTrue(s.autoSwitchSupported)
+        apply(s) { $0.connectable = false }
+        XCTAssertEqual(radio.btConfig, 0x0B)
+    }
+
+    /// A write queued but not yet stored is the base for the next one.
+    func testRewriteStartsFromTheQueuedConfig() {
+        pairedRadio(bonds: 1)
+        radio.btConfig = 0x07
+        radio.btQueued = 0x0F
+        let s = switches(autoSwitchFirmware: true)
+        spin(until: { s.bluetooth != nil })
+        XCTAssertEqual(s.bluetooth?.raw, 0x0F)
+        apply(s) { $0.discoverable = false }
+        XCTAssertEqual(radio.btConfig, 0x0D)
+    }
+
+    func testReplyParsing() {
+        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x47, 0, 0x0F, 0]))?.raw, 0x47)
+        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x07, 0x01, 0x0F, 0]))?.raw, 0x0F)
+        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x07, 0x02, 0x0F, 0]))?.raw, 0x07, "bond write only")
+        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x09]))?.raw, 0x09)
+        XCTAssertNil(WirelessSwitches.Bluetooth(reply: Data()))
+        let b = WirelessSwitches.Bluetooth(raw: 0xC9)
+        XCTAssertTrue(b.sink && b.autoSwitch && !b.discoverable && !b.connectable)
+        XCTAssertEqual(b.otherBits, 0xC0)
+    }
+
 }

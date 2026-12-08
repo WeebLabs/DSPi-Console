@@ -3208,6 +3208,9 @@ extension DSPViewModel {
     /// The write itself.  Assumes the caller already holds `displaySetQueue`;
     /// `setCsDisplayCfg` takes it, and `queueDisplayCfg` runs on it.
     private func performDisplayCfgSet(_ cfg: CsDisplayCfg) -> UInt8 {
+        var cfg = cfg
+        // Byte 10 was reserved before caps v24, which refuses a config carrying it.
+        if csCaps.capsVersion < 24 { cfg.scrollStep = 0 }
         transport.send(VC.CS.DISPLAY_CONFIG, data: cfg.toData())
         let result = pollCsDeferred(expectedSlot: CS_LAST_SLOT_DISPLAY_FLAG)
         fetchCsDisplayCfg()
