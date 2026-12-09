@@ -248,6 +248,7 @@
     {"id": 3345, "name": "RADIO.FW_VERSION", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3346, "name": "RADIO.BUS_STATS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3347, "name": "RADIO.RESTART", "classes": {"set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
+    {"id": 3348, "name": "RADIO.PRESENCE", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3360, "name": "RADIO.WIFI_SSID", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
     {"id": 3361, "name": "RADIO.WIFI_PASSPHRASE", "classes": {"set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
     {"id": 3362, "name": "RADIO.WIFI_COUNTRY", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
@@ -270,6 +271,8 @@
     {"id": 3408, "name": "RADIO.BT_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3412, "name": "RADIO.BT_AUDIO_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3413, "name": "RADIO.BT_CONFIG", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
+    {"id": 3414, "name": "RADIO.BT_REMOTE", "classes": {"get": "read", "set": "control"}, "note": "radio builds only; no 1.1.6 opcode; a transport press to the connected phone, classed like ROUTE.USER_MUTE"},
+    {"id": 3415, "name": "RADIO.BT_NOW_PLAYING", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 61456, "name": "DIAG.CLOCK_DIAG", "classes": {"get": "read"}, "note": "only in DSPI_CLOCK_DIAG builds"},
     {"id": 61472, "name": "DIAG.LOOPBACK_STATS", "classes": {"get": "read"}, "note": "only in DSPI_LOOPBACK builds"},
     {"id": 61488, "name": "DIAG.LOOP_PROF_SECTION", "classes": {"get": "read"}, "note": "only in DSPI_LOOP_PROF builds"},
@@ -306,6 +309,7 @@
     {"id": 61565, "name": "DIAG.USB_EP0_STATE", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
     {"id": 61566, "name": "DIAG.BT_INJECT", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
     {"id": 61567, "name": "DIAG.BT_PROF", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_BT_PROF builds"},
-    {"id": 61568, "name": "DIAG.BT_HEADROOM", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"}
+    {"id": 61568, "name": "DIAG.BT_HEADROOM", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
+    {"id": 61569, "name": "DIAG.RADIO_SBC_PROF", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_SBC_PROF builds"}
   ]
 }

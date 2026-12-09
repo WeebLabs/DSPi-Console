@@ -210,7 +210,7 @@ enum CsCatalog {
         case CS_NOUN_BT_TITLE:           return "Bluetooth Title"
         case CS_NOUN_BT_ARTIST:          return "Bluetooth Artist"
         case CS_NOUN_BT_ALBUM:           return "Bluetooth Album"
-        case CS_NOUN_BT_PLAYING:         return "Bluetooth Playing"
+        case CS_NOUN_BT_PLAYING:         return "Bluetooth Playing State"
         case CS_NOUN_BT_PROGRESS:        return "Bluetooth Track Progress"
         case CS_NOUN_BT_NOW_PLAYING:     return "Bluetooth Now Playing"
         case CS_NOUN_BT_TRACK:           return "Bluetooth Track"
