@@ -77,7 +77,7 @@ enum VC {
         static let OUTPUT_CONFIG_MODE = VendorCommand(0x0220)
         /// Persist the live IO config to the device-wide block. SET.
         static let OUTPUT_CONFIG_SAVE = VendorCommand(0x0221)
-        /// Reset the live state to factory defaults; stored presets are kept and no flash is written. SET.
+        /// Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written. SET.
         static let FACTORY_RESET = VendorCommand(0x0230)
         /// WireBulkParams V38; a SET must be the whole struct. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
@@ -669,7 +669,7 @@ enum VC {
         static let BT_SNOOP_READ = VendorCommand(0xF072)
         /// u32 SETUPs queued, EP0 stages done; u16 bus resets, unplugs, suspends, resumes, mounts, unmounts; u8[8] last SETUP; u32 ms since it (0xFFFFFFFF none); u8 flags (1 mounted, 2 suspended, 4 ready), previous reset (0 power-on, 1 watchdog timeout, 2 software); u16 control requests the stack processed (low 16 bits); u32[4] previous boot's copy. GET, DSPI_RADIO_BENCH builds only.
         static let USB_HEALTH = VendorCommand(0xF074)
-        /// u8 stored wireless control enable bits (RADIO_CTRL_*), which factory reset clears; SET queues a write. GET and SET, DSPI_RADIO_BENCH builds only.
+        /// u8 stored wireless control enable bits (RADIO_CTRL_*), kept by factory reset; SET queues a write. GET and SET, DSPI_RADIO_BENCH builds only.
         static let RADIO_CTRL_ENABLE = VendorCommand(0xF075)
         /// u16 peak us per phase (BT bring-up, Wi-Fi idle, connecting, joined, scan), u16 worst us, u16[4] its split (service, Wi-Fi, BT, rest); u32 ms since it (0xFFFFFFFF none); u8 phase, Wi-Fi state, join step at start and end, flags, ioctl state at start and end, BT state; u32 calls per phase; u8 BT step at start and end, u16 0; u32 main-loop passes. SET clears, with the UDP control worst dispatch time. GET and SET, DSPI_RADIO_BENCH builds only.
         static let RADIO_POLL_PEAKS = VendorCommand(0xF076)
@@ -833,7 +833,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.STORE.FACTORY_RESET, pageName: "STORE", name: "FACTORY_RESET",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
-                          flags: [.deferred, .restart, .wiredOnly], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS, pageName: "STORE", name: "ALL_PARAMS",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(5920), setMin: 0, setMax: 0,
@@ -865,7 +865,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.INPUT.SPDIF_RX_PIN, pageName: "INPUT", name: "SPDIF_RX_PIN",
                           hasGet: true, hasSet: true, address: .spdifRx,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .restart, .wiredOnly], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.INPUT.SPDIF_RX_CONFIG, pageName: "INPUT", name: "SPDIF_RX_CONFIG",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(7), setMin: 0, setMax: 0,
@@ -889,7 +889,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.INPUT.I2S_RX_PIN, pageName: "INPUT", name: "I2S_RX_PIN",
                           hasGet: true, hasSet: true, address: .i2sPair,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .restart, .wiredOnly], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.INPUT.I2S_RX_CHANNELS, pageName: "INPUT", name: "I2S_RX_CHANNELS",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
@@ -913,7 +913,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.INPUT.ADAT_RX_PIN, pageName: "INPUT", name: "ADAT_RX_PIN",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .restart, .wiredOnly], build: "PICO_RP2350"),
+                          flags: [.deferred, .restart], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.INPUT.ADAT_RX_CLOCK_MODE, pageName: "INPUT", name: "ADAT_RX_CLOCK_MODE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
@@ -1545,7 +1545,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.CS.BINDING, pageName: "CS", name: "BINDING",
                           hasGet: true, hasSet: true, address: .csSlot,
                           getLength: .fixed(24), setMin: 24, setMax: 24,
-                          flags: [.deferred, .wiredOnly], build: nil),
+                          flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.SLOT_NAME, pageName: "CS", name: "SLOT_NAME",
                           hasGet: true, hasSet: true, address: .csSlot,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
@@ -1625,11 +1625,11 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.XPORT.UART_CONFIG, pageName: "XPORT", name: "UART_CONFIG",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(8), setMin: 8, setMax: 8,
-                          flags: [.setUsbOnly, .deferred, .flash, .restart, .wiredOnly], build: nil),
+                          flags: [.setUsbOnly, .deferred, .flash, .restart], build: nil),
         VendorCommandInfo(command: VC.XPORT.I2C_CONFIG, pageName: "XPORT", name: "I2C_CONFIG",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(8), setMin: 8, setMax: 8,
-                          flags: [.setUsbOnly, .deferred, .flash, .restart, .wiredOnly], build: nil),
+                          flags: [.setUsbOnly, .deferred, .flash, .restart], build: nil),
         VendorCommandInfo(command: VC.XPORT.STATUS, pageName: "XPORT", name: "STATUS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(8), setMin: 0, setMax: 0,
@@ -1645,15 +1645,15 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.CLOCK.I2S_BCK_PIN, pageName: "CLOCK", name: "I2S_BCK_PIN",
                           hasGet: true, hasSet: true, address: .role,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .restart, .wiredOnly], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.CLOCK.I2S_CLOCK_PIN_MODE, pageName: "CLOCK", name: "I2S_CLOCK_PIN_MODE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .restart, .wiredOnly], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.CLOCK.I2S_CLOCK_MODE, pageName: "CLOCK", name: "I2S_CLOCK_MODE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .restart, .wiredOnly], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.CLOCK.I2S_SLAVE_STATUS, pageName: "CLOCK", name: "I2S_SLAVE_STATUS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(16), setMin: 0, setMax: 0,
@@ -1665,15 +1665,15 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.CLOCK.MCK_ENABLE, pageName: "CLOCK", name: "MCK_ENABLE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.wiredOnly], build: nil),
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.CLOCK.MCK_PIN, pageName: "CLOCK", name: "MCK_PIN",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.wiredOnly], build: nil),
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.CLOCK.MCK_MULTIPLIER, pageName: "CLOCK", name: "MCK_MULTIPLIER",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.wiredOnly], build: nil),
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.CLOCK.MCK_PIN_AVAIL, pageName: "CLOCK", name: "MCK_PIN_AVAIL",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(24), setMin: 0, setMax: 0,
@@ -1709,7 +1709,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.RADIO.WIFI_COUNTRY, pageName: "RADIO", name: "WIFI_COUNTRY",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(6), setMin: 2, setMax: 2,
-                          flags: [.deferred, .flash, .restart, .wiredOnly], build: "DSPI_RADIO"),
+                          flags: [.deferred, .flash, .restart], build: "DSPI_RADIO"),
         VendorCommandInfo(command: VC.RADIO.WIFI_COMMIT, pageName: "RADIO", name: "WIFI_COMMIT",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 1, setMax: 1,
@@ -1725,7 +1725,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.RADIO.WIFI_ENABLE, pageName: "RADIO", name: "WIFI_ENABLE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .flash, .wiredOnly], build: "DSPI_RADIO"),
+                          flags: [.deferred, .flash], build: "DSPI_RADIO"),
         VendorCommandInfo(command: VC.RADIO.WIFI_SCAN, pageName: "RADIO", name: "WIFI_SCAN",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(16), setMin: 1, setMax: 33,

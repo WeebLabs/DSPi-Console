@@ -198,7 +198,7 @@ final class WiFiTransportTests: XCTestCase {
 
     func testWiredOnlyAndUsbOnlyCommandsAreRefusedLocally() throws {
         let (fake, link) = try setup()
-        XCTAssertEqual(link.execute(set(VC.INPUT.SPDIF_RX_PIN, value: 0, Data([5]))).status, .vcBlocked)
+        XCTAssertEqual(link.execute(set(VC.SYS.ENTER_BOOTLOADER, Data())).status, .vcBlocked)
         XCTAssertEqual(link.execute(get(VC.MEAS.RTA_BANDS_ALL, length: 256)).status, .vcBlocked)
         Thread.sleep(forTimeInterval: 0.05)
         XCTAssertEqual(link.engine.datagramsSent, 0)

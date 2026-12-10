@@ -193,8 +193,8 @@ The access messages are the strings in `WiFiAccessProblem.userMessage` (`WiFiWir
 
 `WiFiWire.isRefusedOverWiFi(command, isSet:)` is the single test. Over Wi-Fi:
 
-- Pin pickers, clock and MCK settings, UART/I2C configuration, factory reset, firmware install and Wireless page writes are disabled up front, never refused after the fact.
-- A disabled control carries the tooltip "Available over USB only." Where a whole section is wired-only (Outputs pin assignment, I2S clock pins, Control Interfaces), one caption at the top of the section says "Connect over USB to change these settings." instead of a tooltip on every row.
+- UART/I2C configuration, firmware install and Wireless page writes are disabled up front, never refused after the fact. Since firmware 908d029 only the bootloader is wired-only, so pin pickers, clock and MCK settings, control surface bindings and factory reset work over Wi-Fi.
+- A disabled control carries the tooltip "Available over USB only." Where a whole section is wired-only (Control Interfaces), one caption at the top of the section says "Connect over USB to change these settings." instead of a tooltip on every row.
 - Firmware update: the update button stays visible and disabled with "Connect the device over USB to install firmware."
 - The spectrum analyser keeps working: over Wi-Fi it reads bands per channel (`MEAS.RTA_BANDS`) instead of the USB-only bulk read. This needs a view-model change in the next pass.
 

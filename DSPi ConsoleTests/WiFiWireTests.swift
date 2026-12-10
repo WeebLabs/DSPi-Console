@@ -182,9 +182,13 @@ final class WiFiWireTests: XCTestCase {
     }
 
     func testRefusedOverWiFi() {
-        XCTAssertTrue(WiFiWire.isRefusedOverWiFi(VC.INPUT.SPDIF_RX_PIN, isSet: true))
-        XCTAssertFalse(WiFiWire.isRefusedOverWiFi(VC.INPUT.SPDIF_RX_PIN, isSet: false))
-        XCTAssertTrue(WiFiWire.isRefusedOverWiFi(VC.CLOCK.MCK_PIN, isSet: true))
+        XCTAssertTrue(WiFiWire.isRefusedOverWiFi(VC.SYS.ENTER_BOOTLOADER, isSet: true))
+        // Allowed over Wi-Fi since firmware 908d029.
+        for cmd in [VC.STORE.FACTORY_RESET, VC.INPUT.SPDIF_RX_PIN, VC.CLOCK.MCK_PIN, VC.CS.BINDING,
+                    VC.RADIO.WIFI_ENABLE, VC.RADIO.WIFI_COUNTRY] {
+            XCTAssertFalse(WiFiWire.isRefusedOverWiFi(cmd, isSet: true), "\(cmd)")
+        }
+        XCTAssertTrue(WiFiWire.isRefusedOverWiFi(VC.XPORT.UART_CONFIG, isSet: true))
         // Allowed over Wi-Fi since firmware 0ae2558.
         for pin in [VC.OUTPUT.PIN, VC.OUTPUT.PIN_R, VC.OUTPUT.ADAT_TX_PIN, VC.OUTPUT.DAC_MUTE_CONFIG] {
             XCTAssertFalse(WiFiWire.isRefusedOverWiFi(pin, isSet: true), "\(pin)")
