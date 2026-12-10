@@ -363,8 +363,8 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertEqual(m.snapshot?.openMode, true)
 
         m.disableControl(); finish(m)
-        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0x00, 0, 0, 0]))
-        XCTAssertEqual(m.snapshot?.openMode, false)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([0x04, 0, 0, 0]))
+        XCTAssertEqual(m.snapshot?.openMode, true)
     }
 
     func testForgetNetwork() {

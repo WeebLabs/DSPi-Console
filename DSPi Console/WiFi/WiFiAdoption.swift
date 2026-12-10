@@ -426,12 +426,12 @@ final class WiFiAdoption: ObservableObject {
 
     /// Switch UDP control off, keeping the stored port.  The token stays on
     /// the device and in the keychain, so switching back on needs no new one.
-    /// Open mode goes off with it, so switching back on never reopens the device.
+    /// Open mode is kept as stored, so switching back on restores the same access.
     func disableControl() {
         run(.disablingControl) { [self] in
             try ensureRadio()
             let ctrl = try readCtrlConfig()
-            let bits = ctrl.bits & ~(RadioReplies.udpBit | RadioReplies.openBit)
+            let bits = ctrl.bits & ~RadioReplies.udpBit
             try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
                                   data: RadioReplies.ctrlConfigPayload(bits: bits, port: ctrl.storedPort))
             try waitForWrite()
