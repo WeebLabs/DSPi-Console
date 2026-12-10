@@ -19,10 +19,13 @@ class AppState: ObservableObject {
     /// UI is session 1 on it, exactly like a remote client, so ordering,
     /// attribution and locks are one model for everyone.  Sharing over the
     /// network (Phase 3) adds the server in front of this same hub.
-    lazy var linkHub: LinkHub = LinkHub(
-        usb: usb,
-        policy: LinkPolicy.bundled ?? LinkPolicy.empty,
-        auth: LinkAuthStore(storeURL: LinkAuthStore.defaultURL()))
+    lazy var linkHub: LinkHub = {
+        let hub = LinkHub(usb: usb,
+                          policy: LinkPolicy.bundled ?? LinkPolicy.empty,
+                          auth: LinkAuthStore(storeURL: LinkAuthStore.defaultURL()))
+        hub.lastAttachedDefaults = .standard
+        return hub
+    }()
 
     /// The transport the whole UI drives.  It routes through the hub as the
     /// local session, and mirrors USBDevice's connection and device-list state
@@ -108,8 +111,16 @@ class AppState: ObservableObject {
         }
         wifiLinks.follow(wifiDiscovery)
         linkHub.wifiLinks = wifiLinks
+        // Fast rounds only while there is nothing to talk to: no device
+        // attached and no USB board present.
+        discoveryPace = Publishers.CombineLatest(linkHub.isDeviceAttachedPublisher, usb.$availableDevices)
+            .map { attached, usbBoards in !attached && usbBoards.isEmpty }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] idle in MainActor.assumeIsolated { self?.wifiDiscovery.setFastRounds(idle) } }
         wifiDiscovery.start()
     }
+    @MainActor private var discoveryPace: AnyCancellable?
 
     @MainActor var wifiDiscoveryWanted: Bool {
         !wifiRecords.all.isEmpty || linkClientCoordinator.lookForHubs

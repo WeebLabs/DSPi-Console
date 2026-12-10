@@ -60,6 +60,7 @@ final class WiFiLinkCoordinator {
 
     private let reachableSubject = CurrentValueSubject<[WiFiReachableDevice], Never>([])
     private let removedSubject = PassthroughSubject<String, Never>()
+    private let answeredSubject = PassthroughSubject<Set<String>, Never>()
 
     init(records: WiFiDeviceRecords, hasToken: @escaping (String) -> Bool,
          token: @escaping (String) -> Data?, clientID: Data = Data(count: WiFiWire.clientIDLength),
@@ -87,6 +88,11 @@ final class WiFiLinkCoordinator {
     var reachablePublisher: AnyPublisher<[WiFiReachableDevice], Never> { reachableSubject.eraseToAnyPublisher() }
     /// A serial whose path was dropped (forgotten, token gone, moved address).
     var pathRemovedPublisher: AnyPublisher<String, Never> { removedSubject.eraseToAnyPublisher() }
+    /// After every discovery update, the serials that answered DISCOVER within
+    /// `WiFiTuning.discoverAnswerFreshness`.
+    /// Only a powered board answers, while a Bonjour sighting can outlive a
+    /// power cut by hours, so this, not the reachable list, says a board is up.
+    var discoverAnsweredPublisher: AnyPublisher<Set<String>, Never> { answeredSubject.eraseToAnyPublisher() }
 
     func path(forSerial serial: String) -> WiFiDevicePath? { entries[serial]?.path }
     /// The address the path for `serial` sends to, for the status tooltip.
@@ -115,6 +121,11 @@ final class WiFiLinkCoordinator {
         }
         sightings = bySerial
         reconcile()
+        let now = Date()
+        answeredSubject.send(Set(bySerial.filter {
+            $0.value.sources.contains(.discover)
+                && now.timeIntervalSince($0.value.lastSeen) <= WiFiTuning.discoverAnswerFreshness
+        }.keys))
     }
 
     /// Re-read the adoption records and tokens, after an adoption or a forget.

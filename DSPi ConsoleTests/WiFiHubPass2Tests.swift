@@ -535,3 +535,206 @@ final class WiFiHubCommandSetTests: XCTestCase {
         XCTAssertTrue(rig.path?.executed.contains { VendorCommand($0.commandID) == VC.SYS.PAGE_COMMANDS } == true)
     }
 }
+
+// MARK: - Idle auto-connect
+
+/// A board that comes up on the network while nothing is connected is
+/// connected without a click, as a plugged-in USB board would be.
+final class WiFiIdleAutoConnectTests: XCTestCase {
+    private func sighting(_ s: String, sources: Set<WiFiAdvert.Source> = [.discover],
+                          open: Bool = false, holder: WiFiHolder? = nil) -> WiFiDiscoveredDevice {
+        WiFiDiscoveredDevice(id: "sn:\(s)", serial: s, mac: nil, host: "127.0.0.1", port: WiFiTuning.defaultPort,
+                             name: "Living Room", platform: 1, firmware: nil, vendorMajor: 1, wireVersion: 1,
+                             tokenProvisioned: true, bonjourInstance: "Living Room", sources: sources,
+                             lastSeen: Date(), control: WiFiControlAdvert(openMode: open, holder: holder))
+    }
+
+    private func settle(_ t: TimeInterval = 0.4) { RunLoop.main.run(until: Date().addingTimeInterval(t)) }
+
+    func testABoardAnsweringDiscoverWhileIdleIsConnected() {
+        let rig = Rig(attachUSB: false)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+        rig.links.update(discovered: [sighting(serial)])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+        XCTAssertTrue(rig.transport.isConnected)
+        XCTAssertEqual(rig.transport.selectedDevice?.serial, serial)
+        XCTAssertEqual(rig.path?.wantsNotifications, true)
+    }
+
+    func testABonjourOnlySightingIsNotContacted() {
+        let rig = Rig(attachUSB: false)
+        rig.links.update(discovered: [sighting(serial, sources: [.bonjour])])
+        settle()
+        XCTAssertEqual(rig.path?.probes ?? 0, 0, "a stale advert is no sign the board is up")
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+    }
+
+    /// The real sequence: a Bonjour record outlives the power cut, so the
+    /// list never changes; the first DISCOVER answer is what connects.
+    func testAStaleBonjourListingThenADiscoverAnswerConnects() {
+        let rig = Rig(attachUSB: false)
+        rig.links.update(discovered: [sighting(serial, sources: [.bonjour])])
+        rig.links.update(discovered: [sighting(serial, sources: [.bonjour])])
+        settle(0.2)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+        rig.links.update(discovered: [sighting(serial, sources: [.bonjour, .discover])])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+    }
+
+    func testAfterTheGraceRunsOutTheNextDiscoverAnswerConnects() {
+        let rig = Rig()
+        rig.hub.registry.offlineGrace = 0.3
+        rig.links.update(discovered: [sighting(serial, sources: [.bonjour])])
+        rig.path?.answers = false
+        rig.unplug()
+        XCTAssertTrue(spin { rig.hub.wifiRetrySerial == serial })
+        XCTAssertTrue(spin { rig.hub.wifiRetrySerial == nil }, "the grace runs out")
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+
+        rig.path?.answers = true
+        rig.links.update(discovered: [sighting(serial, sources: [.bonjour, .discover])])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+    }
+
+    func testABoardAnotherControllerHoldsIsNotContactedAndRaisesNoPrompt() {
+        let rig = Rig(attachUSB: false)
+        let studio = WiFiHolder(clientID: Data([2, 2, 2, 2, 2, 2, 2, 2]), name: "Studio Mac")
+        rig.links.update(discovered: [sighting(serial, holder: studio)])
+        settle()
+        XCTAssertEqual(rig.path?.probes ?? 0, 0)
+        XCTAssertNil(rig.hub.wifiConflict)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+    }
+
+    func testABoardThatRefusedThisMacIsNeverAutoConnected() {
+        let rig = Rig(attachUSB: false)
+        rig.path?.refuse(.controlTaken(by: "Studio Mac"))
+        let probes = rig.path?.probes ?? 0
+        rig.links.update(discovered: [sighting(serial)])
+        rig.links.update(discovered: [sighting(serial)])
+        settle()
+        XCTAssertEqual(rig.path?.probes, probes)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+    }
+
+    func testAnOpenUSBBoardBlocksAutoConnect() {
+        let rig = Rig(attachUSB: false)
+        rig.usb.availableDevices = [DSPiDevice(serial: otherSerial, locationID: 1)]
+        rig.hub.usbDeviceFactory = { _ in nil }
+        rig.hub.stopsProbing = { _ in true }   // a legacy board, open but never attached
+        rig.hub.usbConnectionChanged(connected: true, generation: 1)
+        rig.links.update(discovered: [sighting(serial)])
+        settle()
+        XCTAssertEqual(rig.path?.probes ?? 0, 0, "the board on USB keeps the view")
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+    }
+
+    func testUSBPluggedDuringTheAttemptWins() {
+        let rig = Rig(attachUSB: false)
+        rig.path?.answers = false
+        rig.links.update(discovered: [sighting(serial)])
+        XCTAssertTrue(spin { (rig.path?.probes ?? 0) == 1 })
+        rig.plug(generation: 1)
+        settle()
+        XCTAssertEqual(rig.hub.attachment, HubAttachment(serial: serial, link: .usb))
+    }
+
+    func testAFailedAttemptIsSilentAndWaitsOutTheCooldown() {
+        let rig = Rig(attachUSB: false)
+        rig.hub.wifiAutoConnectCooldown = 1.5
+        rig.path?.answers = false
+        rig.links.update(discovered: [sighting(serial)])
+        XCTAssertTrue(spin { (rig.path?.probes ?? 0) == 1 })
+        settle(0.6)   // well past the 0.2 s connect window
+        XCTAssertNil(rig.transport.errorMessage, "no error for an attempt nobody asked for")
+        rig.links.update(discovered: [sighting(serial)])
+        settle(0.1)
+        XCTAssertEqual(rig.path?.probes, 1, "inside the cooldown")
+
+        rig.path?.answers = true
+        settle(1.5)
+        rig.links.update(discovered: [sighting(serial)])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+    }
+
+    private func remember(_ s: String, in rig: Rig) {
+        let defaults = UserDefaults(suiteName: "wifi-auto-\(UUID().uuidString)")!
+        defaults.set(s, forKey: LinkHub.lastAttachedKey)
+        rig.hub.lastAttachedDefaults = defaults
+    }
+
+    /// An open-mode board may be anyone's on a shared network.
+    func testAnOpenModeBoardIsNotTakenUnlessItWasTheLastAttached() {
+        let rig = Rig(tokens: [:], adopt: [], attachUSB: false)
+        rig.links.update(discovered: [sighting(serial, open: true)])
+        settle()
+        XCTAssertEqual(rig.path?.probes ?? 0, 0)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+    }
+
+    func testTheLastAttachedOpenModeBoardIsConnected() {
+        let rig = Rig(tokens: [:], adopt: [], attachUSB: false)
+        remember(serial, in: rig)
+        rig.links.update(discovered: [sighting(serial, open: true)])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+    }
+
+    func testAnAdoptedBoardConnectsWhileAStrangersOpenOneIsLeftAlone() {
+        let rig = Rig(tokens: [otherSerial: token], adopt: [otherSerial], attachUSB: false)
+        rig.links.update(discovered: [sighting(serial, open: true), sighting(otherSerial)])
+        XCTAssertTrue(spin { rig.hub.isDeviceAttached })
+        XCTAssertEqual(rig.hub.attachment, HubAttachment(serial: otherSerial, link: .wifi))
+        XCTAssertEqual((rig.links.path(forSerial: serial) as? FakeWiFiPath)?.probes ?? 0, 0)
+    }
+
+    func testTheLastAttachedBoardIsWaitedForThroughOneMiss() {
+        let rig = Rig(tokens: [serial: token, otherSerial: token], adopt: [serial, otherSerial], attachUSB: false)
+        remember(otherSerial, in: rig)
+        rig.hub.wifiAutoConnectCooldown = 5
+        let preferred = rig.links.path(forSerial: otherSerial) as? FakeWiFiPath
+        preferred?.answers = false
+        rig.links.update(discovered: [sighting(serial), sighting(otherSerial)])
+        XCTAssertTrue(spin { (preferred?.probes ?? 0) == 1 })
+        settle(0.5)   // the miss is recorded
+        rig.links.update(discovered: [sighting(serial), sighting(otherSerial)])
+        settle()
+        XCTAssertFalse(rig.hub.isDeviceAttached, "the other board does not take its place")
+        XCTAssertEqual(rig.path?.probes ?? 0, 0)
+    }
+
+    /// A click on the red dot while an automatic attempt runs on the same
+    /// path: the superseded attempt must not stop the path under the click.
+    func testAClickDuringAnAutoAttemptIsNotUndone() {
+        let rig = Rig(attachUSB: false)
+        rig.hub.wifiConnectWindow = 0.6
+        rig.path?.answers = false
+        rig.links.update(discovered: [sighting(serial)])
+        XCTAssertTrue(spin { (rig.path?.probes ?? 0) == 1 })
+        settle(0.3)
+        let stops = rig.path?.stops ?? 0
+        rig.hub.selectWiFiDevice(serial: serial)   // still pending: the board does not answer yet
+        settle(0.45)   // the auto attempt's window has closed; the click's has not
+        XCTAssertEqual(rig.hub.wifiFocus, serial, "the click is still in flight")
+        XCTAssertEqual(rig.path?.stops, stops, "the superseded attempt left the path running")
+    }
+
+    func testAnAttemptThatFinishesAfterTheGateClosesIsDropped() {
+        let rig = Rig(attachUSB: false)
+        var calls = 0
+        rig.hub.wifiAutoConnectAllowed = { calls += 1; return calls == 1 }   // closes mid-attempt
+        rig.links.update(discovered: [sighting(serial)])
+        XCTAssertTrue(spin { (rig.path?.probes ?? 0) == 1 })
+        settle()
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+        XCTAssertGreaterThan(rig.path?.stops ?? 0, 0, "the path is stopped again")
+    }
+
+    func testTheGateStopsAutoConnect() {
+        let rig = Rig(attachUSB: false)
+        rig.hub.wifiAutoConnectAllowed = { false }   // a remote a person picked is active
+        rig.links.update(discovered: [sighting(serial)])
+        settle()
+        XCTAssertEqual(rig.path?.probes ?? 0, 0)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+    }
+}

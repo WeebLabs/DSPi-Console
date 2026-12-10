@@ -119,6 +119,12 @@ final class HubTransport: DeviceTransport, ObservableObject {
     }
     /// Take Control of a device another controller holds over Wi-Fi.
     func takeWiFiControl(serial: String) { hub.takeWiFiControl(serial: serial) }
+
+    /// Lets the composite stop the hub auto-connecting a Wi-Fi device while
+    /// the view model is on a remote device a person picked.
+    func setWiFiAutoConnectGate(_ allowed: @escaping () -> Bool) {
+        hub.wifiAutoConnectAllowed = allowed
+    }
     func reconnect() { usb.reconnect() }
     func disconnect() {
         hub.releaseWiFi()

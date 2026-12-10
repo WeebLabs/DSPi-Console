@@ -120,6 +120,8 @@ final class WiFiDiscoverRound {
     private var completion: (([WiFiAdvert]) -> Void)?
     private var replies: [WiFiAdvert] = []
     private var seenHosts = Set<String>()
+    /// Each reply as it arrives, so a board is listed without waiting out the listen.
+    var onReply: ((WiFiAdvert) -> Void)?
 
     init(socket: WiFiDiscoverSocket, destinations: [WiFiAddress], listen: TimeInterval = WiFiTuning.discoverListen,
          seq: UInt16, completion: @escaping ([WiFiAdvert]) -> Void) {
@@ -163,6 +165,7 @@ final class WiFiDiscoverRound {
               let advert = WiFiWire.parseDiscoverReply(datagram, host: host) else { return }
         seenHosts.insert(host)
         replies.append(advert)
+        onReply?(advert)
     }
 
     /// Close the socket and report.  Later calls do nothing.
@@ -603,10 +606,13 @@ enum WiFiDiscoveryMerger {
 }
 
 /// Every live sighting.  DISCOVER sightings are keyed by source IP and expire
-/// after `maxMissedRounds` rounds without a reply or `maxAge` seconds.  Bonjour
-/// sightings are keyed by instance and last until the browse withdraws them.
+/// after `maxMissedRounds` rounds without a reply once `minMissedAge` has
+/// passed (so faster rounds do not drop a board sooner), or after `maxAge`.
+/// Bonjour sightings are keyed by instance and last until the browse
+/// withdraws them.
 struct WiFiSightingTable {
     var maxMissedRounds = 3
+    var minMissedAge: TimeInterval = 10
     var maxAge: TimeInterval = 30
 
     struct Entry: Equatable {
@@ -627,20 +633,35 @@ struct WiFiSightingTable {
         expire(now: now)
     }
 
+    /// One DISCOVER reply, applied as it arrives; the round's end still counts misses.
+    mutating func applyReply(_ reply: WiFiAdvert, at now: Date) {
+        guard reply.source == .discover else { return }
+        discovered[reply.host] = Entry(advert: reply, lastSeen: now)
+    }
+
     /// Replace the Bonjour sightings with the browse's current set.  An
-    /// unchanged advert keeps its time.
-    mutating func setBonjour(_ adverts: [WiFiAdvert], at now: Date) {
+    /// unchanged advert keeps its time.  Returns whether any advert is new or changed.
+    @discardableResult
+    mutating func setBonjour(_ adverts: [WiFiAdvert], at now: Date) -> Bool {
         var next: [String: Entry] = [:]
+        var arrived = false
         for a in adverts {
             guard let name = a.instance else { continue }
-            if let old = browsed[name], old.advert == a { next[name] = old } else { next[name] = Entry(advert: a, lastSeen: now) }
+            if let old = browsed[name], old.advert == a {
+                next[name] = old
+            } else {
+                next[name] = Entry(advert: a, lastSeen: now)
+                arrived = true
+            }
         }
         browsed = next
+        return arrived
     }
 
     mutating func expire(now: Date) {
         discovered = discovered.filter {
-            $0.value.missedRounds < maxMissedRounds && now.timeIntervalSince($0.value.lastSeen) < maxAge
+            let age = now.timeIntervalSince($0.value.lastSeen)
+            return age < maxAge && ($0.value.missedRounds < maxMissedRounds || age < minMissedAge)
         }
     }
 
@@ -662,6 +683,9 @@ struct WiFiSightingTable {
 @MainActor
 final class WiFiDiscovery: ObservableObject {
     nonisolated static let defaultRoundInterval: TimeInterval = 5
+    /// Round interval while the Console has no device, so a board that comes
+    /// up is listed and connected about a second after it can answer.
+    nonisolated static let idleRoundInterval: TimeInterval = 1
 
     @Published private(set) var devices: [WiFiDiscoveredDevice] = []
     var devicesPublisher: AnyPublisher<[WiFiDiscoveredDevice], Never> { $devices.eraseToAnyPublisher() }
@@ -674,6 +698,10 @@ final class WiFiDiscovery: ObservableObject {
     var knownAddresses: [WiFiAddress] = []
     var roundInterval: TimeInterval
     var listenTime: TimeInterval = WiFiTuning.discoverListen
+    /// The interval and listen given at start, restored when fast rounds end.
+    private var baseRoundInterval: TimeInterval?
+    private var baseListenTime: TimeInterval?
+    private(set) var fastRounds = false
     var table = WiFiSightingTable()
 
     private let socketFactory: () -> WiFiDiscoverSocket?
@@ -719,6 +747,23 @@ final class WiFiDiscovery: ObservableObject {
         publish()
     }
 
+    /// Rounds every `idleRoundInterval` while the Console has no device, the
+    /// normal pace otherwise.  The listen is kept inside the shorter interval.
+    func setFastRounds(_ fast: Bool) {
+        guard fast != fastRounds else { return }
+        fastRounds = fast
+        if fast {
+            baseRoundInterval = roundInterval
+            baseListenTime = listenTime
+            roundInterval = min(roundInterval, Self.idleRoundInterval)
+            listenTime = min(listenTime, roundInterval * 0.8)
+            refresh()   // reschedules at the new pace
+        } else {
+            roundInterval = baseRoundInterval ?? roundInterval
+            listenTime = baseListenTime ?? listenTime
+        }
+    }
+
     /// A DISCOVER round now, or straight after the one in flight.
     func refresh() {
         guard isRunning else { return }
@@ -731,7 +776,8 @@ final class WiFiDiscovery: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.isRunning else { return }
             self.nextRound = nil
-            if self.round == nil { self.runRound() }
+            // A round still listening runs the next one when it ends.
+            if self.round == nil { self.runRound() } else { self.refreshPending = true }
         }
         nextRound = work
         DispatchQueue.main.asyncAfter(deadline: .now() + roundInterval, execute: work)
@@ -746,6 +792,7 @@ final class WiFiDiscovery: ObservableObject {
         let r = WiFiDiscoverRound(socket: socket, destinations: dests, listen: listenTime, seq: seq) { [weak self] replies in
             self?.roundFinished(replies)
         }
+        r.onReply = { [weak self] advert in self?.replyArrived(advert) }
         round = r
         r.start()
     }
@@ -762,12 +809,20 @@ final class WiFiDiscovery: ObservableObject {
         }
     }
 
+    private func replyArrived(_ advert: WiFiAdvert) {
+        guard isRunning else { return }
+        table.applyReply(advert, at: now())
+        publish()
+    }
+
+    /// A new or changed advert is often a board that just booted: ask it at once.
     private func bonjourChanged(_ adverts: [WiFiAdvert]) {
         guard isRunning else { return }
         let t = now()
-        table.setBonjour(adverts, at: t)
+        let arrived = table.setBonjour(adverts, at: t)
         table.expire(now: t)
         publish()
+        if arrived { refresh() }
     }
 
     private func publish() {

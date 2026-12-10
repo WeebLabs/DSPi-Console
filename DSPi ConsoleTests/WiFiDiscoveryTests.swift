@@ -277,10 +277,13 @@ final class WiFiDiscoveryTests: XCTestCase {
         XCTAssertEqual(sock.sent.map(\.1.host), ["255.255.255.255", "192.0.2.255"])
         sock.handler?(discoverReply(), "192.0.2.20")
         let published = expectation(description: "published")
+        published.assertForOverFulfill = false   // published again when the round ends
         let sub = disco.$devices.sink { if $0.count == 1 { published.fulfill() } }
-        wait(for: [published], timeout: 5)
+        wait(for: [published], timeout: 5)   // listed as the reply arrives
+        let deadline = Date().addingTimeInterval(5)
+        while disco.roundsCompleted == 0, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         XCTAssertEqual(disco.roundsCompleted, 1)
-        XCTAssertEqual(disco.devices.first?.host, "192.0.2.20")
+        XCTAssertEqual(disco.devices.first?.host, "192.0.2.20", "still listed after the round ends")
         sub.cancel()
         disco.stop()
         XCTAssertEqual(disco.devices, [])
@@ -337,5 +340,58 @@ final class WiFiDiscoveryTests: XCTestCase {
         XCTAssertEqual(got.first?.host, "127.0.0.1")
         XCTAssertEqual(got.first?.serial, Self.serial)
         XCTAssertEqual(got.first?.port, WiFiTuning.defaultPort)
+    }
+
+    // MARK: - Pace
+
+    func testAReplyIsListedBeforeTheListenEnds() {
+        let sock = CapturingSocket()
+        let disco = WiFiDiscovery(socketFactory: { sock }, interfaces: { [] }, bonjour: { nil }, roundInterval: 3600)
+        disco.listenTime = 3600
+        disco.start()
+        defer { disco.stop() }
+        sock.handler?(discoverReply(), "192.0.2.10")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(disco.devices.map(\.serial), [Self.serial])
+        XCTAssertEqual(disco.roundsCompleted, 0, "listed while the round still listens")
+    }
+
+    func testFastRoundsShortenTheIntervalAndListenThenRestoreThem() {
+        let disco = WiFiDiscovery(socketFactory: { CapturingSocket() }, interfaces: { [] }, bonjour: { nil },
+                                  roundInterval: 5)
+        disco.setFastRounds(true)
+        XCTAssertEqual(disco.roundInterval, WiFiDiscovery.idleRoundInterval)
+        XCTAssertLessThan(disco.listenTime, disco.roundInterval)
+        disco.setFastRounds(false)
+        XCTAssertEqual(disco.roundInterval, 5)
+        XCTAssertEqual(disco.listenTime, WiFiTuning.discoverListen)
+    }
+
+    func testFastRoundsKeepRunningWhenTheListenOverlapsTheInterval() {
+        let disco = WiFiDiscovery(socketFactory: { CapturingSocket() }, interfaces: { [] }, bonjour: { nil },
+                                  roundInterval: 0.1)
+        disco.listenTime = 0.15   // longer than the interval
+        disco.start()
+        defer { disco.stop() }
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+        XCTAssertGreaterThanOrEqual(disco.roundsCompleted, 3, "a busy round hands on to the next")
+    }
+
+    func testMissedRoundsDoNotExpireABoardBeforeTheMinimumAge() {
+        var table = WiFiSightingTable()
+        let t = Date(timeIntervalSince1970: 1000)
+        table.applyRound([discoverAdvert(host: "192.0.2.10")], at: t)
+        for i in 1...4 { table.applyRound([], at: t.addingTimeInterval(Double(i))) }
+        XCTAssertEqual(table.devices.count, 1, "four 1 s rounds missed, still inside the minimum age")
+        table.applyRound([], at: t.addingTimeInterval(11))
+        XCTAssertEqual(table.devices.count, 0)
+    }
+
+    func testANewBonjourAdvertIsReported() {
+        var table = WiFiSightingTable()
+        let t = Date(timeIntervalSince1970: 1000)
+        let a = bonjourAdvert(host: "192.0.2.10", serial: Self.serial)
+        XCTAssertTrue(table.setBonjour([a], at: t))
+        XCTAssertFalse(table.setBonjour([a], at: t.addingTimeInterval(1)), "unchanged")
     }
 }

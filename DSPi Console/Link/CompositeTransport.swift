@@ -92,6 +92,12 @@ final class CompositeTransport: DeviceTransport {
             }
         localSelectedCancellable = local.selectedDevicePublisher
             .sink { [weak self] device in self?.localSelectionChanged(device) }
+        // A remote a person picked keeps the view; one the auto-select picked
+        // yields to a local board anyway (localSelectionChanged).
+        local.setWiFiAutoConnectGate { [weak self] in
+            guard let self else { return true }
+            return self.active === self.local || self.remoteWasAutoSelected
+        }
     }
 
     /// A board USBDevice has opened takes back from a remote it picked on its

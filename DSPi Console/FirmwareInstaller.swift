@@ -124,6 +124,21 @@ struct ViewModelFirmwareVerifier: FirmwareVerifying {
 
 // MARK: - Installer
 
+/// Whether any installer is mid-install, so the hub does not auto-connect a
+/// Wi-Fi board while the installer waits for the flashed one to come back.
+final class FirmwareInstallActivity {
+    static let shared = FirmwareInstallActivity()
+    private let lock = NSLock()
+    private var active = Set<ObjectIdentifier>()
+
+    var isActive: Bool { lock.lock(); defer { lock.unlock() }; return !active.isEmpty }
+
+    func set(_ installer: ObjectIdentifier, active on: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        if on { active.insert(installer) } else { active.remove(installer) }
+    }
+}
+
 enum FirmwareInstallState: Equatable {
     case idle
     /// Nothing in BOOTSEL yet.
@@ -141,6 +156,17 @@ enum FirmwareInstallState: Equatable {
     case failed(FirmwareInstallError)
 }
 
+extension FirmwareInstallState {
+    /// A board is in BOOTSEL or being written, or the flashed one is coming
+    /// back.  Merely watching for a board (`.waitingForBoard`) does not count.
+    var holdsABoard: Bool {
+        switch self {
+        case .idle, .waitingForBoard, .verified, .failed: return false
+        case .waitingForVolume, .ready, .writing, .waitingForDevice: return true
+        }
+    }
+}
+
 /// Detects a board in BOOTSEL, writes the bundled UF2 to it, and confirms the
 /// device came back running what we wrote.
 ///
@@ -149,7 +175,23 @@ enum FirmwareInstallState: Equatable {
 /// own the confirmation UI.  Used by the Getting Started wizard, by
 /// Tools > Firmware Update, and by the version-mismatch banner.
 final class FirmwareInstaller: ObservableObject {
-    @Published private(set) var state: FirmwareInstallState = .idle
+    @Published private(set) var state: FirmwareInstallState = .idle {
+        didSet { publishActivity() }
+    }
+    /// Between beginWatching and stopWatching.
+    private var watching = false {
+        didSet { publishActivity() }
+    }
+
+    /// Tells the hub not to auto-connect a Wi-Fi board while this installer
+    /// is committed to an update or holds a board, so the device it verifies
+    /// is the flashed one.  An open window that is only watching does not count.
+    private func publishActivity() {
+        let active = armed || ((watching || installing) && state.holdsABoard)
+        FirmwareInstallActivity.shared.set(ObjectIdentifier(self), active: active)
+    }
+
+    deinit { FirmwareInstallActivity.shared.set(ObjectIdentifier(self), active: false) }
 
     /// Fraction of the image that must be out before a write error is read as
     /// the board rebooting rather than as a failure.  The RP2 ROM loader
@@ -200,7 +242,9 @@ final class FirmwareInstaller: ObservableObject {
     /// overwritten by the next poll tick.  Before an install, detection stays
     /// live: a failure it reported is only ever a description of what is
     /// plugged in right now, and must give way when that changes.
-    private var installing = false
+    private var installing = false {
+        didSet { publishActivity() }
+    }
 
     /// When the current board was first seen without a drive.
     private var volumeWaitStarted: Date?
@@ -209,7 +253,9 @@ final class FirmwareInstaller: ObservableObject {
     /// without asking again.  Kept here rather than in the view because the
     /// board may be ready before the user commits, or commit before the board
     /// is ready, and only one of those two orders is a state *change*.
-    private var armed = false
+    private var armed = false {
+        didSet { publishActivity() }
+    }
 
     init(locator: BootloaderLocating,
          verifier: FirmwareVerifying,
@@ -227,6 +273,7 @@ final class FirmwareInstaller: ObservableObject {
     /// Begin watching for boards.  `state` tracks what is attached until
     /// `install` is called.
     func beginWatching() {
+        watching = true
         locator.onChange = { [weak self] boards in
             self?.applyBoards(boards)
         }
@@ -235,6 +282,7 @@ final class FirmwareInstaller: ObservableObject {
     }
 
     func stopWatching() {
+        watching = false
         locator.onChange = nil
         locator.stop()
     }

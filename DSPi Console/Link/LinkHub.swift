@@ -156,9 +156,30 @@ final class LinkHub {
     /// The serial being retried, for tests and the status row.
     var wifiRetrySerial: String? { wifiRetry?.serial }
     private var wifiLinksCancellables = Set<AnyCancellable>()
+    /// False while something outside the hub owns the choice of device: a
+    /// remote device a person picked, or a firmware install.  Main queue.
+    var wifiAutoConnectAllowed: () -> Bool = { true }
+    /// Pause after a failed automatic connect before that device is tried again.
+    var wifiAutoConnectCooldown: TimeInterval = WiFiTuning.autoConnectCooldown
+    private var wifiAutoFailedAt: [String: Date] = [:]
+    /// Failed automatic connects in a row, per serial.  The last attached
+    /// board is waited for through its cooldown only while this stays low.
+    private var wifiAutoFailures: [String: Int] = [:]
+    /// Keeps the last attached serial across launches, so auto-connect prefers
+    /// it.  nil keeps it in memory only (tests).
+    var lastAttachedDefaults: UserDefaults? {
+        didSet { lastAttachedSerial = lastAttachedDefaults?.string(forKey: Self.lastAttachedKey) }
+    }
+    static let lastAttachedKey = "LinkHub.lastAttachedSerial"
+    private(set) var lastAttachedSerial: String? {
+        didSet { lastAttachedDefaults?.set(lastAttachedSerial, forKey: Self.lastAttachedKey) }
+    }
     private var wifiLivenessCancellable: AnyCancellable?
     /// The pending Wi-Fi connect; a newer one or a USB takeover replaces it.
     private var wifiAttempt: UUID?
+    /// The path the pending connect runs on.  A superseded attempt leaves it
+    /// running when the newer one uses it too (a click during an auto attempt).
+    private var wifiAttemptPath: WiFiDevicePath?
 
     /// Sessions by id.  The local UI is always session 1; remote sessions get
     /// ids from 2 up.  Session 0xFFFF is the hub's own internal session, used
@@ -400,6 +421,7 @@ final class LinkHub {
 
         if info.link != .wifi { setWiFiFocus(nil) }
         wifiRetry = nil
+        if lastAttachedSerial != info.serial { lastAttachedSerial = info.serial }
         attachmentSubject.send(HubAttachment(serial: info.serial, link: info.link))
         attachedSubject.send(true)
         warmSnapshot()
@@ -931,6 +953,71 @@ final class LinkHub {
         links.pathRemovedPublisher
             .sink { [weak self] serial in self?.wifiPathRemoved(serial) }
             .store(in: &wifiLinksCancellables)
+        links.discoverAnsweredPublisher
+            .sink { [weak self] serials in self?.autoConnectIfIdle(answering: serials) }
+            .store(in: &wifiLinksCancellables)
+    }
+
+    /// With no device attached, nothing on its way and no USB board present,
+    /// connect a Wi-Fi device that just answered DISCOVER, as a plugged-in USB
+    /// board would be.  The last attached device comes first, then adopted
+    /// ones; an open-mode board, which may belong to anyone on the network,
+    /// only when it is the last attached.  A device another controller holds,
+    /// or that refused this Mac, is never contacted, and a failure stays
+    /// silent: no error, no conflict prompt.  USB still wins, since no focus
+    /// is set.
+    private func autoConnectIfIdle(answering serials: Set<String>) {
+        guard !serials.isEmpty, wifiAttempt == nil, wifiRetry == nil, !autoConnectBlocked,
+              let links = wifiLinks else { return }
+        let last = lastAttachedSerial
+        let eligible = links.reachable.filter { d in
+            guard serials.contains(d.serial), d.heldBy == nil, wifiHeldElsewhere[d.serial] == nil,
+                  !d.openMode || d.serial == last,
+                  links.holder(forSerial: d.serial) == nil,
+                  let path = links.path(forSerial: d.serial), path.accessProblem == nil else { return false }
+            return true
+        }
+        let now = Date()
+        func coolingDown(_ serial: String) -> Bool {
+            wifiAutoFailedAt[serial].map { now.timeIntervalSince($0) < wifiAutoConnectCooldown } ?? false
+        }
+        // A transient miss of the last attached board should not hand the
+        // Console to another one; after a few misses in a row, it may.
+        if let last, eligible.contains(where: { $0.serial == last }), coolingDown(last),
+           (wifiAutoFailures[last] ?? 0) < Self.autoConnectPreferredMisses { return }
+        guard let pick = eligible.filter({ !coolingDown($0.serial) }).min(by: { a, b in
+            (a.serial == last ? 0 : 1, a.openMode ? 1 : 0, a.serial)
+                < (b.serial == last ? 0 : 1, b.openMode ? 1 : 0, b.serial)
+        }), let path = links.path(forSerial: pick.serial) else { return }
+        let serial = pick.serial
+        connectWiFi(path, serial: serial) { [weak self] info in
+            guard let self else { return }
+            // Anything that would have stopped the attempt may have happened meanwhile.
+            guard var info, !self.autoConnectBlocked else {
+                if info == nil {
+                    self.wifiAutoFailedAt[serial] = Date()
+                    self.wifiAutoFailures[serial, default: 0] += 1
+                } else if self.currentWiFiPath !== path {
+                    path.stop()
+                }
+                return
+            }
+            self.wifiAutoFailedAt[serial] = nil
+            self.wifiAutoFailures[serial] = nil
+            info.link = .wifi
+            self.attachDevice(path, info: info)
+            self.bindWiFi(path)
+        }
+    }
+
+    private static let autoConnectPreferredMisses = 3
+
+    /// Something holds the device choice: an attached or arriving device, a
+    /// USB board (one never attached, like a legacy board, included), a
+    /// remote device a person picked, or a firmware install.
+    private var autoConnectBlocked: Bool {
+        isDeviceAttached || wifiFocus != nil || usbGeneration != nil || !usb.availableDevices.isEmpty
+            || !wifiAutoConnectAllowed() || FirmwareInstallActivity.shared.isActive
     }
 
     private func setWiFiFocus(_ serial: String?) {
@@ -1113,16 +1200,19 @@ final class LinkHub {
                              completion: @escaping (HubDeviceInfo?) -> Void) {
         let attempt = UUID()
         wifiAttempt = attempt
+        wifiAttemptPath = path
         let once = HubOnce()
         let finish: (HubDeviceInfo?) -> Void = { [weak self] info in
             guard once.claim() else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
                 guard self.wifiAttempt == attempt else {
-                    if self.currentWiFiPath !== path { path.stop() }
+                    let reused = self.wifiAttempt != nil && self.wifiAttemptPath === path
+                    if self.currentWiFiPath !== path, !reused { path.stop() }
                     return
                 }
                 self.wifiAttempt = nil
+                self.wifiAttemptPath = nil
                 if info == nil { path.stop() }
                 completion(info)
             }

@@ -44,6 +44,11 @@ enum WiFiTuning {
     /// Pause between attempts to reach a dropped device again; the hub keeps
     /// trying for the registry's offline grace (60 s).
     static let reconnectInterval: TimeInterval = 3
+    /// After a failed automatic connect to an idle-discovered device, how long
+    /// before that device is tried again.
+    static let autoConnectCooldown: TimeInterval = 15
+    /// How recent a DISCOVER answer must be to count as the board being up.
+    static let discoverAnswerFreshness: TimeInterval = 3
     /// Ceiling on all Link polls the hub sends one device over Wi-Fi.  The bench
     /// kept audio clean through a 200 req/s soak; 50 leaves a 4x margin for the
     /// UI's own reads and a radio shared with Bluetooth.
