@@ -36,6 +36,8 @@ enum VC {
         static let CORE1_MODE = VendorCommand(0x0123)
         /// Board name, NUL padded; a SET keeps at most 31 bytes. GET and SET.
         static let DEVICE_NAME = VendorCommand(0x0124)
+        /// GET u8 LED mode, flags (1 write queued), 0, 0. SET u8 mode: 0 blink at 1 Hz, 1 solid, 2 off (else VC_ERR_VALUE); takes effect at once on every board type and is stored device-wide (not per preset, kept by factory reset). GET and SET.
+        static let LED = VendorCommand(0x0125)
         /// Reboot into the USB bootloader after the reply has gone out. SET.
         static let ENTER_BOOTLOADER = VendorCommand(0x0130)
         /// clk_sys Hz, sample rate Hz, core mV, temperature cdeg, CPU loads. GET.
@@ -588,7 +590,7 @@ enum VC {
         static let NET_STATUS = VendorCommand(0x0D30)
         /// u8 state (0 off, 1 joining group, 2 probing, 3 announcing, 4 on, 5 goodbye), flags (1 UDP control on, 2 groups in the radio's list, 4 list change in flight, 8 address held), renames, IGMP reports owed; char[16] host label, NUL padded (.local omitted); u16 SRV port; u8 answers owed (bits), legacy answers owed; u8[4] advertised IP; u32 ms to the next timed step; u16 queries, answered, responses, legacy replies, known-answer omissions, rate-limit holds, probes, conflicts, malformed, IGMP queries, IGMP reports, sends lost. GET, DSPI_RADIO builds only.
         static let MDNS_STATUS = VendorCommand(0x0D31)
-        /// GET u8 stored enable bits (1 UDP, 2 BLE, 4 open mode: no token check), flags (1 token provisioned, 2 write queued, 4 UDP live, 8 open mode live); u16 stored port (0 default), port in use; u8 queued bits, 0. SET u8 enable bits, u8 0, u16 port (0 default, else 1024 or above). GET and SET, DSPI_RADIO builds only.
+        /// GET u8 stored enable bits (1 UDP, 2 BLE, 4 open mode: no token check), flags (1 token provisioned, 2 write queued, 4 UDP live, 8 open mode live, 16 BLE live); u16 stored port (0 default), port in use; u8 queued bits, 0. SET u8 enable bits, u8 0, u16 port (0 default, else 1024 or above). GET and SET, DSPI_RADIO builds only.
         static let CTRL_CONFIG = VendorCommand(0x0D40)
         /// SET only: the 8-byte wireless control token; all zero removes it. Never readable. SET, DSPI_RADIO builds only.
         static let CTRL_TOKEN = VendorCommand(0x0D41)
@@ -600,10 +602,12 @@ enum VC {
         static let AIRPLAY_STATUS = VendorCommand(0x0D44)
         /// GET wValue 0 this session, 1 every session: u8 flags (1 leased, 2 ring on, 4 playing, 8 timeline locked, 16 key ready), wValue, u16 counter count; u16 ring bytes, latency ms in use, latency ms set (0 default), default ms, ring bytes now, packets now; u16[5] worst unit us (RSA, begin, reply part, consumer, AES); u16 0; i32 sender clock 0.01 ppm; i32[5] maxima then i32[5] minima (underrun packets, ring bytes, ring packets, sync lead us, sender latency frames); u32 counters (count above); u32 background us and steps since the last clear; u16 steps past 100 us, 0. SET u8 bits (1 clear every AirPlay counter, 2 set the latency), u16 latency ms (0 default, else 20 to 2000) when bit 2. Little-endian. GET and SET, defined(DSPI_RADIO_AIRPLAY) builds only.
         static let AIRPLAY_STREAM = VendorCommand(0x0D45)
-        /// u8 flags (1 held, 2 open mode live, 4 holder anonymous, 8 control-taken notice owed), 0; u16 holder ms left; u8[4] holder IP; u16 holder port; u8[8] holder client ID; char[24] holder name, NUL padded; u16 claims, takeovers, reclaims, IN_USE answers, releases, lapses, control-taken notices sent. GET, DSPI_RADIO builds only.
+        /// u8 flags (1 held, 2 open mode live, 4 holder anonymous, 8 control-taken notice owed, 16 holder on BLE: IP and port 0), 0; u16 holder ms left; u8[4] holder IP; u16 holder port; u8[8] holder client ID; char[24] holder name, NUL padded; u16 claims, takeovers, reclaims, IN_USE answers, releases, lapses, control-taken notices sent. GET, DSPI_RADIO builds only.
         static let CTRL_HOLDER = VendorCommand(0x0D46)
-        /// SET (UDP holder only, else VC_ERR_BLOCKED): u16 interval ms (0 ends it, else clamped to 33 to 5000), u16 section mask (bit n = section id n, 1 to 8; section 2 is sent only while the analyser runs), u16 RTA channel mask, u16 slow mask (sections sent every slow divider-th push), u8 slow divider (0 = 1), u8 0. GET: u8 flags (1 subscribed, 2 second part owed), why the last subscription ended (0 none, 1 unsubscribed, 2 BYE, 3 holder changed, 4 holder lapsed, 5 control config, 6 token, 7 radio restart, 8 address lost); u16 interval ms, section mask in effect, RTA channel mask, slow mask; u8 slow divider, subscription epoch (+1 each time a subscription starts from off; header byte 12 of every push); u16 next sequence, datagrams sent, pushes skipped, sections cut, worst build us, last build us. GET and SET, DSPI_RADIO builds only.
+        /// SET (the UDP or BLE holder only, else VC_ERR_BLOCKED): u16 interval ms (0 ends it, else clamped to 33 to 5000; 250 to 5000 for a BLE holder), u16 section mask (bit n = section id n, 1 to 8; section 2 is sent only while the analyser runs), u16 RTA channel mask, u16 slow mask (sections sent every slow divider-th push), u8 slow divider (0 = 1), u8 0. GET: u8 flags (1 subscribed, 2 second part owed), why the last subscription ended (0 none, 1 unsubscribed, 2 BYE, 3 holder changed, 4 holder lapsed, 5 control config, 6 token, 7 radio restart, 8 address lost); u16 interval ms, section mask in effect, RTA channel mask, slow mask; u8 slow divider, subscription epoch (+1 each time a subscription starts from off; header byte 12 of every push); u16 next sequence, datagrams sent, pushes skipped, sections cut, worst build us, last build us. GET and SET, DSPI_RADIO builds only.
         static let TELEMETRY = VendorCommand(0x0D47)
+        /// u8 flags (1 BLE control on, 2 Bluetooth host running, 4 advertising, 8 central connected, 16 reply notifications on, 32 address stored, 64 the holder is on BLE, 128 advertising halted by a controller error), advertising steps done (1 address, 2 parameters, 4 data, 8 scan response, 16 on, 32 slow interval), message state (0 idle, 1 gathering a request, 2 request waiting, 3 sending), LE packets free; u8[6] own random static address, u8[6] central address (both MSB first); u8 central address type, LE buffers usable; u16 ATT MTU, LE data length TX octets (0 before a change), LE ACL buffer bytes, counter count; u16[13] counters: connections, disconnects, centrals refused, ATT PDUs in, ATT errors sent, requests in, messages out, fragments dropped, outputs preempted by a request, responses dropped, messages lost (notifications off), advertising command errors, SMP refusals. GET, DSPI_RADIO builds only.
+        static let BLE_STATUS = VendorCommand(0x0D48)
         /// u8 state, error, failing step, step; u8[6] BD_ADDR read back (MSB first); u8 HCI ver, LMP ver; u16 HCI rev, manufacturer, LMP subver, ACL len, ACL num, LE len; u8 LE num, SCO len; u16 SCO num; u8[8] features, LE features; u16 patch ms, start ms; u32 power-on to ready ms; u16 HW errors, ring faults, starts, readies, failure detail, opcode; u32 events, commands, ring base; u16 worst start ms, ring drops; u32 worst poll us; u16 patch end to firmware ready ms, HCI init ms, interrupt wakes, bus errors. Timing fields are zero outside bench builds. GET, DSPI_RADIO builds only.
         static let BT_STATUS = VendorCommand(0x0D50)
         /// u8 flags (1 on, 2 host running, 4 controller ready, 8 phone connected, 16 link encrypted, 32 streaming, 64 on but withheld while AirPlay holds its lease, 128 bond write queued), host state (0 idle, 1 configuring, 2 ready), last error (radio/bt_host.h BT_HE_*; 9 AVRCP: detail the PDU ID rejected, 255 not implemented, 254 fragmented, opcode the AV/C opcode), its detail; u16 its opcode; u8 scan wanted, scan written (1 discoverable, 2 connectable; 255 not yet); u8[6] phone address (MSB first; while not connected, the last phone, or the bonded phone a reconnect is paging); u8 last disconnect reason, encryption key size; u8 AVDTP state (low 4 bits: 0 idle, 1 configured, 2 open, 3 streaming) with delay reporting flags (16 the phone configured delay reporting, 32 a report sent, 64 the phone accepted the last report, 128 it rejected it), L2CAP channels open (low 4 bits) with AVRCP flags (16 AVCTP open, 32 the phone is registered for volume changes, 64 the phone has set the volume on this link, 128 a volume reply waits for queue room); u8[4] SBC configuration (A2DP codec element); u8[3] SBC header bytes 1 to 3 of the newest frame; u8 bonds stored; u16 frames decoded, bad frames (low 16 bits), output peak of the last second (PCM16); u32 media packets, bytes, sequence gaps, SBC frames, payload errors, longest arrival gap us, worst lateness us; u16 reordered, smallest packet, largest packet, stream starts; u16[6] arrival gaps under 10, 20, 50, 100, 200 ms and longer; u16[7] packets later than 20, 40, 60, 100, 150, 200, 300 ms; u16[7] runs of them; u32 ring records in, records out, chunks; u16 records dropped, counter count; u16[20] counters (radio/bt_host.h BT_N_*); u16 media packets the sequence check discarded (old, or a jump not yet confirmed), sequence restarts taken inside a stream (saturates at 255). From 168, zero unless Bluetooth is the input: u8 playout state (0 idle, 1 filling, 2 playing, 3 underrun, 4 refilling), flags (1 selected, 2 locked, 4 bench injector, 8 draining after a suspend); u16 fill now, lowest, highest (SBC frames; lowest and highest since the stream started playing), ring capacity (frames), playout depth ms, fill now ms x10, clock reference ms x10; u32 underruns, underrun total ms, late frames dropped, overflow drops, frames trimmed, frames received, frames decoded, bad frames; i32 clock trim ppm x100; u16 decode and delivery CPU per mille of the last second, worst decode slice us, worst delivery us, filtered fill ms x10; u32 stream rate Hz, silence played ms; u16 clock estimator windows closed while playing, windows it used, deliveries that waited for decode, deliveries that decoded inline (low 16 bits); bench builds, else 0: u32 decode slices, steps; u16 slices past 100 us (low 16 bits), worst step us. GET, DSPI_RADIO builds only.
@@ -614,6 +618,10 @@ enum VC {
         static let BT_REMOTE = VendorCommand(0x0D56)
         /// u8 flags (1 AVRCP channel open, 2 the phone is registered for track changes, 4 for play status changes, 8 it refused track changes, 16 it refused play status, 32 play status known, 64 playing: a toggle would send pause, 128 a track text request waits for its answer), play status as the phone reported it (0 stopped, 1 playing, 2 paused, 3 seeking forward, 4 seeking back, 255 error or none reported), text change count (+1 each time any of the text changes, wraps), progress flags (1 the position advances: add the time since this reply to interpolate, 2 the length came from the track attributes rather than the play status, 4 a play status request waits for its answer, 8 the phone gives no position: no periodic requests, 16 the phone is registered for position changes, 32 it refused them: play status requests every 10.5 s while playing instead); char[64] title, char[48] artist, char[48] album: UTF-8, NUL padded, each cut at a character boundary to fit with its NUL; all empty without a phone or before it answers; u32 track length ms, u32 position ms at this reply (clamped to the length), each 0xFFFFFFFF unknown. GET, DSPI_RADIO builds only.
         static let BT_NOW_PLAYING = VendorCommand(0x0D57)
+        /// u8 flags (1 AAC endpoint offered, 2 setting write queued, 4 decoder tables loaded, 8 AAC holds the codec decoder memory), configured codec (0 SBC, 1 AAC, 255 none); u8[6] AAC configuration (A2DP codec element, zero unless the stream is AAC); u32 payload bit/s, mean of the last second (0 after 2 s without AAC media); u32 elements started, element headers refused (malformed, another configuration, over 1,600 B), packets dropped as the rest of a lost element, marker bits on an unfinished element. From 28, zero unless Bluetooth is the input and the stream is AAC: u32 discontinuities decoded across, elements dropped for want of ring; u16 ring bytes, ring bytes in use, stage samples, samples of the current frame still to stage, table bytes loaded, table bytes. GET, defined(DSPI_RADIO) && defined(DSPI_BT_AAC) builds only.
+        static let BT_AAC_STATUS = VendorCommand(0x0D58)
+        /// GET u8 stored enable (1 the AAC endpoint is offered, the default; 0 hidden, SBC only), flags (1 write queued), queued enable, 0. SET u8 0 or 1: stored, then applied once written; a stream already configured keeps its codec until the next configuration. GET and SET, defined(DSPI_RADIO) && defined(DSPI_BT_AAC) builds only.
+        static let BT_AAC_CONFIG = VendorCommand(0x0D59)
     }
 
     /// Bench and diagnostic commands with no stability promise.
@@ -661,6 +669,12 @@ enum VC {
         static let DTS_PROF_RESET = VendorCommand(0xF064)
         /// Exception number wValue, +0x100 for the bench copy: u32 handler cycles, u32 count, inside decode windows. GET, DSPI_AC3_BENCH builds only.
         static let DTS_PROF_IRQ = VendorCommand(0xF065)
+        /// SET u8 passes over the embedded frames (0 means 1) claims codec_dec and starts the run; refused while S/PDIF holds codec_dec or the capture arena. GET AacBenchResult (152 B): u8 state (0 idle, 1 loading tables, 2 decoding, 3 done, 4 aborted), every checksum matched, passes, passes done; u8 vectors, stages; u16 pairs per output call; u32 clk_sys Hz, failed frames, decoder calls, job steps, wall us; u16 worst step us, most calls in a frame; u32 table bytes, table copy cycles, worst copy chunk cycles, XIP accesses / 1024, XIP misses, profiler laps, cycles per lap; u16 largest record, frame of the longest call; u32[6] longest call cycles by kind (LATM, element, spectrum, TNS, IMDCT, output); per vector x2: u32 frames, checksum, expected, u64 cycles, u32 most and fewest cycles of a frame, sum of each frame's fewest. GET and SET, DSPI_AAC_BENCH builds only.
+        static let AAC_BENCH = VendorCommand(0xF066)
+        /// Stage wValue (radio/aac_prof.h order): u64 cycles over all passes, u32 most in one frame, u32 frames that used it. GET, DSPI_AAC_BENCH builds only.
+        static let AAC_BENCH_STAGE = VendorCommand(0xF067)
+        /// Fewest cycles of each frame across passes, 64 frames from frame 64 x wValue (vectors in order, 0xFFFFFFFF never decoded). GET, DSPI_AAC_BENCH builds only.
+        static let AAC_BENCH_FRAMES = VendorCommand(0xF068)
         /// SET u8 fn (1 F1, 2 F2), u16 hold ms: one stalled read across passes. GET u8 state, fn, u16 ms, u32 runs, mismatches, pattern fails, errors, held us, quiesced. GET and SET, DSPI_RADIO_BENCH builds only.
         static let RADIO_BUS_PAUSE = VendorCommand(0xF070)
         /// SET restarts the radio with a chip RAM readback. GET u8 state, match, u16 0, u32 blob CRC, read CRC, first mismatch, bytes. GET and SET, DSPI_RADIO_BENCH builds only.
@@ -695,6 +709,10 @@ enum VC {
         static let BT_HEADROOM = VendorCommand(0xF080)
         /// wValue 0 Q31 frames, 1 PCM16 frames. u8 stages (6), wValue, u16 0; u32 clk_sys Hz, frames, fastest frame cycles, slowest frame cycles; u64 cycles inside the decoder calls; u64 cycles per stage: frame begin (header, CRC, scale factors), bit allocation, unpack and dequantisation, joint stereo, matrixing, window and output; u32 XIP cache accesses, hits inside the calls (both cores and DMA count); u32 cycles of one profiler lap in flash code, in RAM code. GET, DSPI_SBC_PROF builds only.
         static let RADIO_SBC_PROF = VendorCommand(0xF081)
+        /// u8 version (2), flags (1 a stream is configured on the AAC endpoint); u8[6] AAC configuration as the phone set it; u32 packets, payload bytes, frames (a frame is the packets of one RTP timestamp, also ended by a marker bit; counted only if all of it arrived), fragments (packets that continue a frame already started), packets lost by sequence, frames whose RTP timestamp step was not 1024; u32 largest byte total of any 12, 13 and 43 consecutive frames; u32 us from the first frame's first packet to the newest frame's; u16 largest packet payload, largest frame, smallest frame, last RTP timestamp step, frames whose first 6 bytes differ from the first frame's, packets with the marker bit (saturates at 65535); u16[13] frames by size in 128-byte bins (last bin 1,536 and over); u8[24] start of the first frame, u8[24] start of the largest frame; u32 bytes of the counted frames; u16 length of the first frame. A zero-length SET clears all but the configuration. GET and SET, DSPI_AAC_PROBE builds only.
+        static let BT_AAC_PROBE = VendorCommand(0xF082)
+        /// SET u8 run (0 stop: the queue plays out; 1 start, clearing every figure below), u8 vector (0 Apple 256 kbit/s VBR, 1 CBR), i16 sender clock ppm, u8 jitter ms (each packet late by up to this), u8 flags (1 every element in two packets, 2 the iPhone arrival pattern instead of jitter and stall, 4 PCM checksum of the decoded frames, 8 A/B: steps timed with interrupts masked, 16 A/B: output runs start only with room for a whole run), u16 drop (every Nth packet lost, 0 none), u16 stall ms (every 10 s the packets of this long held, then sent at once), optional u8 burst (every 10 s from 10 s on, this many consecutive packets lost). Flag 32 sends RTP time in samples (1,024 a frame) instead of the iPhone's milliseconds. Flag 64 sends SBC instead, through the SBC path: eight of the 119 B tone frames a packet (1,024 samples), the vector ignored, elements counting packets. Needs Bluetooth as the input and no radio fitted; wValue 0. GET wValue 0: u8 running, vector, flags, jitter ms; i16 ppm; u16 drop, stall ms; u8 playout state, flags (1 checksum on, 2 a frame was lost so loops are no longer judged, 4 AAC playout, 8 locked); u32 ms since the start; u32 packets made, packets dropped, elements, elements sent in two packets, element bytes; u32 decode-ahead slices, steps, total us, slices past 100 us; u16 worst slice us, worst step us, worst step us by kind (table chunk, frame begin, decoder step, output run); u16 deliveries that waited, deliveries that decoded inline; u32 pulls that ran decode steps, their total us, the steps; u16 longest such pull us, worst delivery us; u32 underruns, underrun ms, late frames, overflow drops, frames trimmed, cuts, bad frames, gaps, open drops, frames pushed, frames begun; u16 ring bytes held lowest, highest, mean, ring capacity; u32 queued samples lowest, highest, mean (taken at each delivery point while running); i32 trim 0.01 ppm; u16 decode and delivery CPU per mille of the last second, depth samples; u32 AVDTP elements, header errors, packets skipped, frame errors, sequence gaps; u32 PCM loops judged, first loop checksum; u16 decode-ahead steps past 60 us that opened their slice, all steps past 60 us; u32 second loop checksum, later loops matching it, not matching; u16 estimator windows closed, used; i16 reference and filtered fill, 0.1 ms; u32 playout moves (pauses); u32[4] decode-ahead steps by kind, u32[4] their total us, u8[4] those past 60 us (255 at most); u16[4] frames begun (low 16 bits) when each kind's worst step came. GET wValue 1: u32 elements (SBC: frames) AVDTP reported lost, loss reports whose count was unsure or unknown; u16 elements (SBC: frames) the playout played as silence for loss, unknown losses that refilled from an underrun; u32 queued samples now; u16 longest recovery ms (an underrun until the queue is within a frame of depth; one still open counts), recoveries over 1,000 ms; u32 lowest queued samples from 1 s to 6 s after each recovery (0xFFFFFFFF none), recoveries; u32 decoder state before the worst decoder step (phase, channel << 4, sub-step << 8, group or band << 16, band << 24); u8 burst setting. GET and SET, defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC) builds only.
+        static let BT_AAC_INJECT = VendorCommand(0xF083)
     }
 }
 
@@ -758,6 +776,10 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
                           flags: [.deferred, .flash, .restart], build: nil),
+        VendorCommandInfo(command: VC.SYS.LED, pageName: "SYS", name: "LED",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 1, setMax: 1,
+                          flags: [.deferred, .flash], build: nil),
         VendorCommandInfo(command: VC.SYS.ENTER_BOOTLOADER, pageName: "SYS", name: "ENTER_BOOTLOADER",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
@@ -1774,6 +1796,10 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(24), setMin: 10, setMax: 10,
                           flags: [], build: "DSPI_RADIO"),
+        VendorCommandInfo(command: VC.RADIO.BLE_STATUS, pageName: "RADIO", name: "BLE_STATUS",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(52), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_RADIO"),
         VendorCommandInfo(command: VC.RADIO.BT_STATUS, pageName: "RADIO", name: "BT_STATUS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(92), setMin: 0, setMax: 0,
@@ -1794,6 +1820,14 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(172), setMin: 0, setMax: 0,
                           flags: [], build: "DSPI_RADIO"),
+        VendorCommandInfo(command: VC.RADIO.BT_AAC_STATUS, pageName: "RADIO", name: "BT_AAC_STATUS",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(48), setMin: 0, setMax: 0,
+                          flags: [], build: "defined(DSPI_RADIO) && defined(DSPI_BT_AAC)"),
+        VendorCommandInfo(command: VC.RADIO.BT_AAC_CONFIG, pageName: "RADIO", name: "BT_AAC_CONFIG",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 1, setMax: 1,
+                          flags: [.setUsbOnly, .deferred, .flash], build: "defined(DSPI_RADIO) && defined(DSPI_BT_AAC)"),
         VendorCommandInfo(command: VC.DIAG.CLOCK_DIAG, pageName: "DIAG", name: "CLOCK_DIAG",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .variable, setMin: 0, setMax: 0,
@@ -1878,6 +1912,18 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: false, address: .index,
                           getLength: .fixed(8), setMin: 0, setMax: 0,
                           flags: [], build: "DSPI_AC3_BENCH"),
+        VendorCommandInfo(command: VC.DIAG.AAC_BENCH, pageName: "DIAG", name: "AAC_BENCH",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(152), setMin: 1, setMax: 1,
+                          flags: [], build: "DSPI_AAC_BENCH"),
+        VendorCommandInfo(command: VC.DIAG.AAC_BENCH_STAGE, pageName: "DIAG", name: "AAC_BENCH_STAGE",
+                          hasGet: true, hasSet: false, address: .index,
+                          getLength: .fixed(16), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_AAC_BENCH"),
+        VendorCommandInfo(command: VC.DIAG.AAC_BENCH_FRAMES, pageName: "DIAG", name: "AAC_BENCH_FRAMES",
+                          hasGet: true, hasSet: false, address: .index,
+                          getLength: .fixed(256), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_AAC_BENCH"),
         VendorCommandInfo(command: VC.DIAG.RADIO_BUS_PAUSE, pageName: "DIAG", name: "RADIO_BUS_PAUSE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(28), setMin: 3, setMax: 3,
@@ -1946,5 +1992,13 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: false, address: .index,
                           getLength: .fixed(92), setMin: 0, setMax: 0,
                           flags: [], build: "DSPI_SBC_PROF"),
+        VendorCommandInfo(command: VC.DIAG.BT_AAC_PROBE, pageName: "DIAG", name: "BT_AAC_PROBE",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(140), setMin: 0, setMax: 0,
+                          flags: [], build: "DSPI_AAC_PROBE"),
+        VendorCommandInfo(command: VC.DIAG.BT_AAC_INJECT, pageName: "DIAG", name: "BT_AAC_INJECT",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(256), setMin: 10, setMax: 11,
+                          flags: [], build: "defined(DSPI_RADIO_BENCH) && defined(DSPI_BT_AAC)"),
     ]
 }

@@ -2,8 +2,8 @@
 //  WirelessSettingsView.swift
 //  DSPi Console
 //
-//  Settings > Wireless: the device's Wi-Fi network, Wi-Fi control and the
-//  wireless reset.  Bluetooth is an input, on the Inputs page
+//  Settings > Wireless: the device's Wi-Fi network, Wi-Fi and Bluetooth
+//  control, and the wireless reset.  Bluetooth audio is an input, on the Inputs page
 //  (BluetoothInputSection.swift).  Shape and copy: Documentation/wifi_device_ux_shape.md.
 //
 
@@ -199,17 +199,20 @@ struct WirelessSettingsTab: View {
     @ObservedObject private var linkStatus = AppState.shared.linkStatus
     @ObservedObject private var adoption = AppState.shared.wifiAdoption
     @ObservedObject private var switches = AppState.shared.wirelessSwitches
+    @ObservedObject private var bluetooth = BluetoothControl.shared
 
     /// Adoption sends the passphrase and token, which only a local USB board may receive.
     static func isLocalUSB() -> Bool {
         let status = AppState.shared.linkStatus
-        return status.link != .wifi && !status.viaHub && !AppState.shared.transport.isRemoteActive
+        return status.link?.isWireless != true && !status.viaHub && !AppState.shared.transport.isRemoteActive
     }
 
     var body: some View {
         WirelessSettingsView(adoption: adoption, switches: switches,
                              readOnlyReason: readOnlyReason,
                              wifiHost: linkStatus.link == .wifi ? linkStatus.wifiHost : nil,
+                             overBluetooth: linkStatus.link == .ble && !linkStatus.viaHub,
+                             macBluetooth: MacBluetoothLine.current(bluetooth),
                              onAdoptionChanged: { AppState.shared.wifiAdoptionChanged() })
             .onChange(of: vm.selectedDevice) { _, _ in reload() }
             .onAppear { reload() }
@@ -217,7 +220,9 @@ struct WirelessSettingsTab: View {
 
     private var readOnlyReason: String? {
         if linkStatus.link == .wifi { return WirelessSettingsView.overWiFiBanner }
-        return Self.isLocalUSB() ? nil : WiFiAdoptionError.notOverUSB.userMessage
+        if linkStatus.link == .ble { return WirelessSettingsView.overBluetoothBanner }
+        return Self.isLocalUSB() ? nil
+            : WirelessSettingsView.notOverUSBBanner(bluetoothControl: adoption.snapshot?.bleSupported == true)
     }
 
     private func reload() {
@@ -235,9 +240,20 @@ struct WirelessSettingsView: View {
     var readOnlyReason: String?
     /// The address this Mac reaches the device at, when that is over Wi-Fi.
     var wifiHost: String?
+    /// This Mac reaches the device over Bluetooth now.
+    var overBluetooth = false
+    /// Why this Mac cannot use Bluetooth, when Console would want it.
+    var macBluetooth: MacBluetoothLine? = nil
     var onAdoptionChanged: () -> Void = {}
 
     static let overWiFiBanner = "Connect the device over USB to change wireless settings. Changes made over Wi-Fi could cut off the connection they travel on."
+    static let overBluetoothBanner = "Connect the device over USB to change wireless settings. Changes made over Bluetooth could cut off the connection they travel on."
+    static let notOverUSBWirelessBanner = "Connect the device over USB to change its wireless settings."
+
+    /// Devices without BLE control keep the Wi-Fi wording.
+    static func notOverUSBBanner(bluetoothControl: Bool) -> String {
+        bluetoothControl ? notOverUSBWirelessBanner : WiFiAdoptionError.notOverUSB.userMessage
+    }
 
     /// Copy for a reset's confirmation alert.
     struct Confirmation {
@@ -246,8 +262,13 @@ struct WirelessSettingsView: View {
         var action: String
     }
 
-    static func confirmation(_ reset: WirelessReset) -> Confirmation {
+    static func confirmation(_ reset: WirelessReset, bluetoothControl: Bool = false) -> Confirmation {
         switch reset {
+        case .everything where bluetoothControl:
+            return Confirmation(
+                title: "Reset wireless settings?",
+                message: "This removes the stored Wi-Fi network, the access token and every Bluetooth pairing, turns off Wi-Fi control, Bluetooth control and the Bluetooth input, and sets the country back to automatic.\n\nThis Mac can no longer reach this DSPi over Wi-Fi or Bluetooth until control is turned on again over USB. Once it is, any Console is allowed until the access token is required again. Each device that was paired must also forget this DSPi in its own Bluetooth settings before it can pair again.",
+                action: "Reset")
         case .bluetoothPairings:
             return Confirmation(
                 title: "Forget all Bluetooth pairings?",
@@ -279,6 +300,8 @@ struct WirelessSettingsView: View {
     private var locked: Bool { readOnly || adoption.isWorking || switches.busy || adoption.pendingReset != nil }
     /// Over Wi-Fi adoption reads nothing, but the link itself proves control is on with this Mac's token.
     private var reachedOverWiFi: Bool { snap == nil && wifiHost != nil }
+    /// The firmware offers BLE control; reaching it over Bluetooth proves that without a snapshot.
+    private var hasBluetoothControl: Bool { snap?.bleSupported == true || overBluetooth }
 
     var body: some View {
         Form {
@@ -298,7 +321,7 @@ struct WirelessSettingsView: View {
             }
 
             Section {
-                Text("Wireless settings change only over USB. Over Wi-Fi this page is read-only, so a setting can never cut off the link it travels on.")
+                Text("Wireless settings change only over USB. Over Wi-Fi or Bluetooth this page is read-only, so a setting can never cut off the link it travels on.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -327,14 +350,14 @@ struct WirelessSettingsView: View {
         } message: {
             Text("Any other Mac using the current token loses Wi-Fi access to this device until it is set up again over USB.")
         }
-        .alert(Self.openModeAlertTitle, isPresented: $confirmingOpenMode) {
+        .alert(openModeCopy.alertTitle, isPresented: $confirmingOpenMode) {
             Button("Allow", role: .destructive) {
                 lastAction = .control
                 adoption.setOpenMode(true)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(Self.openModeAlertMessage)
+            Text(openModeCopy.alertMessage)
         }
         .alert(resetConfirmation.title, isPresented: resetAlertBinding) {
             Button(resetConfirmation.action, role: .destructive) {
@@ -347,7 +370,8 @@ struct WirelessSettingsView: View {
         }
         .onChange(of: adoption.state) { old, new in
             switch (old, new) {
-            case (.enablingControl, .controlOn), (.forgettingNetwork, .ready), (.changingOpenMode, .ready):
+            case (.enablingControl, .controlOn), (.forgettingNetwork, .ready), (.changingOpenMode, .ready),
+                 (.enablingBluetooth, .ready):
                 onAdoptionChanged()
             case (.resettingWireless, _):
                 // Console's token and record are gone once the device accepted the reset, even if the wait failed.
@@ -359,7 +383,12 @@ struct WirelessSettingsView: View {
         }
     }
 
-    private let resetConfirmation = Self.confirmation(.everything)
+    private var resetConfirmation: Confirmation {
+        Self.confirmation(.everything, bluetoothControl: hasBluetoothControl)
+    }
+
+    static let resetCaption = "Removes the network, turns off Wi-Fi control and the Bluetooth input, and forgets every Bluetooth pairing."
+    static let resetCaptionWithBluetoothControl = "Removes the network, the access token and every Bluetooth pairing, and turns off Wi-Fi control, Bluetooth control and the Bluetooth input."
 
     static let openModeTitle = "Allow Any Console on This Network"
     static let openModeCaption = "No access token is needed, so anything on this network can control this DSPi."
@@ -367,6 +396,40 @@ struct WirelessSettingsView: View {
     static let openModeAlertMessage = "Any Mac or app on this network can then control this DSPi without an access token. Only one can control it at a time, and any of them can take control from another.\n\nTurn this off to require the access token again."
     static let tokenOpenText = "Not needed while any Console is allowed"
     static let tokenKeptText = "Set on this Mac. Not needed while any Console is allowed."
+
+    /// Copy for the open-mode row and its alert.
+    struct OpenModeCopy: Equatable {
+        var title: String
+        var caption: String
+        var alertTitle: String
+        var alertMessage: String
+    }
+
+    /// Open mode covers every control link that is on.  Wi-Fi alone keeps the original copy.
+    static func openModeCopy(wifi: Bool, bluetooth: Bool) -> OpenModeCopy {
+        let rest = " Only one can control it at a time, and any of them can take control from another.\n\nTurn this off to require the access token again."
+        switch (wifi, bluetooth) {
+        case (false, true):
+            return OpenModeCopy(
+                title: "Allow Any Console Over Bluetooth",
+                caption: "No access token is needed, so anything in Bluetooth range can control this DSPi.",
+                alertTitle: "Allow any Console over Bluetooth?",
+                alertMessage: "Any Mac or app in Bluetooth range can then control this DSPi without an access token." + rest)
+        case (true, true):
+            return OpenModeCopy(
+                title: "Allow Any Console Over Wi-Fi or Bluetooth",
+                caption: "No access token is needed, so anything on this network or in Bluetooth range can control this DSPi.",
+                alertTitle: "Allow any Console over Wi-Fi or Bluetooth?",
+                alertMessage: "Any Mac or app on this network or in Bluetooth range can then control this DSPi without an access token." + rest)
+        default:
+            return OpenModeCopy(title: openModeTitle, caption: openModeCaption,
+                                alertTitle: openModeAlertTitle, alertMessage: openModeAlertMessage)
+        }
+    }
+
+    private var openModeCopy: OpenModeCopy {
+        Self.openModeCopy(wifi: snap?.controlEnabled ?? reachedOverWiFi, bluetooth: snap?.bleEnabled ?? overBluetooth)
+    }
 
     /// The Inputs page asks for the pairings reset itself, so only the full reset alerts here.
     private var resetAlertBinding: Binding<Bool> {
@@ -451,6 +514,7 @@ struct WirelessSettingsView: View {
     private var controlSection: some View {
         let enabled = snap?.controlEnabled ?? reachedOverWiFi
         let live = snap?.controlLive ?? reachedOverWiFi
+        let bleEnabled = snap?.bleEnabled ?? overBluetooth
         Section {
             headerRow(title: "Enable Wi-Fi Control",
                       detail: "Lets this Mac control the device over Wi-Fi.",
@@ -463,9 +527,14 @@ struct WirelessSettingsView: View {
                       }))
             .disabled(locked || snap == nil)
 
-            if enabled {
+            if hasBluetoothControl { bluetoothRow(enabled: bleEnabled) }
+
+            // One token and one open mode serve both links.
+            if enabled || bleEnabled {
                 if let snap { openModeRow(snap) }
                 tokenRow
+            }
+            if enabled {
                 if snap != nil {
                     RadioRows.settingRow(title: "Port", icon: "number") {
                         RadioRows.detailText("UDP port the device listens on.")
@@ -482,10 +551,28 @@ struct WirelessSettingsView: View {
                 RadioRows.statusLine("Saved to the device", isError: false)
             }
         } header: {
-            RadioRows.sectionHeader("Wi-Fi Control", icon: "antenna.radiowaves.left.and.right",
+            RadioRows.sectionHeader(hasBluetoothControl ? "Wireless Control" : "Wi-Fi Control",
+                                    icon: "antenna.radiowaves.left.and.right",
                                     loading: adoption.state == .enablingControl || adoption.state == .disablingControl
-                                        || adoption.state == .changingOpenMode)
+                                        || adoption.state == .changingOpenMode || adoption.state == .enablingBluetooth
+                                        || adoption.state == .disablingBluetooth)
         }
+    }
+
+    /// The BLE bit of RADIO.CTRL_CONFIG.  Its SET is USB only; off USB the page banner says so.
+    @ViewBuilder
+    private func bluetoothRow(enabled: Bool) -> some View {
+        let live = snap?.bleLive ?? overBluetooth
+        headerRow(title: "Enable Bluetooth Control",
+                  detail: "Lets this Mac control the device over Bluetooth when USB and Wi-Fi are out of reach.",
+                  pill: Self.pill(live: live, configEnabled: enabled),
+                  warning: nil,
+                  isOn: Binding(get: { enabled }, set: { on in
+                      lastAction = .control
+                      if on { adoption.enableBluetoothControl() } else { adoption.disableBluetoothControl() }
+                  }))
+        .disabled(locked || snap == nil)
+        if enabled, let macBluetooth { MacBluetoothRow(line: macBluetooth) }
     }
 
     /// USB only, like every setting here.  Turning it on asks first; turning it off does not.
@@ -494,8 +581,9 @@ struct WirelessSettingsView: View {
             lastAction = .control
             if on { confirmingOpenMode = true } else { adoption.setOpenMode(false) }
         })) {
-            RadioRows.settingLabel(title: Self.openModeTitle, icon: "person.2") {
-                Text(Self.openModeCaption)
+            let copy = Self.openModeCopy(wifi: snap.controlEnabled, bluetooth: snap.bleEnabled)
+            RadioRows.settingLabel(title: copy.title, icon: "person.2") {
+                Text(copy.caption)
                     .font(.caption2)
                     .foregroundColor(snap.openMode ? .orange : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -543,7 +631,7 @@ struct WirelessSettingsView: View {
     private var resetSection: some View {
         Section {
             RadioRows.settingRow(title: "Reset Wireless Settings", icon: "arrow.counterclockwise") {
-                Text("Removes the network, turns off Wi-Fi control and the Bluetooth input, and forgets every Bluetooth pairing.")
+                Text(hasBluetoothControl ? Self.resetCaptionWithBluetoothControl : Self.resetCaption)
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -619,7 +707,7 @@ struct WirelessSettingsView: View {
             owner = .network; line = ("Could not join \(ssid).", reason.text)
         case .invalidSSID, .invalidPassphrase, .invalidCountry:
             owner = .network; line = (error.userMessage, nil)
-        case .tokenUnknownHere, .keychainUnavailable, .invalidPort:
+        case .tokenUnknownHere, .keychainUnavailable, .invalidPort, .bluetoothUnsupported:
             owner = .control; line = (error.userMessage, nil)
         default:
             switch adoption.lastReset {
@@ -658,6 +746,7 @@ struct WirelessSettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.body)
                 Text(detail).font(.caption).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let warning {
                     Text(warning).font(.caption2).foregroundColor(.orange)
                 }
@@ -672,6 +761,70 @@ struct WirelessSettingsView: View {
             Toggle("", isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
+        }
+    }
+}
+
+// MARK: - This Mac's Bluetooth
+
+/// One calm line for a Mac that cannot use Bluetooth now.  Nothing shows while it can.
+enum MacBluetoothLine: Equatable {
+    case off, denied, unsupported
+
+    static func current(_ control: BluetoothControl) -> MacBluetoothLine? {
+        if control.permissionDenied { return .denied }
+        switch control.radioState {
+        case .poweredOff: return .off
+        case .unsupported: return .unsupported
+        default: return nil
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .off: return "Bluetooth is off on this Mac."
+        case .denied: return "Console is not allowed to use Bluetooth on this Mac."
+        case .unsupported: return "This Mac has no Bluetooth LE. Console uses USB and Wi-Fi."
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .off: return "power"
+        case .denied: return "hand.raised"
+        case .unsupported: return "nosign"
+        }
+    }
+
+    /// Where the person fixes it, when they can.
+    var settingsURL: URL? {
+        switch self {
+        case .off: return URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings")
+        case .denied: return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth")
+        case .unsupported: return nil
+        }
+    }
+}
+
+struct MacBluetoothRow: View {
+    var line: MacBluetoothLine
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: line.icon)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .frame(width: 16)
+            Text(line.text)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if let url = line.settingsURL {
+                Button("Open Settings") { NSWorkspace.shared.open(url) }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
         }
     }
 }

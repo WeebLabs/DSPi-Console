@@ -17,6 +17,9 @@ struct LinkChangeNotice: Equatable {
     var kind: Kind
 
     static let failedOverToWiFi = LinkChangeNotice(text: "USB disconnected. Continuing over Wi-Fi.", kind: .info)
+    static let usbToBluetooth = LinkChangeNotice(text: "USB disconnected. Continuing over Bluetooth.", kind: .info)
+    static let wifiToBluetooth = LinkChangeNotice(text: "Wi-Fi lost. Continuing over Bluetooth.", kind: .info)
+    static let backOnWiFi = LinkChangeNotice(text: "Back on Wi-Fi.", kind: .info)
     static let backOnUSB = LinkChangeNotice(text: "Back on USB.", kind: .info)
 }
 
@@ -26,7 +29,7 @@ final class DeviceLinkStatus: ObservableObject {
     @Published var link: LinkDeviceLink?
     /// True when the device is reached through another Console or a bridge.
     @Published var viaHub = false
-    /// Meaningful while `link == .wifi` and the link is this Mac's own.
+    /// Meaningful while the link is wireless and this Mac's own.
     @Published var liveness: WiFiLiveness = .idle
     @Published var accessProblem: WiFiAccessProblem?
     /// Cleared by the feeder a few seconds after it is set.
@@ -43,14 +46,18 @@ final class DeviceLinkStatus: ObservableObject {
     static let wiredOnlySectionCaption = "Connect over USB to change these settings."
     static let firmwareOverWiFiHelp = "Connect the device over USB to install firmware."
 
-    /// Whether `command` can be sent now.  Over Wi-Fi the firmware refuses
-    /// wired-only and USB-only commands, so the UI disables them up front.
+    /// Whether `command` can be sent now.  Over Wi-Fi and Bluetooth the firmware
+    /// refuses wired-only and USB-only commands, so the UI disables them up front.
     func isAvailable(_ command: VendorCommand, set: Bool) -> Bool {
-        link != .wifi || !WiFiWire.isRefusedOverWiFi(command, isSet: set)
+        link?.isWireless != true || !WiFiWire.isRefusedOverWiFi(command, isSet: set)
     }
 
-    var isWiredOnlyUnavailable: Bool { link == .wifi }
+    var isWiredOnlyUnavailable: Bool { link?.isWireless == true }
 
     /// Firmware installs need USB: locally, or through a hub whose own link is USB.
-    var firmwareInstallAvailable: Bool { link != .wifi }
+    var firmwareInstallAvailable: Bool { link?.isWireless != true }
+
+    /// Over Bluetooth the device sends meters 4 times a second, so meters ease
+    /// between readings instead of stepping.
+    var isSlowTelemetry: Bool { link == .ble && !viaHub }
 }

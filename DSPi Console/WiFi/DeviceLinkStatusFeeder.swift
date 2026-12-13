@@ -71,11 +71,12 @@ final class DeviceLinkStatusFeeder {
             let link = own?.link
             set(\.link, link)
             set(\.viaHub, false)
-            set(\.liveness, link == .wifi ? liveness : .idle)
+            set(\.liveness, link?.isWireless == true ? liveness : .idle)
             set(\.accessProblem, problem)
             set(\.wifiHost, link == .wifi ? own.flatMap { wifiHost($0.serial) } : nil)
         }
         noteLinkChange(to: attachment, local: !viaHub)
+        MeterBarNSView.slowGlide = status.isSlowTelemetry
     }
 
     /// A change of link under the same device is a failover or a return.
@@ -85,7 +86,10 @@ final class DeviceLinkStatusFeeder {
         guard local, let previous, let attachment, previous.serial == attachment.serial else { return }
         switch (previous.link, attachment.link) {
         case (.usb, .wifi): show(.failedOverToWiFi)
-        case (.wifi, .usb): show(.backOnUSB)
+        case (.usb, .ble): show(.usbToBluetooth)
+        case (.wifi, .ble): show(.wifiToBluetooth)
+        case (.ble, .wifi): show(.backOnWiFi)
+        case (.wifi, .usb), (.ble, .usb): show(.backOnUSB)
         default: break
         }
     }

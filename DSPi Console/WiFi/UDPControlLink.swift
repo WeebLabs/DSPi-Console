@@ -2,17 +2,18 @@
 //  UDPControlLink.swift
 //  DSPi Console
 //
-//  The datagram engine for one device's UDP control port: a reliable lane
+//  The datagram engine for one device's control protocol: a reliable lane
 //  (one request in flight, resends on the same seq) and a disposable lane for
 //  display polls (one send, short deadline, never resent), access refusals,
 //  notification datagrams, liveness, and this Mac's claim on the device's one
 //  network controller.  Framing lives in WiFiWire.swift; the device side is
 //  the firmware's radio/ctrl_wire.c.  Delivery classes: wifi_device_support_plan.md.
+//  A ControlCarrier moves the datagrams: a UDP socket, or BLE (BLE/BLECarrier.swift).
 //
 
 import Foundation
-import Network
 import Combine
+import os
 
 /// Timings of one link.  Defaults are `WiFiTuning`; tests shrink them.
 struct UDPControlTuning {
@@ -40,6 +41,17 @@ struct UDPControlTuning {
     var telemetryRetryBackoff: [TimeInterval] = WiFiTuning.telemetryRetryBackoff
     /// How often the subscription is compared with what the display reads.
     var telemetryEvaluateInterval: TimeInterval = 0.25
+    /// One request on the air at a time across both lanes (BLE: the device has
+    /// one message buffer, and a second request is dropped or cuts the reply off).
+    var singleFlight = false
+    /// STORE.ALL_PARAMS chunk size; it must fit the carrier's largest message.
+    var chunkSize = WiFiTuning.chunkSize
+    /// A display poll repeated sooner than this is answered from the last reply.
+    var pollFloor: TimeInterval = 0
+    /// Single flight only: after a reliable answer, polls wait this long so the
+    /// caller's next write (queued a moment later) goes first.  A poll waiting
+    /// `pollDeadline` already is not held, so meters still move during a drag.
+    var pollHoldAfterReliable: TimeInterval = 0
 }
 
 /// How a request is delivered over Wi-Fi.
@@ -61,9 +73,16 @@ struct UDPControlReply {
 }
 
 final class UDPControlLink {
+    /// The UDP address, empty when another carrier moves the datagrams.
     let host: String
     let port: UInt16
     let tuning: UDPControlTuning
+    private let carrier: ControlCarrier
+    private static let log = Logger(subsystem: "WeebLabs.DSPi-Console", category: "wifi")
+    /// The UDP host, or the BLE peripheral, to name this link in the log.
+    private var logName: String {
+        (carrier as? BLECarrier).map { "ble \($0.peripheralID.uuidString.prefix(8))" } ?? host
+    }
 
     /// v2 notification packets, on the engine's queue.
     var onNotification: ((Data) -> Void)? {
@@ -111,6 +130,7 @@ final class UDPControlLink {
         var delivery: UDPDelivery = .reliable
         /// A HELLO sent when the device may not count us as holder (see `onClaim`).
         var claims = false
+        var queuedAt = Date()
     }
 
     private struct InFlight {
@@ -135,7 +155,8 @@ final class UDPControlLink {
     /// Held control since the last connect or take: IN_USE then means displaced, not in use.
     private var everHeld = false
     private var holding = false
-    private var connection: NWConnection?
+    /// The carrier reported its path gone; cleared when it opens again.
+    private var carrierDown = false
     private var running = false
     private var seq: UInt16
     private var queue: [Pending] = []
@@ -145,6 +166,7 @@ final class UDPControlLink {
     private var pollInFlight: InFlight?
     private var pollTimer: DispatchSourceTimer?
     private var droppedPolls = 0
+    private var pollHoldUntil: Date?
     private var staleCount = 0
     private var livenessTimer: DispatchSourceTimer?
     private var lastReply: Date?
@@ -159,8 +181,15 @@ final class UDPControlLink {
     private let livenessSubject = CurrentValueSubject<WiFiLiveness, Never>(.idle)
     private let accessSubject = CurrentValueSubject<WiFiAccessProblem?, Never>(nil)
 
-    init(host: String, port: UInt16 = WiFiTuning.defaultPort, token: Data,
+    convenience init(host: String, port: UInt16 = WiFiTuning.defaultPort, token: Data,
+                     identity: WiFiClientIdentity? = nil, tuning: UDPControlTuning = UDPControlTuning()) {
+        self.init(carrier: UDPCarrier(host: host, port: port), host: host, port: port, token: token,
+                  identity: identity, tuning: tuning)
+    }
+
+    init(carrier: ControlCarrier, host: String = "", port: UInt16 = 0, token: Data,
          identity: WiFiClientIdentity? = nil, tuning: UDPControlTuning = UDPControlTuning()) {
+        self.carrier = carrier
         self.host = host
         self.port = port
         self.token = token
@@ -183,7 +212,7 @@ final class UDPControlLink {
     }
 
     deinit {
-        connection?.cancel()
+        carrier.close()
         resendTimer?.cancel()
         pollTimer?.cancel()
         livenessTimer?.cancel()
@@ -198,7 +227,11 @@ final class UDPControlLink {
             guard !running else { return false }
             locked { running = true; lastReply = nil; lastPush = nil }
             startedAt = Date()
-            openConnection()
+            carrierDown = false
+            carrier.open(on: q, events: ControlCarrierEvents(
+                opened: { [weak self] in self?.carrierOpened() },
+                received: { [weak self] in self?.handle($0) },
+                lost: { [weak self] in self?.carrierLost() }))
             startLivenessTimer()
             evaluateLiveness()
             return true
@@ -214,7 +247,6 @@ final class UDPControlLink {
             guard running else { return false }
             locked { running = false }
             let byeSent = sendBye(then: { sent.signal() })
-            connection = nil
             livenessTimer?.cancel()
             livenessTimer = nil
             failAll(.noDevice)
@@ -230,15 +262,13 @@ final class UDPControlLink {
     /// costs the next client the 10 s lapse, and firmware without BYE drops it.
     /// The socket closes once it has gone.  Engine queue only.
     private func sendBye(then done: @escaping () -> Void) -> Bool {
-        guard let c = connection else { return false }
         let wasHolding = holding
         locked { holding = false }
-        guard wasHolding, identity != nil else { c.cancel(); return false }
+        guard wasHolding, identity != nil, !carrierDown else { carrier.close(); return false }
         seq &+= 1
         let bye = WiFiWire.Request(type: .bye, seq: seq, token: token).encode()
         locked { sentCount += 1 }
-        c.send(content: bye, completion: .contentProcessed { _ in c.cancel(); done() })
-        q.asyncAfter(deadline: .now() + 0.5) { c.cancel() }
+        carrier.sendFinal(bye, then: done)
         return true
     }
 
@@ -287,7 +317,7 @@ final class UDPControlLink {
         q.async {
             // After AUTH the device mutes bad-token replies, and after IN_USE this
             // Mac is not the controller: nothing more is sent until a person acts.
-            guard self.running, self.accessProblem?.isTerminal != true else {
+            guard self.running, !self.carrierDown, self.accessProblem?.isTerminal != true else {
                 completion(.failure(.noDevice))
                 return
             }
@@ -305,6 +335,9 @@ final class UDPControlLink {
     /// the polls are dropped and the reliable lane is given a HELLO to send.
     private func pumpPoll() {
         guard pollInFlight == nil, running, !polls.isEmpty else { return }
+        if let until = pollHoldUntil, Date() < until { return }
+        // One on the air: a waiting reliable request goes first.
+        if tuning.singleFlight, inFlight != nil || !queue.isEmpty { return }
         if identity != nil, needsHello {
             let helloQueued = inFlight?.pending.type == .hello || queue.contains { $0.type == .hello }
             if !helloQueued {
@@ -324,7 +357,7 @@ final class UDPControlLink {
                                         wValue: p.wValue, wIndex: p.wIndex, wLength: p.wLength).encode()
         pollInFlight = InFlight(pending: p, seq: seq, datagram: datagram, sends: 1)
         locked { sentCount += 1 }
-        connection?.send(content: datagram, completion: .idempotent)
+        carrier.send(datagram)
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + tuning.pollDeadline)
         let sent = seq
@@ -344,11 +377,13 @@ final class UDPControlLink {
         pollTimer = nil
         pollInFlight = nil
         f.pending.completion(result)
+        pump()
         pumpPoll()
     }
 
     private func pump() {
         guard inFlight == nil, running, !queue.isEmpty else { return }
+        if tuning.singleFlight, pollInFlight != nil { return }
         if identity != nil, needsHello, let first = queue.first, first.type != .hello, first.type != .bye {
             queue.insert(guardHello(), at: 0)
         }
@@ -388,6 +423,7 @@ final class UDPControlLink {
 
     /// The device refused this Mac for good: answer everything, go offline.
     private func becomeTerminal(_ problem: WiFiAccessProblem) {
+        Self.log.notice("control \(self.logName, privacy: .public): refused, \(String(describing: problem), privacy: .public)")
         locked { holding = false }
         takeNext = false
         accessSubject.send(problem)
@@ -400,7 +436,7 @@ final class UDPControlLink {
         f.sends += 1
         inFlight = f
         locked { sentCount += 1 }
-        connection?.send(content: f.datagram, completion: .idempotent)
+        carrier.send(f.datagram)
         let t = DispatchSource.makeTimerSource(queue: q)
         t.schedule(deadline: .now() + tuning.resendSchedule[min(f.sends, tuning.resendSchedule.count) - 1])
         let seq = f.seq
@@ -424,8 +460,14 @@ final class UDPControlLink {
         resendTimer?.cancel()
         resendTimer = nil
         inFlight = nil
+        let starved = polls.first.map { Date().timeIntervalSince($0.queuedAt) >= tuning.pollDeadline } ?? false
+        if tuning.singleFlight, tuning.pollHoldAfterReliable > 0, !starved {
+            pollHoldUntil = Date().addingTimeInterval(tuning.pollHoldAfterReliable)
+            q.asyncAfter(deadline: .now() + tuning.pollHoldAfterReliable) { [weak self] in self?.pumpPoll() }
+        }
         f.pending.completion(result)
         pump()
+        pumpPoll()
     }
 
     private func failAll(_ status: LinkStatus) {
@@ -442,45 +484,27 @@ final class UDPControlLink {
         waiting.forEach { $0.completion(.failure(status)) }
     }
 
-    // MARK: Socket
+    // MARK: Carrier
 
-    private func openConnection() {
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
-        let c = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .udp)
-        connection = c
+    /// A new path: the device may not know this Mac on it.  A request queued
+    /// while the path was down goes out now.
+    private func carrierOpened() {
+        guard running else { return }
+        carrierDown = false
         helloDue = true
-        c.stateUpdateHandler = { [weak self, weak c] state in
-            guard let self, let c else { return }
-            if case .failed = state { self.connectionFailed(c) }
-        }
-        c.start(queue: q)
-        receive(on: c)
-        // A request queued while the socket was down goes out now.
         if inFlight != nil { transmit() }
+        pumpPoll()
     }
 
-    /// A failed socket is replaced while running; the in-flight request resends on the new one.
-    private func connectionFailed(_ c: NWConnection) {
-        guard running, connection === c else { return }
-        c.cancel()
-        connection = nil
-        q.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self, self.running, self.connection == nil else { return }
-            self.openConnection()
-        }
-    }
-
-    private func receive(on c: NWConnection) {
-        c.receiveMessage { [weak self, weak c] data, _, _, error in
-            guard let self, let c, self.connection === c else { return }
-            if let data, !data.isEmpty { self.handle(data) }
-            if error != nil {
-                // ICMP unreachable and the like: wait a little rather than spin.
-                self.q.asyncAfter(deadline: .now() + 0.05) { self.receive(on: c) }
-            } else {
-                self.receive(on: c)
-            }
-        }
+    /// The path is gone (a BLE disconnect): answer everything and read offline
+    /// at once, rather than after `offlineAfter` of silence.
+    private func carrierLost() {
+        guard running else { return }
+        carrierDown = true
+        locked { holding = false }
+        helloDue = true
+        failAll(.noDevice)
+        evaluateLiveness()
     }
 
     private func handle(_ data: Data) {
@@ -516,6 +540,9 @@ final class UDPControlLink {
                 becomeTerminal(token.allSatisfy { $0 == 0 } ? .openModeOff : .tokenRejected)
                 return
             case .disabled?:
+                if accessProblem != .controlDisabled {
+                    Self.log.notice("control \(self.logName, privacy: .public): control is off on the device")
+                }
                 accessSubject.send(.controlDisabled)
                 livenessSubject.send(.offline)
             case .inUse?:
@@ -553,7 +580,7 @@ final class UDPControlLink {
     /// Before the first reply the link is idle, and offline once `offlineAfter` passes.
     private func evaluateLiveness() {
         guard running else { return }
-        if accessProblem != nil {
+        if accessProblem != nil || carrierDown {
             livenessSubject.send(.offline)
             return
         }

@@ -14,6 +14,7 @@
     {"id": 290, "name": "SYS.BUILD_INFO", "classes": {"get": "read"}},
     {"id": 291, "name": "SYS.CORE1_MODE", "classes": {"get": "read"}},
     {"id": 292, "name": "SYS.DEVICE_NAME", "classes": {"get": "read", "set": "control"}, "note": "replaces 0x56 SET_DEVICE_NAME; a label like device.rename, so control despite being a flash write and a brief output restart"},
+    {"id": 293, "name": "SYS.LED", "classes": {"get": "read", "set": "config"}, "note": "no 1.1.6 opcode; stored device-wide"},
     {"id": 304, "name": "SYS.ENTER_BOOTLOADER", "classes": {"set": "config"}, "note": "replaces 0xF0 ENTER_BOOTLOADER; the device disappears until it returns with new firmware"},
     {"id": 320, "name": "SYS.SYSTEM_STATUS", "classes": {"get": "read"}},
     {"id": 321, "name": "SYS.USB_AUDIO_STATUS", "classes": {"get": "read"}},
@@ -268,11 +269,14 @@
     {"id": 3397, "name": "RADIO.AIRPLAY_STREAM", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
     {"id": 3398, "name": "RADIO.CTRL_HOLDER", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3399, "name": "RADIO.TELEMETRY", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; the SET subscribes the UDP holder and is refused on every other transport"},
+    {"id": 3400, "name": "RADIO.BLE_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3408, "name": "RADIO.BT_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3412, "name": "RADIO.BT_AUDIO_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3413, "name": "RADIO.BT_CONFIG", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only"},
     {"id": 3414, "name": "RADIO.BT_REMOTE", "classes": {"get": "read", "set": "control"}, "note": "radio builds only; no 1.1.6 opcode; a transport press to the connected phone, classed like ROUTE.USER_MUTE"},
     {"id": 3415, "name": "RADIO.BT_NOW_PLAYING", "classes": {"get": "read"}, "note": "radio builds only"},
+    {"id": 3416, "name": "RADIO.BT_AAC_STATUS", "classes": {"get": "read"}, "note": "radio builds with AAC only"},
+    {"id": 3417, "name": "RADIO.BT_AAC_CONFIG", "classes": {"get": "read", "set": "config"}, "note": "radio builds with AAC only; no 1.1.6 opcode; radio settings are admin only"},
     {"id": 61456, "name": "DIAG.CLOCK_DIAG", "classes": {"get": "read"}, "note": "only in DSPI_CLOCK_DIAG builds"},
     {"id": 61472, "name": "DIAG.LOOPBACK_STATS", "classes": {"get": "read"}, "note": "only in DSPI_LOOPBACK builds"},
     {"id": 61488, "name": "DIAG.LOOP_PROF_SECTION", "classes": {"get": "read"}, "note": "only in DSPI_LOOP_PROF builds"},
@@ -294,6 +298,9 @@
     {"id": 61539, "name": "DIAG.DTS_PROF_INFO", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
     {"id": 61540, "name": "DIAG.DTS_PROF_RESET", "classes": {"set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
     {"id": 61541, "name": "DIAG.DTS_PROF_IRQ", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_AC3_BENCH builds"},
+    {"id": 61542, "name": "DIAG.AAC_BENCH", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode"},
+    {"id": 61543, "name": "DIAG.AAC_BENCH_STAGE", "classes": {"get": "read"}, "note": "bench builds only"},
+    {"id": 61544, "name": "DIAG.AAC_BENCH_FRAMES", "classes": {"get": "read"}, "note": "bench builds only"},
     {"id": 61552, "name": "DIAG.RADIO_BUS_PAUSE", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
     {"id": 61553, "name": "DIAG.RADIO_UPLOAD_VERIFY", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
     {"id": 61554, "name": "DIAG.BT_SNOOP_READ", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
@@ -310,6 +317,8 @@
     {"id": 61566, "name": "DIAG.BT_INJECT", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
     {"id": 61567, "name": "DIAG.BT_PROF", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_BT_PROF builds"},
     {"id": 61568, "name": "DIAG.BT_HEADROOM", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_RADIO_BENCH builds"},
-    {"id": 61569, "name": "DIAG.RADIO_SBC_PROF", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_SBC_PROF builds"}
+    {"id": 61569, "name": "DIAG.RADIO_SBC_PROF", "classes": {"get": "read"}, "note": "bench builds only; no 1.1.6 opcode; only in DSPI_SBC_PROF builds"},
+    {"id": 61570, "name": "DIAG.BT_AAC_PROBE", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode"},
+    {"id": 61571, "name": "DIAG.BT_AAC_INJECT", "classes": {"get": "read", "set": "config"}, "note": "bench builds only; no 1.1.6 opcode"}
   ]
 }

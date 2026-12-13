@@ -16,6 +16,8 @@ import Combine
 protocol WiFiDevicePath: HubDevice {
     /// The USB serial this path was adopted for; the hub keys on it.
     var serial: String { get }
+    /// `.wifi`, or `.ble` for the same protocol over the BLE control service.
+    var linkKind: LinkDeviceLink { get }
 
     var liveness: WiFiLiveness { get }
     var livenessPublisher: AnyPublisher<WiFiLiveness, Never> { get }
@@ -44,7 +46,30 @@ protocol WiFiDevicePath: HubDevice {
 }
 
 extension WiFiDevicePath {
+    var linkKind: LinkDeviceLink { .wifi }
     func takeControl() {}
     func prepareToConnect() {}
     func release(wait: TimeInterval) { stop() }
+}
+
+/// The order the hub tries a unit's wireless links in.  Today: Wi-Fi while it
+/// answers, then Bluetooth, then Wi-Fi that has gone quiet.  This is the one
+/// place a rule such as "prefer Bluetooth while it plays Bluetooth audio" belongs.
+enum WirelessLinkOrder {
+    struct Situation: Equatable {
+        /// A Wi-Fi path exists (the unit is adopted, or in open mode).
+        var wifi: Bool
+        /// The unit answered the latest DISCOVER round.
+        var wifiAnswering: Bool
+        /// A Bluetooth path exists and the unit is in range.
+        var ble: Bool
+    }
+
+    static func order(_ s: Situation) -> [LinkDeviceLink] {
+        var out: [LinkDeviceLink] = []
+        if s.wifi, s.wifiAnswering { out.append(.wifi) }
+        if s.ble { out.append(.ble) }
+        if s.wifi, !s.wifiAnswering { out.append(.wifi) }
+        return out
+    }
 }

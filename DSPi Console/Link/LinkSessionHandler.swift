@@ -519,7 +519,7 @@ final class LinkSessionHandler {
 
     private func isWiFiDevice(_ handle: Int) -> Bool {
         guard let h = Self.deviceHandle(handle) else { return false }
-        return hub.registry.device(handle: h)?.info.link == .wifi
+        return hub.registry.device(handle: h)?.info.link.isWireless == true
     }
 
     private func linkDeviceInfo(_ d: RegisteredDevice) -> LinkDeviceInfo {

@@ -11562,6 +11562,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             _ = AppState.shared.linkStatusFeeder
             AppState.shared.followWiFiDiscoveryRule()
+            BluetoothControl.shared.start()
         }
 
         // Not under XCTest: the test bundle runs inside the app, and an update

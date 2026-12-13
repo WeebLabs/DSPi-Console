@@ -89,6 +89,7 @@ private final class SnapshotRadio: DeviceTransport {
             out[0] = ctrlBits
             out[1] = (deviceToken ? 1 : 0) | (ctrlBits & 1 != 0 && state == 3 ? 4 : 0)
                 | (ctrlBits & 5 == 5 && state == 3 ? 8 : 0)
+                | (ctrlBits & 2 != 0 ? 0x10 : 0)
             out[4] = UInt8(truncatingIfNeeded: WiFiTuning.defaultPort)
             out[5] = UInt8(truncatingIfNeeded: WiFiTuning.defaultPort >> 8)
         case VC.RADIO.BT_CONFIG.id:
@@ -126,7 +127,7 @@ private final class SnapshotRadio: DeviceTransport {
             }
             switch b[0] {
             case 0: ssid = []; state = 0
-            case 1: ssid = []; state = 0; ip = nil; ctrlBits = 0; deviceToken = false; btConfig = 0; btBonds = 0
+            case 1: ssid = []; state = 0; ip = nil; ctrlBits = 0x04; deviceToken = false; btConfig = 0; btBonds = 0
             case 2: btBonds = 0
             default: lock.unlock(); completion(.vcValue); return
             }
@@ -156,6 +157,7 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
     private var tokens: WiFiTokenStore!
     private var defaultsSuite: String!
     private var records: WiFiDeviceRecords!
+    private var bleRecords: BLEDeviceRecords!
     private var radio: SnapshotRadio!
 
     private let fast = WiFiAdoptionTiming(setTimeout: 2, writeTimeout: 1, writePoll: 0.005,
@@ -169,6 +171,7 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         tokens = WiFiTokenStore(service: "com.weeblabs.dspi-console.tests.wireless-snap.\(UUID().uuidString)")
         defaultsSuite = "com.weeblabs.dspi-console.tests.wireless-snap.\(UUID().uuidString)"
         records = WiFiDeviceRecords(defaults: UserDefaults(suiteName: defaultsSuite)!)
+        bleRecords = BLEDeviceRecords(defaults: UserDefaults(suiteName: defaultsSuite)!)
         radio = SnapshotRadio()
     }
 
@@ -181,7 +184,8 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
     // MARK: Helpers
 
     private func model(usb: Bool = true, timing: WiFiAdoptionTiming? = nil) -> WiFiAdoption {
-        WiFiAdoption(transport: radio, isLocalUSB: { usb }, tokens: tokens, records: records, timing: timing ?? fast)
+        WiFiAdoption(transport: radio, isLocalUSB: { usb }, tokens: tokens, records: records,
+                     bleRecords: bleRecords, timing: timing ?? fast)
     }
 
     private func switches(usb: Bool = true, autoSwitchFirmware: Bool = false) -> WirelessSwitches {
@@ -562,6 +566,12 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         }
         renderAlert(title: WirelessSettingsView.openModeAlertTitle, message: WirelessSettingsView.openModeAlertMessage,
                     action: "Allow", name: "confirm_open_mode")
+        let ble = WirelessSettingsView.confirmation(.everything, bluetoothControl: true)
+        renderAlert(title: ble.title, message: ble.message, action: ble.action, name: "confirm_reset_bluetooth_control")
+        for (wifi, name) in [(false, "confirm_open_mode_bluetooth"), (true, "confirm_open_mode_both")] {
+            let c = WirelessSettingsView.openModeCopy(wifi: wifi, bluetooth: true)
+            renderAlert(title: c.alertTitle, message: c.alertMessage, action: "Allow", name: name)
+        }
     }
 
     // MARK: Open mode
@@ -731,4 +741,151 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         XCTAssertEqual(b.otherBits, 0xC0)
     }
 
+}
+
+// MARK: - Bluetooth control
+
+extension WirelessSettingsSnapshotTests {
+    private func renderBLE(_ m: WiFiAdoption, _ name: String, readOnly: String? = nil,
+                           overBluetooth: Bool = false, mac: MacBluetoothLine? = nil) {
+        DarkSnapshot.write(WirelessSettingsView(adoption: m, switches: switches(usb: readOnly == nil),
+                                                readOnlyReason: readOnly, overBluetooth: overBluetooth,
+                                                macBluetooth: mac),
+                           name: "wireless_\(name)", size: CGSize(width: pane.width, height: 760))
+    }
+
+    func testBluetoothControlSwitchIsReadModifyWrite() {
+        joinedRadio()
+        radio.ctrlBits = 0x05
+        let m = model()
+        m.refresh(); finish(m)
+        XCTAssertEqual(m.snapshot?.bleSupported, true)
+        XCTAssertEqual(m.snapshot?.bleEnabled, false)
+        m.enableBluetoothControl(); finish(m)
+        XCTAssertEqual(radio.ctrlBits, 0x07, "UDP and open mode kept")
+        XCTAssertEqual(m.snapshot?.bleLive, true)
+        XCTAssertFalse(radio.deviceToken, "open mode needs no token")
+        m.disableBluetoothControl(); finish(m)
+        XCTAssertEqual(radio.ctrlBits, 0x05)
+    }
+
+    func testBluetoothControlMakesATokenOnlyWhenNeeded() {
+        joinedRadio()
+        let m = model()
+        m.refresh(); finish(m)
+        m.enableBluetoothControl(); finish(m)
+        XCTAssertEqual(radio.ctrlBits, 0x02, "Wi-Fi control stays off")
+        XCTAssertTrue(radio.deviceToken)
+        XCTAssertTrue(tokens.hasToken(forSerial: serial))
+        XCTAssertEqual(m.snapshot?.tokenState, .setOnThisMac)
+        renderBLE(m, "bluetooth_only")
+    }
+
+    func testBluetoothControlAsksBeforeReplacingAnotherMacsToken() {
+        joinedRadio()
+        radio.deviceToken = true
+        let m = model()
+        m.refresh(); finish(m)
+        m.enableBluetoothControl(); finish(m)
+        XCTAssertEqual(m.state, .needsTokenReplaceConfirmation)
+        XCTAssertEqual(radio.ctrlBits, 0, "nothing written before the answer")
+        m.confirmReplaceToken(); finish(m)
+        XCTAssertEqual(radio.ctrlBits, 0x02)
+    }
+
+    func testBluetoothControlNeedsUSB() {
+        let m = model(usb: false)
+        m.enableBluetoothControl()
+        XCTAssertEqual(m.state, .failed(.notOverUSB))
+        XCTAssertEqual(radio.ctrlBits, 0)
+    }
+
+    func testBothControlsOn() {
+        joinedRadio()
+        radio.ctrlBits = 0x03
+        radio.deviceToken = true
+        _ = tokens.store(Data(repeating: 7, count: 8), forSerial: serial)
+        let m = model()
+        m.refresh(); finish(m)
+        renderBLE(m, "bluetooth_and_wifi")
+    }
+
+    func testBluetoothSwitchOffUSB() {
+        joinedRadio()
+        radio.ctrlBits = 0x01
+        let m = model(usb: false)
+        m.refresh(); finish(m)
+        let banner = WirelessSettingsView.notOverUSBBanner(bluetoothControl: m.snapshot?.bleSupported == true)
+        XCTAssertEqual(banner, WirelessSettingsView.notOverUSBWirelessBanner)
+        renderBLE(m, "bluetooth_off_usb", readOnly: banner)
+    }
+
+    func testOffUSBBannerKeepsWiFiWordingWithoutBluetoothControl() {
+        XCTAssertEqual(WirelessSettingsView.notOverUSBBanner(bluetoothControl: false),
+                       WiFiAdoptionError.notOverUSB.userMessage)
+    }
+
+    func testOpenModeCopyFollowsTheLinksThatAreOn() {
+        let wifi = WirelessSettingsView.openModeCopy(wifi: true, bluetooth: false)
+        XCTAssertEqual(wifi.title, "Allow Any Console on This Network", "Wi-Fi-only copy unchanged")
+        XCTAssertEqual(wifi.caption, WirelessSettingsView.openModeCaption)
+        XCTAssertEqual(wifi.alertTitle, WirelessSettingsView.openModeAlertTitle)
+        XCTAssertEqual(wifi.alertMessage, WirelessSettingsView.openModeAlertMessage)
+        let ble = WirelessSettingsView.openModeCopy(wifi: false, bluetooth: true)
+        for text in [ble.title, ble.caption, ble.alertTitle, ble.alertMessage] {
+            XCTAssertFalse(text.localizedCaseInsensitiveContains("network"), text)
+            XCTAssertTrue(text.contains("Bluetooth"), text)
+        }
+        let both = WirelessSettingsView.openModeCopy(wifi: true, bluetooth: true)
+        for text in [both.title, both.caption, both.alertTitle, both.alertMessage] {
+            XCTAssertTrue(text.contains("Bluetooth"), text)
+        }
+        XCTAssertTrue(both.caption.contains("network"))
+    }
+
+    func testOpenModeOnBluetoothOnly() {
+        joinedRadio()
+        radio.ctrlBits = 0x06
+        let m = model()
+        m.refresh(); finish(m)
+        renderBLE(m, "open_mode_bluetooth_only")
+    }
+
+    func testOpenModeOnBoth() {
+        joinedRadio()
+        radio.ctrlBits = 0x07
+        let m = model()
+        m.refresh(); finish(m)
+        renderBLE(m, "open_mode_both")
+    }
+
+    func testResetForgetsTheBluetoothRecord() {
+        joinedRadio()
+        radio.ctrlBits = 0x06
+        let m = model()
+        m.refresh(); finish(m)
+        XCTAssertNotNil(bleRecords.record(forSerial: serial), "seen with BLE control on")
+        m.requestReset(.everything); m.confirmReset(); finish(m)
+        XCTAssertNil(bleRecords.record(forSerial: serial), "the reset erases the BLE address")
+        XCTAssertEqual(radio.ctrlBits, 0x04, "control off, open mode back on")
+        renderBLE(m, "reset_bluetooth_control")
+    }
+
+    func testOverBluetooth() {
+        joinedRadio()
+        radio.ctrlBits = 0x07
+        let m = model(usb: false)
+        m.refresh(); finish(m)
+        renderBLE(m, "over_bluetooth", readOnly: WirelessSettingsView.overBluetoothBanner, overBluetooth: true)
+    }
+
+    func testMacBluetoothStates() {
+        joinedRadio()
+        radio.ctrlBits = 0x06
+        let m = model()
+        m.refresh(); finish(m)
+        renderBLE(m, "mac_bluetooth_off", mac: .off)
+        renderBLE(m, "mac_bluetooth_denied", mac: .denied)
+        renderBLE(m, "mac_bluetooth_unsupported", mac: .unsupported)
+    }
 }

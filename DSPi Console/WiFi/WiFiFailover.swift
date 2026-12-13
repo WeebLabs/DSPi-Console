@@ -29,6 +29,8 @@ struct WiFiReachableDevice: Equatable {
     var heldBy: WiFiHolder? = nil
     /// Reached with no token: the device allows any Console on the network.
     var openMode = false
+    /// The link this entry reaches the unit over: Wi-Fi, or BLE (BLELinkCoordinator).
+    var link: LinkDeviceLink = .wifi
 }
 
 /// Main thread only.  Owns at most one path per adopted serial, and one per

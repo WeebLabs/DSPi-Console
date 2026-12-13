@@ -89,14 +89,14 @@ final class HubTransport: DeviceTransport, ObservableObject {
     /// Over Wi-Fi, from the attached board's own SYS.PAGE_COMMANDS: USB's
     /// answer would describe whichever board it has open.
     func implements(_ command: VendorCommand, set: Bool) -> Bool? {
-        guard hub.attachment?.link == .wifi else { return usb.implements(command, set: set) }
+        guard hub.attachment?.link.isWireless == true else { return usb.implements(command, set: set) }
         return wifiCommands.get(generation: generation)?.implements(command, set: set)
     }
 
     /// Reads SYS.PAGE_COMMANDS through the hub once per Wi-Fi attachment; USB
     /// reads its own when it opens the board.
     func prepareCapabilities() {
-        guard hub.attachment?.link == .wifi else { return }
+        guard hub.attachment?.link.isWireless == true else { return }
         let gen = generation
         guard wifiCommands.get(generation: gen) == nil else { return }
         let set = DeviceCommandSet.read { page in
@@ -131,7 +131,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
         usb.disconnect()
     }
     func markDisconnected() {
-        if hub.attachment?.link == .wifi { hub.wifiLinkFailed() } else { usb.markDisconnected() }
+        if hub.attachment?.link.isWireless == true { hub.wifiLinkFailed() } else { usb.markDisconnected() }
     }
 
     // MARK: - Merged lists
@@ -204,7 +204,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
 
     /// The serial the hub holds over Wi-Fi, attached or on its way.
     private var heldOverWiFi: String? {
-        if let a = attachment, a.link == .wifi { return a.serial }
+        if let a = attachment, a.link.isWireless { return a.serial }
         return wifiFocus
     }
 
@@ -220,7 +220,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
 
     private func wifiEntry(_ serial: String) -> DSPiDevice {
         let reachable = wifiDevices.first { $0.serial == serial }
-        return DSPiDevice(serial: serial, locationID: 0, remoteName: reachable?.name, link: .wifi,
+        return DSPiDevice(serial: serial, locationID: 0, remoteName: reachable?.name, link: reachable?.link ?? .wifi,
                           inUseBy: heldOverWiFi == serial ? nil : reachable?.heldBy)
     }
 
@@ -271,7 +271,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
 
     private func publishProtocol() {
         var state = usbProtocol
-        if let a = attachment, a.link == .wifi,
+        if let a = attachment, a.link.isWireless,
            let p = hub.registry.device(serial: a.serial)?.info.protocolVersion {
             state = .paged(major: UInt8(clamping: p.major), minor: UInt8(clamping: p.minor))
         }

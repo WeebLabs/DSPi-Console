@@ -15,6 +15,7 @@ import Combine
 /// A WiFiDevicePath under the test's control.  It answers every command OK.
 final class FakeWiFiPath: WiFiDevicePath {
     let serial: String
+    let linkKind: LinkDeviceLink
     private let lock = NSLock()
     private var _info: HubDeviceInfo
     private var _answers = true
@@ -25,10 +26,11 @@ final class FakeWiFiPath: WiFiDevicePath {
     private var _log: [LinkCmdRequest] = []
     let livenessSubject = CurrentValueSubject<WiFiLiveness, Never>(.idle)
 
-    init(serial: String) {
+    init(serial: String, link: LinkDeviceLink = .wifi) {
         self.serial = serial
+        self.linkKind = link
         _info = HubDeviceInfo(serial: serial, platform: 1, firmware: "1.1.7", outputs: 9,
-                              inputs: 8, wireVersion: 30, link: .wifi)
+                              inputs: 8, wireVersion: 30, link: link)
     }
 
     private func locked<T>(_ body: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return body() }

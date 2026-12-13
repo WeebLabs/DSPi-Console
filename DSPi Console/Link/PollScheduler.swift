@@ -59,6 +59,8 @@ final class PollScheduler {
     /// Ceiling on executions per second across every session while the device
     /// runs over Wi-Fi.  Grants are scaled down to fit; nobody is refused.
     let wifiMaxRequestsPerSecond: Double
+    /// The same cap for a device over BLE, which carries one request at a time.
+    let bleMaxRequestsPerSecond: Double
 
     // MARK: - Internal state
 
@@ -131,12 +133,14 @@ final class PollScheduler {
     init(device: HubDevice, policy: LinkPolicy,
          pollMaxHz: Double = 20, pollBudgetBps: Double = 200_000,
          wifiMaxRequestsPerSecond: Double = WiFiTuning.maxPollRequestsPerSecond,
+         bleMaxRequestsPerSecond: Double = BLETuning.maxPollRequestsPerSecond,
          tickResolution: TimeInterval = 0.05, driveWithTimer: Bool = true) {
         self.device = device
         self.policy = policy
         self.pollMaxHz = pollMaxHz
         self.pollBudgetBps = pollBudgetBps
         self.wifiMaxRequestsPerSecond = wifiMaxRequestsPerSecond
+        self.bleMaxRequestsPerSecond = bleMaxRequestsPerSecond
         self.tickResolution = tickResolution
         if driveWithTimer { startTimer() }
     }
@@ -353,11 +357,12 @@ final class PollScheduler {
         let link = device.info.link
         fittedLink = link
         var factor = 1.0
-        if link == .wifi {
+        if link.isWireless {
+            let cap = link == .ble ? bleMaxRequestsPerSecond : wifiMaxRequestsPerSecond
             let aggregate = specs.values.reduce(0.0) { sum, state in
                 sum + (state.subs.values.map { $0.budgetHz }.max() ?? 0)
             }
-            if aggregate > wifiMaxRequestsPerSecond { factor = wifiMaxRequestsPerSecond / aggregate }
+            if aggregate > cap { factor = cap / aggregate }
         }
         for state in specs.values {
             for sub in state.subs.values { sub.grantedHz = sub.budgetHz * factor }

@@ -5,6 +5,8 @@
 //  One adopted device over its UDP control port, as the hub's HubDevice:
 //  Link requests become datagrams, STORE.ALL_PARAMS moves in 512-byte chunks,
 //  wired-only commands are refused locally.  Rules: DSPi-Link spec 9.1.2.
+//  The same class drives a device over BLE, which carries the same datagrams
+//  (firmware ble_control_spec.md); `info.link` then reads `.ble`.
 //
 
 import Foundation
@@ -26,6 +28,8 @@ enum WiFiIdentifyError: Error, Equatable {
 final class WiFiDeviceLink: WiFiDevicePath {
     let serial: String
     let engine: UDPControlLink
+    /// `.wifi`, or `.ble` when a BLE carrier moves the datagrams.
+    let linkKind: LinkDeviceLink
     var tuning: UDPControlTuning { engine.tuning }
     /// Push subscription and the cache that answers covered display polls.
     private(set) lazy var telemetry = WiFiTelemetry(engine: engine, tuning: engine.tuning) { [weak self] in
@@ -43,13 +47,22 @@ final class WiFiDeviceLink: WiFiDevicePath {
     private var keepaliveTimer: DispatchSourceTimer?
     private let timerQueue = DispatchQueue(label: "dspi.wifi.keepalive")
     private var notificationHandler: ((LinkNotification) -> Void)?
+    /// The last over-the-air answer per display poll, for `tuning.pollFloor`.
+    private var lastPolls: [WiFiTelemetry.Key: (at: Date, reply: UDPControlReply)] = [:]
 
-    init(serial: String, host: String, port: UInt16 = WiFiTuning.defaultPort, token: Data,
-         identity: WiFiClientIdentity? = nil, tuning: UDPControlTuning = UDPControlTuning()) {
+    convenience init(serial: String, host: String, port: UInt16 = WiFiTuning.defaultPort, token: Data,
+                     identity: WiFiClientIdentity? = nil, tuning: UDPControlTuning = UDPControlTuning()) {
+        self.init(serial: serial,
+                  engine: UDPControlLink(host: host, port: port, token: token, identity: identity, tuning: tuning),
+                  link: .wifi)
+    }
+
+    init(serial: String, engine: UDPControlLink, link: LinkDeviceLink) {
         self.serial = serial
-        self.engine = UDPControlLink(host: host, port: port, token: token, identity: identity, tuning: tuning)
+        self.engine = engine
+        self.linkKind = link
         self.cachedInfo = HubDeviceInfo(serial: serial, platform: 0, firmware: "", outputs: 0,
-                                        inputs: nil, wireVersion: nil, link: .wifi)
+                                        inputs: nil, wireVersion: nil, link: link)
         engine.onNotification = { [weak self] packet in
             guard let self else { return }
             let handler: ((LinkNotification) -> Void)? = self.locked { self.wants ? self.notificationHandler : nil }
@@ -157,14 +170,15 @@ final class WiFiDeviceLink: WiFiDevicePath {
         }
     }
 
-    /// HELLO doubles as the keepalive while notifications are wanted;
-    /// otherwise a cheap GET goes out only after a quiet interval.
+    /// HELLO doubles as the keepalive while notifications are wanted; otherwise
+    /// a cheap GET.  Either goes out only after a quiet interval: any answered
+    /// request keeps the device's holder and notification peer.
     private func keepaliveTick() {
+        if let age = engine.timeSinceLastReply, age < tuning.helloInterval { return }
         if wantsNotifications {
             sendHello()
             return
         }
-        if let age = engine.timeSinceLastReply, age < tuning.helloInterval { return }
         let go: Bool = locked {
             guard !keepaliveOutstanding else { return false }
             keepaliveOutstanding = true
@@ -212,9 +226,18 @@ final class WiFiDeviceLink: WiFiDevicePath {
            let pushed = telemetry.serve(command, value: request.wValue, length: request.wLength) {
             return LinkCmdResponse(tag: request.tag, status: .ok, payload: pushed)
         }
-        return answer(request, roundTrip(.get, bRequest: request.bRequest, wValue: request.wValue,
-                                         wIndex: request.wIndex, wLength: request.wLength,
-                                         payload: Data(), delivery: .disposable))
+        let key = WiFiTelemetry.Key(command: command, value: request.wValue)
+        if tuning.pollFloor > 0, let last = locked({ lastPolls[key] }),
+           Date().timeIntervalSince(last.at) < tuning.pollFloor {
+            return answer(request, .success(last.reply))
+        }
+        let result = roundTrip(.get, bRequest: request.bRequest, wValue: request.wValue,
+                               wIndex: request.wIndex, wLength: request.wLength,
+                               payload: Data(), delivery: .disposable)
+        if tuning.pollFloor > 0, case .success(let reply) = result, reply.status == 0 {
+            locked { lastPolls[key] = (Date(), reply) }
+        }
+        return answer(request, result)
     }
 
     func execute(_ request: LinkCmdRequest) -> LinkCmdResponse {
@@ -293,12 +316,14 @@ final class WiFiDeviceLink: WiFiDevicePath {
         restart: while true {
             var out = Data()
             while out.count < length {
-                let want = min(WiFiTuning.chunkSize, length - out.count)
+                let want = min(tuning.chunkSize, length - out.count)
                 switch chunk(.get, offset: base + out.count, length: want, payload: Data()) {
                 case .failure(let status):
                     return .failure(status)
                 case .success(let reply):
-                    if reply.status == LinkStatus.vcState.rawValue, reply.sends > 1, restartable, restarts < 2 {
+                    // Over BLE a 1 s resend can outlive the device's 500 ms chunk session too.
+                    if reply.status == LinkStatus.vcState.rawValue, reply.sends > 1 || linkKind == .ble,
+                       restartable, restarts < 2 {
                         restarts += 1
                         continue restart
                     }
@@ -311,15 +336,23 @@ final class WiFiDeviceLink: WiFiDevicePath {
         }
     }
 
+    /// A whole-block write over BLE restarts from offset 0 when the device
+    /// ended a stale chunk session (VC_ERR_STATE), as the BLE spec 13.2 asks.
     private func bulkSet(base: Int, data: Data) -> Result<Data, LinkStatus> {
         var offset = 0
+        var restarts = 0
         while offset < data.count {
-            let n = min(WiFiTuning.chunkSize, data.count - offset)
+            let n = min(tuning.chunkSize, data.count - offset)
             let part = data.subdata(in: (data.startIndex + offset)..<(data.startIndex + offset + n))
             switch chunk(.set, offset: base + offset, length: n, payload: part) {
             case .failure(let status):
                 return .failure(status)
             case .success(let reply):
+                if reply.status == LinkStatus.vcState.rawValue, linkKind == .ble, base == 0, restarts < 2 {
+                    restarts += 1
+                    offset = 0
+                    continue
+                }
                 guard reply.status == 0 else { return .failure(WiFiWire.linkStatus(reply.status)) }
             }
             offset += n
@@ -372,7 +405,7 @@ final class WiFiDeviceLink: WiFiDevicePath {
         let info = HubDeviceInfo(serial: readSerial, platform: reply.platform,
                                  firmware: "\(v.major).\(v.minor).\(v.patch)",
                                  firmwareBeta: p.count >= 7 ? Int(p[6]) : nil,
-                                 outputs: Int(p[3]), inputs: nil, wireVersion: nil, link: .wifi,
+                                 outputs: Int(p[3]), inputs: nil, wireVersion: nil, link: linkKind,
                                  boardName: boardName,
                                  protocolVersion: LinkDeviceProtocol(major: Int(pb[4]), minor: Int(pb[5])))
         locked { cachedInfo = info; identified = true }

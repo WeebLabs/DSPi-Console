@@ -48,7 +48,13 @@ struct DSPiDevice: Identifiable {
     var baseName: String { remoteName ?? "DSPi (\(serial.suffix(8)))" }
     /// How this entry reaches the board, as listed in the picker's submenu.
     var routeLabel: String {
-        guard let hub = hub else { return link == .wifi ? "via Wi-Fi" : "via USB (Direct)" }
+        guard let hub = hub else {
+            switch link {
+            case .wifi: return "via Wi-Fi"
+            case .ble: return "via Bluetooth"
+            default: return "via USB (Direct)"
+            }
+        }
         return "via \(hub.hubName) (\(hub.routeWord))"
     }
     /// Identifies the route, not the board: "local" or the hub id.

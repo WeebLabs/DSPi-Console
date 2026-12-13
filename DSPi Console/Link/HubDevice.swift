@@ -31,8 +31,24 @@ struct HubDeviceInfo: Equatable {
 }
 
 /// How the hub reaches the device; `wifi` is the firmware's UDP control
-/// service (Link spec 9.1.2).
-enum LinkDeviceLink: String, Codable, Equatable { case usb, uart, wifi }
+/// service (Link spec 9.1.2), `ble` the same protocol over its BLE control service.
+enum LinkDeviceLink: String, Codable, Equatable {
+    case usb, uart, wifi, ble
+
+    /// Reached over a radio, through the firmware's network control rules:
+    /// one holder, a token, and wired-only commands refused.
+    var isWireless: Bool { self == .wifi || self == .ble }
+
+    /// "Wi-Fi" or "Bluetooth", for messages about a wireless link.
+    var displayName: String {
+        switch self {
+        case .usb: return "USB"
+        case .uart: return "UART"
+        case .wifi: return "Wi-Fi"
+        case .ble: return "Bluetooth"
+        }
+    }
+}
 
 /// One device the hub can drive.  Execution is synchronous and blocking; the
 /// router calls it from that device's own serial queue, never the main thread.

@@ -11,6 +11,7 @@
 //
 
 import Foundation
+import os
 
 /// What the caller must know about a session to route its command.  The hub
 /// supplies the live role (it can change mid-session) and the session id.
@@ -71,6 +72,21 @@ final class CommandRouter {
         UInt32(request.wValue)
     }
     private var recentWriters: [WriterEntry] = []
+
+    /// Repeated value writes from one session to one parameter: only the newest
+    /// waiting one reaches the device (see `coalescesRepeats`).  Guarded by `stateLock`.
+    private struct WriteKey: Hashable {
+        let session: LinkSessionID
+        let command: UInt16
+        let address: UInt16
+    }
+    private var newestWaiting: [WriteKey: UInt64] = [:]
+    /// Completions of superseded writes, answered with the write that replaced them.
+    private var heldCompletions: [WriteKey: [(tag: UInt16, completion: (RoutedResult) -> Void)]] = [:]
+    private var nextWriteToken: UInt64 = 0
+    /// Commands queued and not yet started, for the queue log line.
+    private var waiting = 0
+    private var window = QueueWindow()
     private var nextWriterToken: UInt64 = 0
     /// Set by `shutdown()`: every command still queued, and any submitted
     /// later, answers NO_DEVICE without touching the device.
@@ -96,8 +112,22 @@ final class CommandRouter {
     /// Over Wi-Fi it must outlast a reliable request's whole resend schedule.
     var commandTimeout: TimeInterval = 2.0
     var wifiCommandTimeout: TimeInterval = WiFiTuning.reliableBudget + 0.5
+    var bleCommandTimeout: TimeInterval = BLETuning.reliableBudget + 0.5
     var bulkTimeout: TimeInterval = 5.0
+    /// STORE.ALL_PARAMS over BLE: some 30 chunks of 256 bytes, one at a time, at about 60 ms each.
+    var bleBulkTimeout: TimeInterval = 15.0
     var maxInflightPerSession: Int = 8
+
+    /// A SET that only says "hold this value", so a newer one to the same command,
+    /// address and session makes a waiting one pointless.  Pages of values only:
+    /// structure, pins, storage, radio, measurement and diagnostics keep every write.
+    static func coalescesRepeats(_ request: LinkCmdRequest) -> Bool {
+        guard request.direction == .set, !request.payload.isEmpty,
+              coalescingPages.contains(UInt8(truncatingIfNeeded: request.commandID >> 8)),
+              let info = VendorCommandRegistry.info(for: VendorCommand(request.commandID)) else { return false }
+        return info.flags.isDisjoint(with: [.bulk, .flash, .restart, .keepalive, .usbOnly, .setUsbOnly, .wiredOnly])
+    }
+    static let coalescingPages: Set<UInt8> = [VC.ROUTE.page, VC.FILTER.page, VC.DYN.page, VC.FX.page, VC.CS.page]
 
     /// Bulk commands (the registry's BULK flag) get the longer timeout and,
     /// for a full set or get, are the ones a lock is really meant to protect.
@@ -163,8 +193,16 @@ final class CommandRouter {
         inflight[session.id] = count + 1
         stateLock.unlock()
 
-        let onWiFi = device?.info.link == .wifi
-        let timeout = Self.isBulk(request) ? bulkTimeout : onWiFi ? wifiCommandTimeout : commandTimeout
+        let link = device?.info.link
+        let onWiFi = link?.isWireless == true
+        let timeout: TimeInterval
+        switch (Self.isBulk(request), link) {
+        case (true, .ble?): timeout = bleBulkTimeout
+        case (true, _): timeout = bulkTimeout
+        case (false, .ble?): timeout = bleCommandTimeout
+        case (false, .wifi?): timeout = wifiCommandTimeout
+        default: timeout = commandTimeout
+        }
 
         // Over Wi-Fi a display poll skips the ordered queue: it must not wait
         // behind a reliable request's resends, nor hold up a SET behind it.
@@ -179,16 +217,56 @@ final class CommandRouter {
         // board that replaced the one it was issued for.
         let gen = device?.generation
 
+        let writeKey = Self.coalescesRepeats(request)
+            ? WriteKey(session: session.id, command: request.commandID, address: request.wValue) : nil
+        stateLock.lock()
+        var writeToken: UInt64 = 0
+        if let writeKey {
+            writeToken = nextWriteToken
+            nextWriteToken &+= 1
+            if newestWaiting[writeKey] != nil { window.superseded += 1 }
+            newestWaiting[writeKey] = writeToken
+        }
+        waiting += 1
+        window.maxDepth = max(window.maxDepth, waiting)
+        if request.direction == .set { window.writes += 1 }
+        stateLock.unlock()
+
         // The block holds the router: a caller blocked on `completion` (the
         // local transport's synchronous GET) must hear back even if the hub has
         // already dropped the router, so a queued command can never be
         // discarded unanswered.
         queue.async {
-            defer {
-                self.stateLock.lock()
-                self.inflight[session.id, default: 1] -= 1
-                if self.inflight[session.id] == 0 { self.inflight[session.id] = nil }
-                self.stateLock.unlock()
+            var superseded = false
+            defer { if !superseded { self.endInflight(session.id) } }
+
+            // A superseded write leaves its completion with the newest, and stays in
+            // flight for the cap until the newest answers it with its own outcome.
+            self.stateLock.lock()
+            self.waiting -= 1
+            var held: [(tag: UInt16, completion: (RoutedResult) -> Void)] = []
+            if let writeKey {
+                if self.newestWaiting[writeKey] != writeToken {
+                    superseded = true
+                    self.heldCompletions[writeKey, default: []].append((request.tag, { result in
+                        self.endInflight(session.id)
+                        completion(result)
+                    }))
+                    self.stateLock.unlock()
+                    return
+                }
+                self.newestWaiting[writeKey] = nil
+                held = self.heldCompletions.removeValue(forKey: writeKey) ?? []
+            }
+            self.stateLock.unlock()
+            let completion: (RoutedResult) -> Void = held.isEmpty ? completion : { result in
+                completion(result)
+                let r = result.response
+                for h in held {
+                    h.completion(RoutedResult(response: LinkCmdResponse(tag: h.tag, status: r.status,
+                                                                        rawStatus: r.rawStatus),
+                                              attributedTo: 0))
+                }
             }
 
             self.stateLock.lock(); let shutDown = self.isShutDown; self.stateLock.unlock()
@@ -263,6 +341,13 @@ final class CommandRouter {
         }
     }
 
+    private func endInflight(_ session: LinkSessionID) {
+        stateLock.lock()
+        inflight[session, default: 1] -= 1
+        if inflight[session] == 0 { inflight[session] = nil }
+        stateLock.unlock()
+    }
+
     /// A display poll over Wi-Fi, on its own queue so it overtakes nothing it
     /// could disturb: GETs of telemetry change no state and need no ordering.
     private func submitPoll(_ request: LinkCmdRequest, session: RouterSession,
@@ -331,7 +416,10 @@ final class CommandRouter {
             self.stateLock.lock()
             self.statsStore.executed += 1
             self.statsStore.totalExecTime += elapsed
+            self.window.note(exec: elapsed)
+            let report = self.window.due(now: started) ? self.window.take(since: started) : nil
             self.stateLock.unlock()
+            if let report, device.info.link.isWireless { Self.log(report, link: device.info.link) }
             result = r
             sem.signal()
         }
@@ -420,5 +508,47 @@ final class CommandRouter {
         stateLock.lock(); defer { stateLock.unlock() }
         if let dl = lockDeadline, dl < Date() { return nil }
         return lockHolder
+    }
+}
+
+/// One window of a device's command queue, for a rate-limited log line.
+private struct QueueWindow {
+    var start = Date()
+    var writes = 0
+    var superseded = 0
+    var maxDepth = 0
+    var execs = 0
+    var execTotal: TimeInterval = 0
+    var execMax: TimeInterval = 0
+
+    static let length: TimeInterval = 5
+
+    mutating func note(exec: TimeInterval) {
+        execs += 1
+        execTotal += exec
+        execMax = max(execMax, exec)
+    }
+
+    /// Logged only after a write, at most once a window.
+    func due(now: Date) -> Bool { writes > 0 && now.timeIntervalSince(start) >= Self.length }
+
+    mutating func take(since now: Date) -> QueueWindow {
+        let w = self
+        self = QueueWindow(start: now)
+        return w
+    }
+}
+
+extension CommandRouter {
+    private static let bleLog = Logger(subsystem: "WeebLabs.DSPi-Console", category: "ble")
+    private static let wifiLog = Logger(subsystem: "WeebLabs.DSPi-Console", category: "wifi")
+
+    /// Queue depth and device time per request, so a lagging control can be checked on hardware.
+    fileprivate static func log(_ w: QueueWindow, link: LinkDeviceLink) {
+        let mean = w.execs > 0 ? w.execTotal / Double(w.execs) * 1000 : 0
+        let line = "\(w.writes) writes (\(w.superseded) superseded), queue depth max \(w.maxDepth), "
+            + "\(w.execs) requests, round trip mean \(Int(mean)) ms, max \(Int(w.execMax * 1000)) ms"
+        let log = link == .ble ? bleLog : wifiLog
+        log.info("command queue: \(line, privacy: .public)")
     }
 }

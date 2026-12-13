@@ -850,6 +850,7 @@ let PARAM_SRC_UART: UInt8              = 8
 let PARAM_SRC_I2C: UInt8               = 9
 /// A write that arrived over the radio's UDP control port.
 let PARAM_SRC_UDP: UInt8               = 10
+let PARAM_SRC_BLE: UInt8               = 11
 
 // Control Surfaces (user-wired physical controls and indicators).  See
 // Documentation/Features/control_surfaces_spec.md.  Buttons, toggle switches,

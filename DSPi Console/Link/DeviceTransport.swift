@@ -124,6 +124,21 @@ struct LinkNotification {
         return source == PARAM_SRC_UDP || source == 2
     }
 
+    /// The same over BLE, where the firmware tags our writes PARAM_SRC_BLE.
+    var isBLESourced: Bool {
+        guard let source = attributionSource else { return false }
+        return source == PARAM_SRC_BLE || source == 2
+    }
+
+    /// Whether this Mac's own write over `link` could have caused the change.
+    func isOwnWrite(over link: LinkDeviceLink?) -> Bool {
+        switch link {
+        case .wifi?: return isUDPSourced
+        case .ble?: return isBLESourced
+        default: return isHostSourced
+        }
+    }
+
     private var attributionSource: UInt8? {
         let offset: Int
         switch eventID {

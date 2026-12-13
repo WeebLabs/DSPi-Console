@@ -96,6 +96,10 @@ struct RadioSnapshot: Equatable {
     /// Stored open mode bit (any client on the network, no token), and whether it is live.
     var openMode = false
     var openModeLive = false
+    /// The firmware has BLE control (RADIO.BLE_STATUS answers), its stored bit, and flag 16 (running).
+    var bleSupported = false
+    var bleEnabled = false
+    var bleLive = false
 }
 
 /// Reply layouts of the RADIO page commands adoption reads.
@@ -122,10 +126,13 @@ enum RadioReplies {
         var udpLive: Bool { flags & 0x04 != 0 }
         var openStored: Bool { bits & RadioReplies.openBit != 0 }
         var openLive: Bool { flags & 0x08 != 0 }
+        var bleStored: Bool { bits & RadioReplies.bleBit != 0 }
+        var bleLive: Bool { flags & BLEControl.ctrlLiveFlag != 0 }
     }
 
     /// RADIO.CTRL_CONFIG enable bits: 1 UDP, 2 BLE, 4 open mode (no token check).
     static let udpBit: UInt8 = 0x01
+    static let bleBit: UInt8 = BLEControl.ctrlConfigBit
     static let openBit: UInt8 = 0x04
 
     static let statusLength: UInt16 = 32
@@ -200,6 +207,8 @@ enum WiFiAdoptionError: Error, Equatable {
     case invalidCountry
     case invalidPort
     case keychainUnavailable
+    /// The firmware has no BLE control (RADIO.BLE_STATUS unknown).
+    case bluetoothUnsupported
     /// The device went away (unplugged, reset) before the action finished.
     case disconnected
     /// The SET was accepted but the flash write was still queued at the deadline.
@@ -235,6 +244,8 @@ enum WiFiAdoptionError: Error, Equatable {
             return "The port must be 1024 or above."
         case .keychainUnavailable:
             return "The access key could not be saved in the keychain."
+        case .bluetoothUnsupported:
+            return "This device's firmware does not offer Bluetooth control."
         case .disconnected:
             return "The device was disconnected before the change finished. Reconnect it over USB and check this page."
         case .stillSaving:
@@ -260,6 +271,8 @@ enum WiFiAdoptionState: Equatable {
     /// `confirmReplaceToken()`, since replacing it locks out its holder.
     case needsTokenReplaceConfirmation
     case disablingControl
+    case enablingBluetooth
+    case disablingBluetooth
     case changingOpenMode
     case forgettingNetwork
     case forgettingPairings
@@ -323,20 +336,24 @@ final class WiFiAdoption: ObservableObject {
     private let isLocalUSB: () -> Bool
     private let tokens: WiFiTokenStore
     private let records: WiFiDeviceRecords
+    private let bleRecords: BLEDeviceRecords
     private let timing: WiFiAdoptionTiming
     private let queue = DispatchQueue(label: "com.weeblabs.dspi-console.wifi-adoption")
     /// Main thread only.
     private var pendingPort: UInt16 = 0
+    /// The token replace being confirmed is for Bluetooth control, not Wi-Fi.
+    private var pendingBluetooth = false
 
     /// `isLocalUSB` is asked before every action: the token and passphrase
     /// commands are USB only, and adoption must never run over a hub or Wi-Fi.
     init(transport: DeviceTransport, isLocalUSB: @escaping () -> Bool,
          tokens: WiFiTokenStore = WiFiTokenStore(), records: WiFiDeviceRecords = WiFiDeviceRecords(),
-         timing: WiFiAdoptionTiming = .standard) {
+         bleRecords: BLEDeviceRecords = BLEDeviceRecords(), timing: WiFiAdoptionTiming = .standard) {
         self.transport = transport
         self.isLocalUSB = isLocalUSB
         self.tokens = tokens
         self.records = records
+        self.bleRecords = bleRecords
         self.timing = timing
     }
 
@@ -349,6 +366,7 @@ final class WiFiAdoption: ObservableObject {
             do {
                 let snap = try readSnapshot()
                 if usb { refreshRecord(snap) }
+                noteBluetooth(snap)
                 return .ready(snap)
             } catch WiFiAdoptionError.radioAbsent {
                 return .radioAbsent
@@ -400,14 +418,42 @@ final class WiFiAdoption: ObservableObject {
     /// firmware default.  Asks first when the device holds a token this Mac lacks.
     func enableControl(port: UInt16 = 0) {
         pendingPort = port
+        pendingBluetooth = false
         run(.enablingControl) { [self] in try provision(port: port, allowReplace: false) }
     }
 
     /// After `.needsTokenReplaceConfirmation`: overwrite the other holder's token.
     func confirmReplaceToken() {
         guard state == .needsTokenReplaceConfirmation else { return }
+        if pendingBluetooth {
+            run(.enablingBluetooth) { [self] in try enableBluetooth(allowReplace: true) }
+            return
+        }
         let port = pendingPort
         run(.enablingControl) { [self] in try provision(port: port, allowReplace: true) }
+    }
+
+    /// Switch BLE control on (bit 0x02), keeping the other bits and the port.
+    /// Token and open mode are Wi-Fi's: a token is made only when open mode is
+    /// off and this Mac has none, and asks first if another Mac set one.
+    func enableBluetoothControl() {
+        pendingBluetooth = true
+        run(.enablingBluetooth) { [self] in try enableBluetooth(allowReplace: false) }
+    }
+
+    /// Switch BLE control off.  The device drops a connected central at once.
+    func disableBluetoothControl() {
+        run(.disablingBluetooth) { [self] in
+            try ensureRadio()
+            let ctrl = try readCtrlConfig()
+            try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
+                                  data: RadioReplies.ctrlConfigPayload(bits: ctrl.bits & ~RadioReplies.bleBit,
+                                                                       port: ctrl.storedPort))
+            try waitForWrite()
+            let snap = try readSnapshot()
+            noteBluetooth(snap)
+            return .ready(snap)
+        }
     }
 
     /// After `.needsTokenReplaceConfirmation`: leave the device as it is.
@@ -500,6 +546,11 @@ final class WiFiAdoption: ObservableObject {
                 // so the keychain copy and record go now, whatever the wait below says.
                 tokens.removeToken(forSerial: serial)
                 records.remove(serial: serial)
+                // The reset also erases the BLE address, so the remembered peripheral is stale.
+                if bleRecords.record(forSerial: serial) != nil {
+                    bleRecords.remove(serial: serial)
+                    DispatchQueue.main.async { NotificationCenter.default.post(name: .bleDeviceRecordsChanged, object: nil) }
+                }
                 try waitForWrite(deadlineError: .stillSaving)
                 return .ready(try readSnapshot())
             }
@@ -545,6 +596,52 @@ final class WiFiAdoption: ObservableObject {
     }
 
     // MARK: Steps (work queue)
+
+    private func enableBluetooth(allowReplace: Bool) throws -> WiFiAdoptionState {
+        let snap = try readSnapshot()
+        publish(snap)
+        guard snap.bleSupported else { throw WiFiAdoptionError.bluetoothUnsupported }
+        if !snap.openMode, snap.tokenState != .setOnThisMac {
+            if snap.tokenState == .setByAnotherMac && !allowReplace { return .needsTokenReplaceConfirmation }
+            try provisionTokenOnly(serial: snap.serial)
+        }
+        let ctrl = try readCtrlConfig()
+        try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
+                              data: RadioReplies.ctrlConfigPayload(bits: ctrl.bits | RadioReplies.bleBit,
+                                                                   port: ctrl.storedPort))
+        try waitForWrite()
+        _ = try poll(timeout: timing.liveTimeout, interval: timing.livePoll) { () -> Bool? in
+            try readCtrlConfig().bleLive ? true : nil
+        }
+        let after = try readSnapshot()
+        noteBluetooth(after)
+        return .ready(after)
+    }
+
+    /// A fresh token, keychain first, without touching the enable bits.
+    private func provisionTokenOnly(serial: String) throws {
+        let saved = tokens.saveState(forSerial: serial)
+        let token = tokens.makeToken()
+        guard tokens.store(token, forSerial: serial) else { throw WiFiAdoptionError.keychainUnavailable }
+        do {
+            try writeRetryingBusy(VC.RADIO.CTRL_TOKEN, data: token)
+        } catch {
+            tokens.restore(saved)
+            throw error
+        }
+        try waitForWrite()
+    }
+
+    /// Remember whether BLE control is on, the reason Console starts Bluetooth at all.
+    /// A unit never seen with it on gets no record.
+    private func noteBluetooth(_ snap: RadioSnapshot) {
+        guard snap.bleSupported, snap.bleEnabled || bleRecords.record(forSerial: snap.serial) != nil else { return }
+        bleRecords.update(serial: snap.serial) {
+            $0.controlOn = snap.bleEnabled
+            $0.openMode = snap.openMode
+        }
+        DispatchQueue.main.async { NotificationCenter.default.post(name: .bleDeviceRecordsChanged, object: nil) }
+    }
 
     private func provision(port: UInt16, allowReplace: Bool) throws -> WiFiAdoptionState {
         guard port == 0 || port >= 1024 else { throw WiFiAdoptionError.invalidPort }
@@ -655,12 +752,19 @@ final class WiFiAdoption: ObservableObject {
         let tokenState: WiFiTokenState = !ctrl.tokenProvisioned ? .notSet
             : tokens.hasToken(forSerial: serial) ? .setOnThisMac : .setByAnotherMac
         let joined = wifi.state == .joined
-        return RadioSnapshot(serial: serial, mac: mac, wifiState: wifi.state, wifiReason: wifi.reason,
+        // Capability, not version: the command list, else whether the GET answers.
+        let bleSupported = transport.implements(VC.RADIO.BLE_STATUS, set: false)
+            ?? ((try? read(VC.RADIO.BLE_STATUS, 52)) != nil)
+        var snap = RadioSnapshot(serial: serial, mac: mac, wifiState: wifi.state, wifiReason: wifi.reason,
                              wifiEnabled: wifi.enabled, ssid: ssid,
                              rssi: joined ? Int(wifi.rssi) : nil, channel: joined ? Int(wifi.channel) : nil,
                              ipAddress: ip, controlEnabled: ctrl.bits & 0x01 != 0, controlLive: ctrl.udpLive,
                              tokenState: tokenState, port: ctrl.portInUse, storedPort: ctrl.storedPort,
                              openMode: ctrl.openStored, openModeLive: ctrl.openLive)
+        snap.bleSupported = bleSupported
+        snap.bleEnabled = ctrl.bleStored
+        snap.bleLive = ctrl.bleLive
+        return snap
     }
 
     /// The spec has the stored MAC refreshed on every USB attach.
@@ -752,4 +856,9 @@ final class WiFiAdoption: ObservableObject {
         for i in bytes.indices { bytes[i] = 0 }
         bytes.removeAll()
     }
+}
+
+extension Notification.Name {
+    /// BLEDeviceRecords changed: a unit's BLE control was read or switched.
+    static let bleDeviceRecordsChanged = Notification.Name("DSPiBLEDeviceRecordsChanged")
 }

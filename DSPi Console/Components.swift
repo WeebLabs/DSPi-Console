@@ -131,15 +131,26 @@ final class MeterBarNSView: NSView {
     private var meterWidth: CGFloat { max(0, bounds.width - Self.clipZoneWidth) }
 
     /// The 60 ms linear glide between polls.
-    private static let glide: CABasicAnimation = {
+    private static let glide = makeGlide(0.06)
+    /// Over Bluetooth readings come every 250 ms: one glide spans the whole gap,
+    /// so the bar moves on continuously instead of stepping.  Main thread.
+    static var slowGlide = false
+    private static let longGlide = makeGlide(BLETuning.telemetryInterval)
+    private var glidingLong = false
+
+    private static func makeGlide(_ duration: CFTimeInterval) -> CABasicAnimation {
         let animation = CABasicAnimation()
-        animation.duration = 0.06
+        animation.duration = duration
         animation.timingFunction = CAMediaTimingFunction(name: .linear)
         return animation
-    }()
+    }
 
     func set(level newLevel: Float, clipping newClipping: Bool) {
         let clamped = CGFloat(max(0, min(1, newLevel)))
+        if glidingLong != Self.slowGlide {
+            glidingLong = Self.slowGlide
+            bar.actions = ["bounds": glidingLong ? Self.longGlide : Self.glide]
+        }
         if clamped != level {
             level = clamped
             bar.bounds.size.width = level * meterWidth
@@ -346,6 +357,30 @@ struct CpuSection: View {
     }
 }
 
+/// The Bluetooth rune, drawn because SF Symbols has none.  Stroke it; the
+/// slashed form marks a lost link, as `wifi.slash` does.
+struct BluetoothRune: Shape {
+    static let name = "dspi.bluetooth"
+    static let slashedName = "dspi.bluetooth.slash"
+    var slashed = false
+
+    func path(in r: CGRect) -> Path {
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + x * r.width, y: r.minY + y * r.height) }
+        var path = Path()
+        path.move(to: p(0.05, 0.27))
+        path.addLine(to: p(0.95, 0.73))
+        path.addLine(to: p(0.5, 1))
+        path.addLine(to: p(0.5, 0))
+        path.addLine(to: p(0.95, 0.27))
+        path.addLine(to: p(0.05, 0.73))
+        if slashed {
+            path.move(to: p(-0.1, 0.08))
+            path.addLine(to: p(1.1, 0.92))
+        }
+        return path
+    }
+}
+
 // Connection state dot + device picker.  Extracted from ContentView's
 // graph header so it can also live in the sidebar status row.  Right-click
 // the picker to force a USB reconnect.
@@ -360,9 +395,10 @@ struct ConnectionStatusIndicator: View {
         self.link = link
     }
 
-    /// Liveness and access problems describe this Mac's own Wi-Fi link only;
+    /// Liveness and access problems describe this Mac's own wireless link only;
     /// a hub's link to the device is the hub's to report.
-    private var ownWiFi: Bool { link.link == .wifi && !link.viaHub }
+    private var ownWiFi: Bool { link.link?.isWireless == true && !link.viaHub }
+    private var linkName: String { link.link?.displayName ?? "Wi-Fi" }
     private var wifiLost: Bool { ownWiFi && (link.accessProblem != nil || link.liveness == .offline) }
 
     private var dotColor: Color {
@@ -375,9 +411,9 @@ struct ConnectionStatusIndicator: View {
         if ownWiFi {
             if let problem = link.accessProblem { return problem.userMessage }
             switch link.liveness {
-            case .offline: return LinkHub.wifiLostMessage
-            case .degraded: return "The device is slow to answer over Wi-Fi"
-            default: if vm.isDeviceConnected { return "Connected over Wi-Fi" }
+            case .offline: return LinkHub.lostMessage(over: link.link ?? .wifi)
+            case .degraded: return "The device is slow to answer over \(linkName)"
+            default: if vm.isDeviceConnected { return "Connected over \(linkName)" }
             }
         }
         return vm.isDeviceConnected
@@ -385,19 +421,39 @@ struct ConnectionStatusIndicator: View {
             : (vm.connectionError ?? "Not connected. Right-click the device name to retry.")
     }
 
-    /// Nil on USB, which keeps today's look.
+    /// Nil on USB, which keeps today's look.  Bluetooth has no SF Symbol, so it is drawn.
     private var linkGlyph: String? {
-        guard link.link == .wifi else { return nil }
-        guard ownWiFi else { return "wifi" }
-        if wifiLost { return "wifi.slash" }
-        return link.liveness == .degraded ? "wifi.exclamationmark" : "wifi"
+        switch link.link {
+        case .wifi?:
+            guard ownWiFi else { return "wifi" }
+            if wifiLost { return "wifi.slash" }
+            return link.liveness == .degraded ? "wifi.exclamationmark" : "wifi"
+        case .ble?:
+            return ownWiFi && wifiLost ? BluetoothRune.slashedName : BluetoothRune.name
+        default:
+            return nil
+        }
     }
 
     private var linkGlyphHelp: String {
         if !ownWiFi {
-            return "\(vm.remoteHubName ?? "The hub") reaches this device over Wi-Fi"
+            return "\(vm.remoteHubName ?? "The hub") reaches this device over \(linkName)"
+        }
+        if link.link == .ble {
+            return link.isSlowTelemetry ? "Reached over Bluetooth. Meters update 4 times a second." : "Reached over Bluetooth"
         }
         return link.wifiHost.map { "Reached over Wi-Fi (\($0))" } ?? "Reached over Wi-Fi"
+    }
+
+    @ViewBuilder
+    private func glyphImage(_ glyph: String) -> some View {
+        if glyph == BluetoothRune.name || glyph == BluetoothRune.slashedName {
+            BluetoothRune(slashed: glyph == BluetoothRune.slashedName)
+                .stroke(style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+                .frame(width: 9, height: 12)
+        } else {
+            Image(systemName: glyph).font(.system(size: 11, weight: .medium))
+        }
     }
 
     var body: some View {
@@ -438,8 +494,7 @@ struct ConnectionStatusIndicator: View {
                 .overlay(alignment: .trailing) {
                     HStack(spacing: 5) {
                         if let glyph = linkGlyph {
-                            Image(systemName: glyph)
-                                .font(.system(size: 11, weight: .medium))
+                            glyphImage(glyph)
                                 .foregroundColor(.secondary)
                                 .help(linkGlyphHelp)
                                 .transition(.opacity)
@@ -483,7 +538,7 @@ struct ConnectionStatusIndicator: View {
             } else if ownWiFi, let problem = link.accessProblem {
                 noticeLabel(problem.userMessage, icon: "exclamationmark.triangle.fill", tint: .orange, lines: 2)
             } else if ownWiFi, link.liveness == .offline {
-                noticeLabel(LinkHub.wifiLostMessage, icon: "exclamationmark.triangle.fill", tint: .orange)
+                noticeLabel(LinkHub.lostMessage(over: link.link ?? .wifi), icon: "exclamationmark.triangle.fill", tint: .orange)
             } else if let message = lockNotice.message {
                 // A command or flow refused with LOCKED (spec 7.7) shows here for a
                 // few seconds, rather than through every command's own error path.

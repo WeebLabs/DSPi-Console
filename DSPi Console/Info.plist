@@ -24,6 +24,8 @@
 	<string>DSPi Console needs access to removable volumes to install firmware onto a board in bootloader mode.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>DSPi Console shares your connected DSPi devices with apps and browsers on your local network, discovers devices shared by other machines, and controls DSPi devices over Wi-Fi.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>DSPi Console uses Bluetooth to control your DSPi when it is out of reach of USB and Wi-Fi.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_dspi._tcp</string>

@@ -152,4 +152,40 @@ final class DeviceLinkSnapshotTests: XCTestCase {
                                       link: status(.wifi, liveness: .online))
         DarkSnapshot.write(view, name: "link_firmware_wifi", size: CGSize(width: 460, height: 470))
     }
+
+    // MARK: Bluetooth
+
+    func testBluetoothOnline() {
+        render("ble_online", status(.ble, liveness: .online))
+    }
+
+    func testBluetoothDegraded() {
+        render("ble_degraded", status(.ble, liveness: .degraded))
+    }
+
+    func testBluetoothOffline() {
+        render("ble_offline", status(.ble, liveness: .offline))
+    }
+
+    func testFailoverToBluetoothNotices() {
+        render("failover_usb_to_ble", status(.ble, liveness: .online, notice: .usbToBluetooth))
+        render("failover_wifi_to_ble", status(.ble, liveness: .online, notice: .wifiToBluetooth))
+        render("back_on_wifi", status(.wifi, liveness: .online, notice: .backOnWiFi))
+    }
+
+    func testBluetoothIsWiredOnlyUnavailableLikeWiFi() {
+        let s = status(.ble, liveness: .online)
+        XCTAssertTrue(s.isWiredOnlyUnavailable)
+        XCTAssertFalse(s.firmwareInstallAvailable)
+        XCTAssertTrue(s.isSlowTelemetry)
+        XCTAssertFalse(status(.wifi, liveness: .online).isSlowTelemetry)
+    }
+
+    func testFirmwarePanelDisabledOverBluetooth() {
+        let vm = viewModel(device: localDevice, connected: true)
+        let installer = FirmwareInstaller(locator: FakeBootloaderLocator(boards: []),
+                                          verifier: ViewModelFirmwareVerifier(vm: vm))
+        let view = FirmwareUpdateView(vm: vm, installer: installer, link: status(.ble, liveness: .online))
+        DarkSnapshot.write(view, name: "link_firmware_ble", size: CGSize(width: 460, height: 470))
+    }
 }

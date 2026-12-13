@@ -17,6 +17,7 @@
 
 import Foundation
 import Combine
+import os
 
 /// A session on the hub: an id, a live role, and the closures that deliver
 /// notifications and poll frames to it.  The local UI registers one of these;
@@ -66,6 +67,7 @@ final class LinkHubSession {
 }
 
 final class LinkHub {
+    private static let log = Logger(subsystem: "WeebLabs.DSPi-Console", category: "link")
     let policy: LinkPolicy
     let auth: LinkAuthStore
     let registry: DeviceRegistry
@@ -79,7 +81,7 @@ final class LinkHub {
     private var router: CommandRouter?
     private var scheduler: PollScheduler?
     private var device: HubLinkSlot?
-    /// The Wi-Fi path the attached device runs over, nil on USB.
+    /// The wireless path (Wi-Fi or BLE) the attached device runs over, nil on USB.
     private var wifiPath: WiFiDevicePath?
     /// The registry handle of the attached device.  Not a constant: a
     /// replacement board plugged in while the old one is still inside its
@@ -136,15 +138,33 @@ final class LinkHub {
     private let wifiLivenessSubject = CurrentValueSubject<WiFiLiveness, Never>(.idle)
     var wifiLivenessPublisher: AnyPublisher<WiFiLiveness, Never> { wifiLivenessSubject.eraseToAnyPublisher() }
 
+    /// Devices reachable over a wireless link now, one entry per serial, on
+    /// the link `WirelessLinkOrder` prefers (Wi-Fi first, then Bluetooth).
     private let wifiReachableSubject = CurrentValueSubject<[WiFiReachableDevice], Never>([])
     var wifiReachable: [WiFiReachableDevice] { wifiReachableSubject.value }
     var wifiReachablePublisher: AnyPublisher<[WiFiReachableDevice], Never> { wifiReachableSubject.eraseToAnyPublisher() }
+    private var wifiOnlyReachable: [WiFiReachableDevice] = []
+    private var bleReachable: [WiFiReachableDevice] = []
 
     /// Adopted devices' Wi-Fi paths.  nil leaves the hub USB only; the app
     /// sets it once discovery runs.  Main queue.
     var wifiLinks: WiFiLinkCoordinator? {
         didSet { followWiFiLinks() }
     }
+    /// BLE paths of units with BLE control on.  nil (no Bluetooth wanted, or
+    /// none on this Mac) leaves the hub exactly as without BLE.  Main queue.
+    var bleLinks: BLELinkCoordinator? {
+        didSet { followBLELinks() }
+    }
+    /// How long a BLE path has to connect and identify itself.
+    var bleConnectWindow: TimeInterval = BLETuning.connectWindow
+    /// After a failed move from BLE to Wi-Fi, how long before it is tried again.
+    var wifiUpgradeCooldown: TimeInterval = WiFiTuning.autoConnectCooldown
+    private var wifiUpgradeFailedAt: [String: Date] = [:]
+    /// The path being given up during a move between wireless links; its own
+    /// refusals and silence are expected and must not drop the device.
+    private var retiringPath: WiFiDevicePath?
+    private var bleLinksCancellables = Set<AnyCancellable>()
     /// How long a Wi-Fi path has to identify itself before an attach gives up.
     var wifiConnectWindow: TimeInterval = WiFiTuning.failoverWindow
     /// Pause between reconnect attempts after a failed failover or a drop.
@@ -337,7 +357,7 @@ final class LinkHub {
         } else if usbGeneration != nil {
             usbGeneration = nil
             unlistLegacy()
-            if let link = attachedLink, link != .wifi { usbDetached() }
+            if let link = attachedLink, !link.isWireless { usbDetached() }
         }
     }
 
@@ -419,7 +439,7 @@ final class LinkHub {
         self.droppedAtAttach = dropped
         deviceLock.unlock()
 
-        if info.link != .wifi { setWiFiFocus(nil) }
+        if !info.link.isWireless { setWiFiFocus(nil) }
         wifiRetry = nil
         if lastAttachedSerial != info.serial { lastAttachedSerial = info.serial }
         attachmentSubject.send(HubAttachment(serial: info.serial, link: info.link))
@@ -512,7 +532,7 @@ final class LinkHub {
 
         // The USB reader marks a packet as host-written; only the hub knows
         // which session that host write belonged to.
-        let hostSourced = attachedOver == .wifi ? note.isUDPSourced : note.isHostSourced
+        let hostSourced = note.isOwnWrite(over: attachedOver)
         let origin: LinkSessionID = hostSourced
             ? (currentRouter?.consumeAttribution(within: Self.attributionWindow) ?? 0)
             : 0
@@ -946,16 +966,78 @@ final class LinkHub {
 
     private func followWiFiLinks() {
         wifiLinksCancellables.removeAll()
-        guard let links = wifiLinks else { wifiReachableSubject.send([]); return }
+        guard let links = wifiLinks else { wifiOnlyReachable = []; publishReachable(); return }
         links.reachablePublisher
-            .sink { [weak self] in self?.wifiReachableSubject.send($0) }
+            .sink { [weak self] in self?.wifiOnlyReachable = $0; self?.publishReachable() }
             .store(in: &wifiLinksCancellables)
         links.pathRemovedPublisher
-            .sink { [weak self] serial in self?.wifiPathRemoved(serial) }
+            .sink { [weak self] serial in self?.wifiPathRemoved(serial, link: .wifi) }
             .store(in: &wifiLinksCancellables)
         links.discoverAnsweredPublisher
-            .sink { [weak self] serials in self?.autoConnectIfIdle(answering: serials) }
+            .sink { [weak self] serials in
+                self?.upgradeToWiFi(answering: serials)
+                self?.autoConnectIfIdle(answering: serials)
+            }
             .store(in: &wifiLinksCancellables)
+    }
+
+    private func followBLELinks() {
+        bleLinksCancellables.removeAll()
+        guard let links = bleLinks else { bleReachable = []; publishReachable(); return }
+        links.reachablePublisher
+            .sink { [weak self] in self?.bleReachable = $0; self?.publishReachable() }
+            .store(in: &bleLinksCancellables)
+        links.pathRemovedPublisher
+            .sink { [weak self] serial in self?.wifiPathRemoved(serial, link: .ble) }
+            .store(in: &bleLinksCancellables)
+        links.sightedPublisher
+            .sink { [weak self] serials in self?.autoConnectIfIdle(answering: serials) }
+            .store(in: &bleLinksCancellables)
+    }
+
+    /// One entry per serial, on the link it is best reached over now.
+    private func publishReachable() {
+        let onWiFi = Set(wifiOnlyReachable.map(\.serial))
+        wifiReachableSubject.send(wifiOnlyReachable + bleReachable.filter { !onWiFi.contains($0.serial) })
+    }
+
+    /// The wireless paths that may reach `serial`, in the order to try them.
+    /// A Bluetooth path counts only while the unit is in range of this Mac.
+    private func wirelessCandidates(_ serial: String) -> [WiFiDevicePath] {
+        var paths: [LinkDeviceLink: WiFiDevicePath] = [:]
+        if let p = wifiLinks?.path(forSerial: serial) { paths[.wifi] = p }
+        if let p = bleLinks?.path(forSerial: serial), bleReachable.contains(where: { $0.serial == serial }) {
+            paths[.ble] = p
+        }
+        let order = WirelessLinkOrder.order(WirelessLinkOrder.Situation(
+            wifi: paths[.wifi] != nil,
+            wifiAnswering: wifiOnlyReachable.contains { $0.serial == serial },
+            ble: paths[.ble] != nil))
+        return order.compactMap { paths[$0] }
+    }
+
+    /// Connect `serial` over the first of `candidates` (default: all, in link
+    /// order) that answers.  A refusal ends the search, since the links share
+    /// one token and one holder; only "control off" moves on to the next link.
+    private func connectWireless(_ serial: String, take: Bool = false, prepare: Bool = true,
+                                 candidates: [WiFiDevicePath]? = nil,
+                                 completion: @escaping (_ path: WiFiDevicePath?, _ info: HubDeviceInfo?) -> Void) {
+        var rest = candidates ?? wirelessCandidates(serial)
+        var last: WiFiDevicePath?
+        func next() {
+            guard !rest.isEmpty else { return completion(last, nil) }
+            let path = rest.removeFirst()
+            last = path
+            if take { path.takeControl() } else if prepare { path.prepareToConnect() }
+            Self.log.notice("\(serial, privacy: .public): trying \(path.linkKind.displayName, privacy: .public)")
+            connectWiFi(path, serial: serial) { info in
+                if let info { return completion(path, info) }
+                Self.log.notice("\(serial, privacy: .public): \(path.linkKind.displayName, privacy: .public) did not connect (\(path.accessProblem.map { String(describing: $0) } ?? "no answer", privacy: .public))")
+                if let problem = path.accessProblem, problem != .controlDisabled { return completion(path, nil) }
+                next()
+            }
+        }
+        next()
     }
 
     /// With no device attached, nothing on its way and no USB board present,
@@ -968,13 +1050,13 @@ final class LinkHub {
     /// is set.
     private func autoConnectIfIdle(answering serials: Set<String>) {
         guard !serials.isEmpty, wifiAttempt == nil, wifiRetry == nil, !autoConnectBlocked,
-              let links = wifiLinks else { return }
+              wifiLinks != nil || bleLinks != nil else { return }
         let last = lastAttachedSerial
-        let eligible = links.reachable.filter { d in
+        let eligible = wifiReachable.filter { d in
             guard serials.contains(d.serial), d.heldBy == nil, wifiHeldElsewhere[d.serial] == nil,
                   !d.openMode || d.serial == last,
-                  links.holder(forSerial: d.serial) == nil,
-                  let path = links.path(forSerial: d.serial), path.accessProblem == nil else { return false }
+                  wifiLinks?.holder(forSerial: d.serial) == nil,
+                  let path = wirelessCandidates(d.serial).first, path.accessProblem == nil else { return false }
             return true
         }
         let now = Date()
@@ -988,23 +1070,23 @@ final class LinkHub {
         guard let pick = eligible.filter({ !coolingDown($0.serial) }).min(by: { a, b in
             (a.serial == last ? 0 : 1, a.openMode ? 1 : 0, a.serial)
                 < (b.serial == last ? 0 : 1, b.openMode ? 1 : 0, b.serial)
-        }), let path = links.path(forSerial: pick.serial) else { return }
+        }) else { return }
         let serial = pick.serial
-        connectWiFi(path, serial: serial) { [weak self] info in
+        connectWireless(serial, prepare: false) { [weak self] path, info in
             guard let self else { return }
             // Anything that would have stopped the attempt may have happened meanwhile.
-            guard var info, !self.autoConnectBlocked else {
+            guard var info, let path, !self.autoConnectBlocked else {
                 if info == nil {
                     self.wifiAutoFailedAt[serial] = Date()
                     self.wifiAutoFailures[serial, default: 0] += 1
-                } else if self.currentWiFiPath !== path {
+                } else if let path, self.currentWiFiPath !== path {
                     path.stop()
                 }
                 return
             }
             self.wifiAutoFailedAt[serial] = nil
             self.wifiAutoFailures[serial] = nil
-            info.link = .wifi
+            info.link = path.linkKind
             self.attachDevice(path, info: info)
             self.bindWiFi(path)
         }
@@ -1028,7 +1110,7 @@ final class LinkHub {
     /// attached, and "connected", while the path is tried; queued commands
     /// answer NO_DEVICE and are not replayed.
     private func usbDetached() {
-        guard let slot = currentSlot, let path = wifiLinks?.path(forSerial: slot.info.serial) else {
+        guard let slot = currentSlot, !wirelessCandidates(slot.info.serial).isEmpty else {
             return detachDevice()
         }
         // Held by another controller: show it, and never contact it.
@@ -1038,24 +1120,95 @@ final class LinkHub {
             heldElsewhere(slot.info.serial, problem)
             return attachOpenUSB()
         }
-        path.prepareToConnect()
         slot.replace(with: nil, info: slot.info)
         setWiFiFocus(slot.info.serial)
-        connectWiFi(path, serial: slot.info.serial) { [weak self] info in
+        connectWireless(slot.info.serial) { [weak self] path, info in
             guard let self, self.currentSlot === slot else { return }
-            guard info != nil else {
+            guard info != nil, let path else {
                 self.setWiFiFocus(nil)
                 self.detachDevice()
-                self.noteAccessProblem(of: path)
+                if let path { self.noteAccessProblem(of: path) }
                 self.attachOpenUSB()
                 self.startWiFiRetry(serial: slot.info.serial, path: path)
                 return
             }
             // The board is the one USB had: keep what USB read, change the link.
             var moved = slot.info
-            moved.link = .wifi
+            moved.link = path.linkKind
             self.switchLink(of: slot, to: path, info: moved)
             self.bindWiFi(path)
+        }
+    }
+
+    /// The attached wireless link went quiet.  Another wireless link to the
+    /// same unit takes over under the same handle, as USB to Wi-Fi does; with
+    /// none, or after a refusal, it is a normal drop.
+    private func wirelessDropped(_ path: WiFiDevicePath) {
+        let message = path.accessProblem?.userMessage ?? Self.lostMessage(over: path.linkKind)
+        let others = wirelessCandidates(path.serial).filter { $0 !== path && $0.accessProblem == nil }
+        guard path.accessProblem == nil, !others.isEmpty, let slot = currentSlot, slot.info.serial == path.serial,
+              wifiLinks?.holder(forSerial: path.serial) == nil else { return dropWiFi(message: message) }
+        releasePath(path)
+        deviceLock.lock()
+        wifiPath = nil
+        deviceLock.unlock()
+        slot.replace(with: nil, info: slot.info)
+        connectWireless(path.serial, candidates: others) { [weak self] next, info in
+            guard let self, self.currentSlot === slot else { return }
+            guard info != nil, let next else {
+                self.setWiFiFocus(nil)
+                self.detachDevice()
+                self.wifiErrorSubject.send(next?.accessProblem == nil ? message : nil)
+                if let next { self.noteAccessProblem(of: next) }
+                self.attachOpenUSB()
+                self.startWiFiRetry(serial: slot.info.serial, path: next)
+                return
+            }
+            var moved = slot.info
+            moved.link = next.linkKind
+            self.switchLink(of: slot, to: next, info: moved)
+            self.bindWiFi(next)
+        }
+    }
+
+    /// Attached over Bluetooth, and the unit just answered on Wi-Fi: move to
+    /// Wi-Fi, make before break.  Wi-Fi's HELLO, with this Mac's client ID,
+    /// takes the holder over silently; only then is Bluetooth let go.
+    private func upgradeToWiFi(answering serials: Set<String>) {
+        guard attachedLink == .ble, wifiAttempt == nil, retiringPath == nil, let slot = currentSlot,
+              let ble = currentWiFiPath else { return }
+        let serial = slot.info.serial
+        guard serials.contains(serial), let wifi = wifiLinks?.path(forSerial: serial), wifi.accessProblem == nil,
+              wifiLinks?.holder(forSerial: serial) == nil,
+              WirelessLinkOrder.order(.init(wifi: true, wifiAnswering: true, ble: true)).first == .wifi,
+              wifiUpgradeFailedAt[serial].map({ Date().timeIntervalSince($0) >= wifiUpgradeCooldown }) ?? true
+        else { return }
+        // Bluetooth's keepalive HELLO would win the holder straight back.
+        Self.log.notice("\(serial, privacy: .public): Wi-Fi answered, moving off Bluetooth")
+        retiringPath = ble
+        ble.wantsNotifications = false
+        wifi.prepareToConnect()
+        connectWiFi(wifi, serial: serial) { [weak self] info in
+            guard let self else { return }
+            if self.retiringPath === ble { self.retiringPath = nil }
+            guard self.currentSlot === slot, self.currentWiFiPath === ble else {
+                if info != nil, self.currentWiFiPath !== wifi { wifi.stop() }
+                return
+            }
+            guard var info else {
+                Self.log.notice("\(serial, privacy: .public): Wi-Fi did not take over, staying on Bluetooth")
+                self.wifiUpgradeFailedAt[serial] = Date()
+                ble.prepareToConnect()
+                ble.wantsNotifications = true
+                if ble.liveness == .offline { self.wirelessDropped(ble) }
+                return
+            }
+            self.wifiUpgradeFailedAt[serial] = nil
+            self.releasePath(ble)
+            info = slot.info
+            info.link = .wifi
+            self.switchLink(of: slot, to: wifi, info: info)
+            self.bindWiFi(wifi)
         }
     }
 
@@ -1076,35 +1229,37 @@ final class LinkHub {
     /// it; a device DISCOVER says another controller holds is not contacted
     /// unless taking, so the current device stays attached.
     private func connectPicked(serial: String, take: Bool) {
-        if !take, attachment == HubAttachment(serial: serial, link: .wifi) { return }
-        if take, attachment == HubAttachment(serial: serial, link: .wifi) { return clearConflict(serial) }
+        let attachedWireless = attachment.map { $0.serial == serial && $0.link.isWireless } ?? false
+        if !take, attachedWireless { return }
+        if take, attachedWireless { return clearConflict(serial) }
         wifiRetry = nil
         wifiErrorSubject.send(nil)
         wifiAccessProblemSubject.send(nil)
         wifiHeldElsewhere[serial] = nil
         clearConflict(nil)
-        guard let path = wifiLinks?.path(forSerial: serial) else {
+        let candidates = wirelessCandidates(serial)
+        guard !candidates.isEmpty else {
             wifiErrorSubject.send(Self.wifiUnreachableMessage)
             return
         }
         if !take, let holder = wifiLinks?.holder(forSerial: serial) {
             return heldElsewhere(serial, .inUse(holder: holder.name))
         }
-        if take { path.takeControl() } else { path.prepareToConnect() }
         detachDevice()
         setWiFiFocus(serial)
-        connectWiFi(path, serial: serial) { [weak self] info in
+        connectWireless(serial, take: take, candidates: candidates) { [weak self] path, info in
             guard let self else { return }
-            guard var info else {
+            guard var info, let path else {
                 self.setWiFiFocus(nil)
-                self.noteAccessProblem(of: path)
-                if path.accessProblem?.isHeldElsewhere != true {
-                    self.wifiErrorSubject.send(path.accessProblem?.userMessage ?? Self.wifiUnreachableMessage)
+                if let path { self.noteAccessProblem(of: path) }
+                if path?.accessProblem?.isHeldElsewhere != true {
+                    self.wifiErrorSubject.send(path?.accessProblem?.userMessage
+                                               ?? Self.unreachableMessage(over: path?.linkKind ?? .wifi))
                 }
                 self.attachOpenUSB()
                 return
             }
-            info.link = .wifi
+            info.link = path.linkKind
             self.attachDevice(path, info: info)
             self.bindWiFi(path)
         }
@@ -1120,7 +1275,7 @@ final class LinkHub {
         guard wifiFocus != nil else { return }
         setWiFiFocus(nil)
         // Attached over Wi-Fi, or failing over with no link under the slot.
-        if attachedLink == .wifi || currentSlot?.isEmpty == true { detachDevice() }
+        if attachedLink?.isWireless == true || currentSlot?.isEmpty == true { detachDevice() }
     }
 
     /// The app is quitting: say BYE so the next Console connects with no prompt.
@@ -1146,12 +1301,22 @@ final class LinkHub {
 
     /// The local view model could not read the device over Wi-Fi at all.
     func wifiLinkFailed() {
-        guard attachedLink == .wifi else { return }
-        dropWiFi(message: Self.wifiLostMessage)
+        guard let link = attachedLink, link.isWireless else { return }
+        dropWiFi(message: Self.lostMessage(over: link))
     }
 
     static let wifiUnreachableMessage = "Could not reach the device over Wi-Fi."
     static let wifiLostMessage = "Lost contact with the device over Wi-Fi."
+    static let bleUnreachableMessage = "Could not reach the device over Bluetooth."
+    static let bleLostMessage = "Lost contact with the device over Bluetooth."
+
+    static func unreachableMessage(over link: LinkDeviceLink) -> String {
+        link == .ble ? bleUnreachableMessage : wifiUnreachableMessage
+    }
+
+    static func lostMessage(over link: LinkDeviceLink) -> String {
+        link == .ble ? bleLostMessage : wifiLostMessage
+    }
 
     private var currentSlot: HubLinkSlot? {
         deviceLock.lock(); defer { deviceLock.unlock() }
@@ -1217,13 +1382,14 @@ final class LinkHub {
                 completion(info)
             }
         }
+        let window = path.linkKind == .ble ? bleConnectWindow : wifiConnectWindow
         path.start()
         if let identifying = path as? WiFiIdentifyingPath {
             identifying.identify(expectedSerial: serial) { finish(try? $0.get()) }
         } else {
-            path.probe(timeout: wifiConnectWindow) { finish($0 ? path.info : nil) }
+            path.probe(timeout: window) { finish($0 ? path.info : nil) }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + wifiConnectWindow) { finish(nil) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + window) { finish(nil) }
     }
 
     private var currentWiFiPath: WiFiDevicePath? {
@@ -1253,16 +1419,16 @@ final class LinkHub {
         wifiAccessProblemSubject.send(nil)
         path.onNotification = { [weak self, weak path] note in
             guard let self, let path, self.currentWiFiPath === path else { return }
-            self.ingest(note, via: .wifi)
+            self.ingest(note, via: path.linkKind)
         }
         path.wantsNotifications = true
         wifiLivenessCancellable = path.livenessPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak path] liveness in
-                guard let self, let path, self.currentWiFiPath === path else { return }
+                guard let self, let path, self.currentWiFiPath === path, self.retiringPath !== path else { return }
                 self.wifiLivenessSubject.send(liveness)
                 guard liveness == .offline else { return }
-                self.dropWiFi(message: path.accessProblem?.userMessage ?? Self.wifiLostMessage)
+                self.wirelessDropped(path)
             }
     }
 
@@ -1291,8 +1457,8 @@ final class LinkHub {
     /// Keep trying `serial` over Wi-Fi through its offline grace, unless the
     /// device refused this Mac, another controller holds it, or something else
     /// got attached meanwhile.
-    private func startWiFiRetry(serial: String, path: WiFiDevicePath) {
-        guard path.accessProblem == nil, wifiHeldElsewhere[serial] == nil, !isDeviceAttached else { return }
+    private func startWiFiRetry(serial: String, path: WiFiDevicePath?) {
+        guard path?.accessProblem == nil, wifiHeldElsewhere[serial] == nil, !isDeviceAttached else { return }
         let retry = WiFiRetry(serial: serial, until: Date().addingTimeInterval(registry.offlineGrace), id: UUID())
         wifiRetry = retry
         scheduleWiFiRetry(retry)
@@ -1312,10 +1478,12 @@ final class LinkHub {
         }
         guard wifiHeldElsewhere[retry.serial] == nil else { wifiRetry = nil; return }
         // The coordinator may be between paths after an address change.
-        guard let path = wifiLinks?.path(forSerial: retry.serial) else { return scheduleWiFiRetry(retry) }
-        guard path.accessProblem == nil else {
+        let candidates = wirelessCandidates(retry.serial)
+        guard let first = candidates.first else { return scheduleWiFiRetry(retry) }
+        let usable = candidates.filter { $0.accessProblem == nil }
+        guard !usable.isEmpty else {
             wifiRetry = nil
-            return noteAccessProblem(of: path)
+            return noteAccessProblem(of: first)
         }
         // Someone took the device while it was out of reach: this Mac was the
         // holder, so it was displaced.  Nothing is sent.
@@ -1323,14 +1491,14 @@ final class LinkHub {
             wifiRetry = nil
             return heldElsewhere(retry.serial, .controlTaken(by: holder.name))
         }
-        connectWiFi(path, serial: retry.serial) { [weak self] info in
+        connectWireless(retry.serial, prepare: false, candidates: usable) { [weak self] path, info in
             guard let self else { return }
             guard self.wifiRetry?.id == retry.id, !self.isDeviceAttached else {
-                if info != nil, self.currentWiFiPath !== path { path.stop() }
+                if info != nil, let path, self.currentWiFiPath !== path { path.stop() }
                 return
             }
-            guard var info else {
-                if path.accessProblem?.isTerminal == true || path.accessProblem == .controlDisabled {
+            guard var info, let path else {
+                if let path, path.accessProblem?.isTerminal == true || path.accessProblem == .controlDisabled {
                     self.wifiRetry = nil
                     self.noteAccessProblem(of: path)
                 } else {
@@ -1340,14 +1508,15 @@ final class LinkHub {
             }
             // Keep what was known of the board, as a failover does.
             if let known = self.registry.device(serial: retry.serial)?.info { info = known }
-            info.link = .wifi
+            info.link = path.linkKind
             self.attachDevice(path, info: info)
             self.bindWiFi(path)
         }
     }
 
-    private func wifiPathRemoved(_ serial: String) {
-        if currentWiFiPath?.serial == serial { dropWiFi(message: Self.wifiLostMessage) }
+    private func wifiPathRemoved(_ serial: String, link: LinkDeviceLink) {
+        guard let path = currentWiFiPath, path.serial == serial, path.linkKind == link else { return }
+        wirelessDropped(path)
     }
 
     /// Stop all traffic to a path the hub no longer uses, keepalive included.

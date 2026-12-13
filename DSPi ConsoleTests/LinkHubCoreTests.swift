@@ -465,9 +465,11 @@ extension LinkHubCoreTests {
         let done = expectation(description: "50"); done.expectedFulfillmentCount = 50
         var limited = 0
         let lock = NSLock()
+        // One address each: repeats of one parameter would be merged, and every write must run here.
+        let gain = VC.ROUTE.OUTPUT_GAIN
         for i in 0..<50 {
-            let r = LinkCmdRequest(tag: UInt16(i), handle: 0, direction: .set, bRequest: Self.volume.number,
-                                   wIndex: Self.volume.usbIndex, payload: Data([0,0,0,0]))
+            let r = LinkCmdRequest(tag: UInt16(i), handle: 0, direction: .set, bRequest: gain.number,
+                                   wValue: UInt16(i), wIndex: gain.usbIndex, payload: Data([0,0,0,0]))
             router.submit(r, session: local) { res in
                 if res.response.status == .rateLimited { lock.lock(); limited += 1; lock.unlock() }
                 done.fulfill()
@@ -568,17 +570,17 @@ extension LinkHubCoreTests {
             return LinkCmdResponse(tag: request.tag, status: .ok)
         }
 
-        let done = expectation(description: "success, failed repeat, next writer")
-        done.expectedFulfillmentCount = 3
+        // One at a time: a repeat queued behind the first would replace it before it ran.
         for (tag, sid): (UInt16, LinkSessionID) in [(1, 7), (2, 7), (3, 9)] {
+            let done = expectation(description: "write \(tag)")
             let request = LinkCmdRequest(tag: tag, handle: 0, direction: .set,
                                          bRequest: Self.volume.number, wIndex: Self.volume.usbIndex, payload: Data([0, 0, 0, 0]))
             router.submit(request, session: control(sid)) { result in
                 XCTAssertEqual(result.response.status, tag == 2 ? .error : .ok)
                 done.fulfill()
             }
+            wait(for: [done], timeout: 3)
         }
-        wait(for: [done], timeout: 3)
 
         if !consumeDuringFailure {
             XCTAssertEqual(router.consumeAttribution(within: 10), 7,
