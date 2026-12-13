@@ -53,6 +53,7 @@ final class CompositeTransport: DeviceTransport {
     /// the list changes.
     private var localSelected: DSPiDevice?
     private var localSelectedCancellable: AnyCancellable?
+    private var awaitedCancellable: AnyCancellable?
     /// Set while autoSelectRemoteIfIdle runs: connecting subscribes to the
     /// remote's device list, which emits at once and recomputes re-entrantly.
     private var autoSelecting = false
@@ -92,6 +93,11 @@ final class CompositeTransport: DeviceTransport {
             }
         localSelectedCancellable = local.selectedDevicePublisher
             .sink { [weak self] device in self?.localSelectionChanged(device) }
+        // The wait for the last board ending gives the auto-select its chance.
+        awaitedCancellable = local.awaitedSerialPublisher
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.recomputeDevices() }
         // A remote a person picked keeps the view; one the auto-select picked
         // yields to a local board anyway (localSelectionChanged).
         local.setWiFiAutoConnectGate { [weak self] in
@@ -347,8 +353,9 @@ final class CompositeTransport: DeviceTransport {
     /// picker showed it but never connected.  Pick it when no local board is
     /// present or selected, and only on a hub that will not stop to ask for a
     /// PIN: a pairing prompt nobody asked for at launch is worse than a click.
+    /// Nothing is picked while a local board is expected back (a restart, a wake).
     private func autoSelectRemoteIfIdle(_ merged: [DSPiDevice], hubs: [DiscoveredHub]) {
-        guard !autoSelecting, active === local else { return }
+        guard !autoSelecting, active === local, local.awaitedSerial == nil else { return }
         stateLock.lock()
         let noLocal = localDevices.isEmpty && localSelected == nil
         let declined = declinedAutoSelect
@@ -416,6 +423,7 @@ final class CompositeTransport: DeviceTransport {
     func selectDevice(_ device: DSPiDevice) {
         let wasAutoSelected = remoteWasAutoSelected
         remoteWasAutoSelected = false
+        if device.hub != nil { local.endWait() }
         select(device, previousAutoSelected: wasAutoSelected)
     }
 

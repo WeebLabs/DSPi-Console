@@ -100,7 +100,7 @@ class AppState: ObservableObject {
     /// wired-only controls.  Fed by the transports.
     let linkStatus = DeviceLinkStatus()
 
-    /// Discovery plus failover for adopted devices and devices in open mode.
+    /// Discovery plus wireless paths for adopted devices and devices in open mode.
     /// Nothing goes on the network for Wi-Fi until a device has been adopted
     /// on this Mac or the user has turned on Find Hubs Automatically
     /// (Settings > Networking), which also lists open-mode DSPi units.

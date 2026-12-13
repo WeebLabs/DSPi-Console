@@ -16,6 +16,7 @@
 //
 
 import Foundation
+import AppKit
 import Combine
 import os
 
@@ -100,13 +101,13 @@ final class LinkHub {
     var isDeviceAttachedPublisher: AnyPublisher<Bool, Never> { attachedSubject.eraseToAnyPublisher() }
 
     /// The attached device and the link it runs over; nil when none is.  A
-    /// failover changes `link` with no detach in between.  Sent on main.
+    /// handover changes `link` with no detach in between.  Sent on main.
     private let attachmentSubject = CurrentValueSubject<HubAttachment?, Never>(nil)
     var attachment: HubAttachment? { attachmentSubject.value }
     var attachmentPublisher: AnyPublisher<HubAttachment?, Never> { attachmentSubject.eraseToAnyPublisher() }
 
-    /// The serial the hub holds over Wi-Fi: attached there, failing over, or
-    /// being connected after the user picked it.  Main queue.
+    /// The serial a person picked over a wireless link: being connected, or
+    /// attached there.  Automatic connects never set it.  Main queue.
     private let wifiFocusSubject = CurrentValueSubject<String?, Never>(nil)
     var wifiFocus: String? { wifiFocusSubject.value }
     var wifiFocusPublisher: AnyPublisher<String?, Never> { wifiFocusSubject.eraseToAnyPublisher() }
@@ -129,7 +130,7 @@ final class LinkHub {
     var wifiConflict: WiFiControlConflict? { wifiConflictSubject.value }
     var wifiConflictPublisher: AnyPublisher<WiFiControlConflict?, Never> { wifiConflictSubject.eraseToAnyPublisher() }
     /// The no-ping-pong ledger: serials another controller holds against this
-    /// Mac.  While listed, no retry, failover or reconnect contacts the device;
+    /// Mac.  While listed, no retry, handover or reconnect contacts the device;
     /// only Take Control, picking it again, or USB clears an entry.  Main queue.
     private(set) var wifiHeldElsewhere: [String: WiFiAccessProblem] = [:]
 
@@ -166,8 +167,8 @@ final class LinkHub {
     private var retiringPath: WiFiDevicePath?
     private var bleLinksCancellables = Set<AnyCancellable>()
     /// How long a Wi-Fi path has to identify itself before an attach gives up.
-    var wifiConnectWindow: TimeInterval = WiFiTuning.failoverWindow
-    /// Pause between reconnect attempts after a failed failover or a drop.
+    var wifiConnectWindow: TimeInterval = WiFiTuning.connectWindow
+    /// Pause between reconnect attempts after a wireless drop.
     var wifiRetryInterval: TimeInterval = WiFiTuning.reconnectInterval
     /// A device the hub keeps trying to reach over Wi-Fi until `until`, the
     /// end of its offline grace.  Main queue.
@@ -192,8 +193,22 @@ final class LinkHub {
     }
     static let lastAttachedKey = "LinkHub.lastAttachedSerial"
     private(set) var lastAttachedSerial: String? {
-        didSet { lastAttachedDefaults?.set(lastAttachedSerial, forKey: Self.lastAttachedKey) }
+        didSet {
+            lastAttachedDefaults?.set(lastAttachedSerial, forKey: Self.lastAttachedKey)
+        }
     }
+    /// A board Console expects back after a drop it caused or a Mac sleep, while
+    /// it is gone.  Every automatic pick, USB, wireless and remote, waits for it.
+    /// Any other drop is an unplug and waits for nothing (current_architecture.md).
+    private let awaitedSubject = CurrentValueSubject<String?, Never>(nil)
+    var awaitedSerial: String? { awaitedSubject.value }
+    var awaitedSerialPublisher: AnyPublisher<String?, Never> { awaitedSubject.eraseToAnyPublisher() }
+    private var expectation: (serial: String, until: Date, gone: Bool)?
+    private var expectationTimer: Timer?
+    private var sleepObservers: [NSObjectProtocol] = []
+    /// How long an expected board is waited for: a reboot or a wake re-enumerates
+    /// in a few seconds.  A firmware install holds the wait for as long as it runs.
+    var expectedReturnWindow: TimeInterval = 15
     private var wifiLivenessCancellable: AnyCancellable?
     /// The pending Wi-Fi connect; a newer one or a USB takeover replaces it.
     private var wifiAttempt: UUID?
@@ -300,13 +315,38 @@ final class LinkHub {
             }
             .store(in: &cancellables)
 
+        // USB keeps a dropped selection only while the hub waits for that board.
+        awaitedSubject
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in self?.usb.stopWaiting(unlessFor: $0) }
+            .store(in: &cancellables)
+        // Also when a board USB was switching to drops before the switch lands.
+        usb.availableDevicesPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.reviewUSBWait() }
+            .store(in: &cancellables)
+
+        let workspace = NSWorkspace.shared.notificationCenter
+        sleepObservers = [
+            workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
+                [weak self] _ in self?.systemWillSleep()
+            },
+            workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) {
+                [weak self] _ in self?.systemDidWake()
+            },
+        ]
+
         // Devices past their offline grace leave the registry.
         reaper = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.registry.reapOffline()
         }
     }
 
-    deinit { reaper?.invalidate() }
+    deinit {
+        reaper?.invalidate()
+        expectationTimer?.invalidate()
+        sleepObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+    }
 
     private var reaper: Timer?
 
@@ -349,16 +389,30 @@ final class LinkHub {
             usbGeneration = generation
             // A switch publishes no `false`, so the old board's router, poller
             // and snapshot would otherwise keep sending to the new board while
-            // it is probed, before its protocol is known.  A device held over
-            // Wi-Fi is on another link and stays until the probe decides.
-            if wifiFocus == nil { detachDevice() }
+            // it is probed, before its protocol is known.
+            if !keepsWirelessHold(forUSBSerial: usb.selectedDevice?.serial) { detachDevice() }
             unlistLegacy()
+            updateAwaited()   // a board never attached (legacy) is back once USB reopens it
             usbDidConnect(generation: generation)
         } else if usbGeneration != nil {
             usbGeneration = nil
             unlistLegacy()
-            if let link = attachedLink, !link.isWireless { usbDetached() }
+            // Losing USB almost always means the board lost power: no wireless failover.
+            if let link = attachedLink, !link.isWireless { detachDevice() }
+            reviewUSBWait()
         }
+    }
+
+    /// The board held over a wireless link: a person's pick, else an automatic attachment.
+    private var heldOverWireless: String? {
+        wifiFocus ?? attachment.flatMap { $0.link.isWireless ? $0.serial : nil }
+    }
+
+    /// Whether a device on a wireless link stays attached while a USB board is
+    /// probed.  A person's pick outlasts any USB board; an automatic connect
+    /// outlasts only its own board, which then moves to USB in place.
+    private func keepsWirelessHold(forUSBSerial serial: String?) -> Bool {
+        wifiFocus != nil || (heldOverWireless != nil && heldOverWireless == serial)
     }
 
     // MARK: - Device lifecycle
@@ -443,6 +497,8 @@ final class LinkHub {
         wifiRetry = nil
         if lastAttachedSerial != info.serial { lastAttachedSerial = info.serial }
         attachmentSubject.send(HubAttachment(serial: info.serial, link: info.link))
+        if let expected = expectation?.serial, expected != info.serial { expectation = nil }
+        updateAwaited()
         attachedSubject.send(true)
         warmSnapshot()
         // Spec 8.6 reason 1, sent when the device is back.  The local UI is
@@ -486,6 +542,7 @@ final class LinkHub {
         snapshot.invalidate()
         attachmentSubject.send(nil)
         attachedSubject.send(false)
+        updateAwaited()
     }
 
     private var currentRouter: CommandRouter? {
@@ -836,6 +893,11 @@ final class LinkHub {
         guard let session = session(sessionID), let router = router(for: request.handle) else {
             return completion(LinkCmdResponse(tag: request.tag, status: .noDevice))
         }
+        // Whoever sends it, the board drops to reboot and is waited for.
+        if request.direction == .set, request.commandID == VC.SYS.ENTER_BOOTLOADER.id,
+           let serial = attachment?.serial {
+            DispatchQueue.main.async { self.expectReturn(of: serial) }
+        }
         router.submit(request, session: routerSession(session)) { result in
             completion(result.response)
         }
@@ -1047,11 +1109,12 @@ final class LinkHub {
     /// only when it is the last attached.  A device another controller holds,
     /// or that refused this Mac, is never contacted, and a failure stays
     /// silent: no error, no conflict prompt.  USB still wins, since no focus
-    /// is set.
+    /// is set.  This is also how a board comes back after its USB dropped.
     private func autoConnectIfIdle(answering serials: Set<String>) {
         guard !serials.isEmpty, wifiAttempt == nil, wifiRetry == nil, !autoConnectBlocked,
               wifiLinks != nil || bleLinks != nil else { return }
         let last = lastAttachedSerial
+        if let awaited = awaitedSerial, !serials.contains(awaited) { return }
         let eligible = wifiReachable.filter { d in
             guard serials.contains(d.serial), d.heldBy == nil, wifiHeldElsewhere[d.serial] == nil,
                   !d.openMode || d.serial == last,
@@ -1106,43 +1169,9 @@ final class LinkHub {
         if wifiFocusSubject.value != serial { wifiFocusSubject.send(serial) }
     }
 
-    /// USB dropped the attached device.  With an adopted Wi-Fi path it stays
-    /// attached, and "connected", while the path is tried; queued commands
-    /// answer NO_DEVICE and are not replayed.
-    private func usbDetached() {
-        guard let slot = currentSlot, !wirelessCandidates(slot.info.serial).isEmpty else {
-            return detachDevice()
-        }
-        // Held by another controller: show it, and never contact it.
-        if let problem = wifiHeldElsewhere[slot.info.serial]
-            ?? wifiLinks?.holder(forSerial: slot.info.serial).map({ WiFiAccessProblem.inUse(holder: $0.name) }) {
-            detachDevice()
-            heldElsewhere(slot.info.serial, problem)
-            return attachOpenUSB()
-        }
-        slot.replace(with: nil, info: slot.info)
-        setWiFiFocus(slot.info.serial)
-        connectWireless(slot.info.serial) { [weak self] path, info in
-            guard let self, self.currentSlot === slot else { return }
-            guard info != nil, let path else {
-                self.setWiFiFocus(nil)
-                self.detachDevice()
-                if let path { self.noteAccessProblem(of: path) }
-                self.attachOpenUSB()
-                self.startWiFiRetry(serial: slot.info.serial, path: path)
-                return
-            }
-            // The board is the one USB had: keep what USB read, change the link.
-            var moved = slot.info
-            moved.link = path.linkKind
-            self.switchLink(of: slot, to: path, info: moved)
-            self.bindWiFi(path)
-        }
-    }
-
     /// The attached wireless link went quiet.  Another wireless link to the
-    /// same unit takes over under the same handle, as USB to Wi-Fi does; with
-    /// none, or after a refusal, it is a normal drop.
+    /// same unit takes over under the same handle; with none, or after a
+    /// refusal, it is a normal drop.
     private func wirelessDropped(_ path: WiFiDevicePath) {
         let message = path.accessProblem?.userMessage ?? Self.lostMessage(over: path.linkKind)
         let others = wirelessCandidates(path.serial).filter { $0 !== path && $0.accessProblem == nil }
@@ -1245,6 +1274,7 @@ final class LinkHub {
         if !take, let holder = wifiLinks?.holder(forSerial: serial) {
             return heldElsewhere(serial, .inUse(holder: holder.name))
         }
+        endWait()
         detachDevice()
         setWiFiFocus(serial)
         connectWireless(serial, take: take, candidates: candidates) { [weak self] path, info in
@@ -1274,8 +1304,7 @@ final class LinkHub {
         clearConflict(nil)
         guard wifiFocus != nil else { return }
         setWiFiFocus(nil)
-        // Attached over Wi-Fi, or failing over with no link under the slot.
-        if attachedLink?.isWireless == true || currentSlot?.isEmpty == true { detachDevice() }
+        if attachedLink?.isWireless == true { detachDevice() }
     }
 
     /// The app is quitting: say BYE so the next Console connects with no prompt.
@@ -1324,19 +1353,19 @@ final class LinkHub {
     }
 
     /// A USB board finished its identity probe.  The same board as the one
-    /// held over Wi-Fi moves back to USB in place (USB wins).  A different
-    /// board waits, open but unattached, while Wi-Fi holds the device.
+    /// held over a wireless link moves to USB in place (USB wins).  A different
+    /// board waits, open but unattached, while a person's wireless pick holds.
     private func usbDeviceReady(_ usbDevice: HubDevice) {
-        // On USB the device is never blocked; a later unplug may try Wi-Fi once more.
+        // On USB the device is never blocked.
         wifiHeldElsewhere[usbDevice.info.serial] = nil
         clearConflict(usbDevice.info.serial)
-        if let focus = wifiFocus {
-            if usbDevice.info.serial == focus {
+        if let held = heldOverWireless {
+            if usbDevice.info.serial == held {
                 wifiAttempt = nil
                 setWiFiFocus(nil)
                 wifiErrorSubject.send(nil)
                 wifiAccessProblemSubject.send(nil)
-                if let slot = currentSlot, slot.info.serial == focus {
+                if let slot = currentSlot, slot.info.serial == held {
                     deviceLock.lock()
                     let path = wifiPath
                     wifiPath = nil
@@ -1345,7 +1374,7 @@ final class LinkHub {
                     switchLink(of: slot, to: usbDevice, info: usbDevice.info)
                     return
                 }
-            } else if isDeviceAttached || wifiAttempt != nil {
+            } else if wifiFocus != nil, isDeviceAttached || wifiAttempt != nil {
                 return
             }
         }
@@ -1506,7 +1535,7 @@ final class LinkHub {
                 }
                 return
             }
-            // Keep what was known of the board, as a failover does.
+            // Keep what was known of the board, as a handover does.
             if let known = self.registry.device(serial: retry.serial)?.info { info = known }
             info.link = path.linkKind
             self.attachDevice(path, info: info)
@@ -1574,6 +1603,70 @@ final class LinkHub {
         }
     }
 
+    // MARK: - Expected drops
+
+    /// Console caused a drop of `serial` (a restart, the bootloader, a firmware
+    /// install) and waits for it, so no other board takes over meanwhile.  Main thread.
+    func expectReturn(of serial: String?, until: Date? = nil) {
+        guard let serial else { return }
+        expectation = (serial, until ?? Date().addingTimeInterval(expectedReturnWindow), false)
+        updateAwaited()
+    }
+
+    /// A person picked a device: nothing is waited for any more.
+    func endWait() {
+        expectation = nil
+        updateAwaited()
+    }
+
+    /// Every board re-enumerates on wake, so the one in use is waited for from
+    /// sleep until the window after wake.  Internal so tests can drive it.
+    func systemWillSleep() {
+        expectReturn(of: attachment?.serial ?? usb.selectedDevice?.serial, until: .distantFuture)
+    }
+
+    func systemDidWake() {
+        expectReturn(of: expectation?.serial ?? attachment?.serial ?? usb.selectedDevice?.serial)
+    }
+
+    /// USB's selected board is gone: a firmware install expects it back, else
+    /// USB lets go of it unless the hub is waiting for it.
+    private func reviewUSBWait() {
+        if FirmwareInstallActivity.shared.isActive, expectation == nil, !usb.isConnected,
+           let selected = usb.selectedDevice, !usb.availableDevices.contains(where: { $0.serial == selected.serial }) {
+            expectReturn(of: selected.serial)
+        }
+        updateAwaited()
+        usb.stopWaiting(unlessFor: awaitedSerial)
+    }
+
+    private func updateAwaited() {
+        expectationTimer?.invalidate()
+        expectationTimer = nil
+        var awaited: String?
+        if var e = expectation {
+            let live = Date() < e.until || FirmwareInstallActivity.shared.isActive
+            let present = attachment?.serial == e.serial
+                || (usb.isConnected && usb.selectedDevice?.serial == e.serial)
+            if present {
+                if e.gone || !live { expectation = nil }
+            } else if live {
+                e.gone = true
+                expectation = e
+                awaited = e.serial
+            } else {
+                expectation = nil
+            }
+        }
+        if let e = expectation {
+            // An install past the window is checked again each second until it ends.
+            let at = max(e.until, Date().addingTimeInterval(1))
+            expectationTimer = Timer.scheduledTimer(withTimeInterval: min(at.timeIntervalSinceNow, 1e6),
+                                                    repeats: false) { [weak self] _ in self?.updateAwaited() }
+        }
+        if awaitedSubject.value != awaited { awaitedSubject.send(awaited) }
+    }
+
     private func broadcastDeviceEvent(_ event: DeviceRegistryEvent) {
         sessionLock.lock(); let all = Array(sessions.values); sessionLock.unlock()
         for s in all { s.onDeviceEvent?(event) }
@@ -1610,8 +1703,8 @@ struct HubAttachment: Equatable {
 }
 
 /// The HubDevice the router and poller hold for one attachment.  The link
-/// under it can change (USB to Wi-Fi and back); each change is a new
-/// generation, so a command queued for the old link answers NO_DEVICE.
+/// under it can change (a handover); each change is a new generation, so a
+/// command queued for the old link answers NO_DEVICE.
 final class HubLinkSlot: HubDevice {
     private let lock = NSLock()
     private var inner: HubDevice?
@@ -1624,8 +1717,6 @@ final class HubLinkSlot: HubDevice {
     }
 
     var info: HubDeviceInfo { lock.lock(); defer { lock.unlock() }; return currentInfo }
-    /// True while a failover has taken the old link away and none replaced it.
-    var isEmpty: Bool { lock.lock(); defer { lock.unlock() }; return inner == nil }
 
     var generation: UInt64 {
         lock.lock(); let d = inner, e = epoch; lock.unlock()

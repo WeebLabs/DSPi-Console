@@ -69,10 +69,6 @@ final class DeviceLinkSnapshotTests: XCTestCase {
         render("wifi_offline", status(.wifi, liveness: .offline))
     }
 
-    func testFailoverNotice() {
-        render("failover_to_wifi", status(.wifi, liveness: .online, notice: .failedOverToWiFi))
-    }
-
     func testBackOnUSBNotice() {
         render("back_on_usb", status(.usb, notice: .backOnUSB))
     }
@@ -167,9 +163,8 @@ final class DeviceLinkSnapshotTests: XCTestCase {
         render("ble_offline", status(.ble, liveness: .offline))
     }
 
-    func testFailoverToBluetoothNotices() {
-        render("failover_usb_to_ble", status(.ble, liveness: .online, notice: .usbToBluetooth))
-        render("failover_wifi_to_ble", status(.ble, liveness: .online, notice: .wifiToBluetooth))
+    func testHandoverNotices() {
+        render("handover_wifi_to_ble", status(.ble, liveness: .online, notice: .wifiToBluetooth))
         render("back_on_wifi", status(.wifi, liveness: .online, notice: .backOnWiFi))
     }
 

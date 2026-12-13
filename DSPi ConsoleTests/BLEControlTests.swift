@@ -4,7 +4,7 @@
 //
 //  BLE control (firmware ble_control_spec.md): fragment framing against the
 //  spec's worked examples, the shared UDP engine over a fake BLE link bridged
-//  to the Wi-Fi fake device, the hub's link order and failover, and identity.
+//  to the Wi-Fi fake device, the hub's link order and handover, and identity.
 //  No radio: CoreBluetooth sits behind BLECentral.
 //
 
@@ -404,7 +404,7 @@ final class BLEEngineTests: XCTestCase {
     }
 }
 
-// MARK: - Link order, failover and identity
+// MARK: - Link order, handover and identity
 
 final class BLELinkTests: XCTestCase {
     private static let serial = "0123456789ABCDEF"
@@ -441,7 +441,7 @@ final class BLELinkTests: XCTestCase {
         var wifi: FakeWiFiPath? { wifiLinks.path(forSerial: BLELinkTests.serial) as? FakeWiFiPath }
     }
 
-    private func makeRig() -> Rig {
+    private func makeRig(attachUSB: Bool = true) -> Rig {
         let usb = USBDevice(startMonitoring: false)
         let auth = LinkAuthStore(storeURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("ble-link-\(UUID().uuidString).json"))
@@ -458,13 +458,10 @@ final class BLELinkTests: XCTestCase {
         hub.wifiLinks = links
         let transport = HubTransport(hub: hub, usb: usb)
         let board = LinkFakeDevice(serial: Self.serial)
-        let listed = DSPiDevice(serial: Self.serial, locationID: 1)
-        usb.availableDevices = [listed]
-        usb.selectedDevice = listed
         hub.usbDeviceFactory = { _ in board }
-        hub.usbConnectionChanged(connected: true, generation: 1)
-        XCTAssertTrue(spin { hub.attachment == HubAttachment(serial: Self.serial, link: .usb) })
-        return Rig(hub: hub, usb: usb, transport: transport, wifiLinks: links)
+        let rig = Rig(hub: hub, usb: usb, transport: transport, wifiLinks: links)
+        if attachUSB { plugBack(rig, generation: 1) }
+        return rig
     }
 
     /// A BLE coordinator whose unit is known, advertising, and has a fake path.
@@ -504,11 +501,18 @@ final class BLELinkTests: XCTestCase {
         rig.hub.usbConnectionChanged(connected: false, generation: 1)
     }
 
-    private func plugBack(_ rig: Rig) {
+    private func plugBack(_ rig: Rig, generation: UInt64 = 2) {
         let listed = DSPiDevice(serial: Self.serial, locationID: 1)
         rig.usb.availableDevices = [listed]
         rig.usb.selectedDevice = listed
-        rig.hub.usbConnectionChanged(connected: true, generation: 2)
+        rig.hub.usbConnectionChanged(connected: true, generation: generation)
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: Self.serial, link: .usb) })
+    }
+
+    /// A person picks the unit; the hub reaches it over the first link that answers.
+    private func pick(_ rig: Rig, expecting link: LinkDeviceLink) {
+        rig.hub.selectWiFiDevice(serial: Self.serial)
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: Self.serial, link: link) })
     }
 
     private func discovered(_ rig: Rig) {
@@ -534,54 +538,66 @@ final class BLELinkTests: XCTestCase {
 
     // MARK: No radio, no permission
 
-    func testWithNoBluetoothRadioTheHubFailsOverToWiFiAsBefore() {
-        let rig = makeRig()
+    func testWithNoBluetoothRadioAPickGoesOverWiFiAsBefore() {
+        let rig = makeRig(attachUSB: false)
         let (ble, central, made) = knownBLE(state: .unsupported)
         rig.hub.bleLinks = ble
-        unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .wifi })
+        pick(rig, expecting: .wifi)
         XCTAssertTrue(ble.reachable.isEmpty)
         XCTAssertEqual(central.connects, 0)
         XCTAssertFalse(made.all.contains { $0.contacted })
     }
 
-    func testWithBluetoothPermissionDeniedTheHubFailsOverToWiFiAsBefore() {
-        let rig = makeRig()
+    func testWithBluetoothPermissionDeniedAPickGoesOverWiFiAsBefore() {
+        let rig = makeRig(attachUSB: false)
         let (ble, _, made) = knownBLE(state: .unauthorized)
         rig.hub.bleLinks = ble
-        unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .wifi })
+        pick(rig, expecting: .wifi)
         XCTAssertEqual(ble.radioState, .unauthorized)
         XCTAssertFalse(rig.hub.wifiReachable.contains { $0.link == .ble })
         XCTAssertFalse(made.all.contains { $0.contacted })
     }
 
-    // MARK: Failover
+    // MARK: USB loss
 
-    func testUSBUnplugGoesToBluetoothWhenWiFiIsQuietKeepingTheHandle() {
+    func testUSBUnplugDoesNotGoToBluetooth() {
         let rig = makeRig()
-        let handle = rig.hub.currentHandle
         let (ble, _, made) = knownBLE()
         rig.hub.bleLinks = ble
         XCTAssertTrue(spin { rig.hub.wifiReachable.contains { $0.serial == Self.serial && $0.link == .ble } })
 
         unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .ble })
-        XCTAssertEqual(rig.hub.currentHandle, handle)
-        XCTAssertEqual(rig.hub.registry.device(serial: Self.serial)?.info.link, .ble)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+        XCTAssertFalse(made.all.contains { $0.contacted })
+        XCTAssertFalse(rig.wifi?.contacted ?? true)
+    }
+
+    /// Still powered and seen advertising, the unit returns over Bluetooth as an arrival.
+    func testABluetoothSightingAfterAUSBUnplugReconnects() {
+        let rig = makeRig()
+        let handle = rig.hub.currentHandle
+        let (ble, central, made) = knownBLE()
+        rig.hub.bleLinks = ble
+        unplug(rig)
+        central.sight(peripheral)
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: Self.serial, link: .ble) })
+        XCTAssertEqual(rig.hub.currentHandle, handle, "back inside the grace")
         XCTAssertEqual(made.all.first?.wantsNotifications, true)
         XCTAssertFalse(rig.wifi?.contacted ?? true, "Wi-Fi was quiet, so Bluetooth went first")
         XCTAssertEqual(rig.transport.currentLink, .ble)
     }
 
+    // MARK: Handover
+
     func testBluetoothDropMidSessionFallsBackToWiFi() {
-        let rig = makeRig()
-        let handle = rig.hub.currentHandle
+        let rig = makeRig(attachUSB: false)
         let (ble, _, made) = knownBLE()
         rig.hub.bleLinks = ble
         XCTAssertTrue(spin { !rig.hub.wifiReachable.isEmpty })
-        unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .ble })
+        pick(rig, expecting: .ble)
+        let handle = rig.hub.currentHandle
         let blePath = made.all[0]
 
         blePath.livenessSubject.send(.offline)
@@ -592,11 +608,10 @@ final class BLELinkTests: XCTestCase {
         XCTAssertEqual(rig.wifi?.wantsNotifications, true)
     }
 
-    func testWiFiDropFailsOverToBluetooth() {
-        let rig = makeRig()
+    func testWiFiDropHandsOverToBluetooth() {
+        let rig = makeRig(attachUSB: false)
+        pick(rig, expecting: .wifi)
         let handle = rig.hub.currentHandle
-        unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .wifi })
         let (ble, _, made) = knownBLE()
         rig.hub.bleLinks = ble
         XCTAssertTrue(spin { ble.reachable.contains { $0.serial == Self.serial } })
@@ -608,30 +623,27 @@ final class BLELinkTests: XCTestCase {
     }
 
     func testUSBReturningWhileOnBluetoothSwitchesBackAndDisconnects() {
-        let rig = makeRig()
-        let handle = rig.hub.currentHandle
+        let rig = makeRig(attachUSB: false)
         let (ble, _, made) = knownBLE()
         rig.hub.bleLinks = ble
         XCTAssertTrue(spin { !rig.hub.wifiReachable.isEmpty })
-        unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .ble })
+        pick(rig, expecting: .ble)
+        let handle = rig.hub.currentHandle
         let blePath = made.all[0]
 
         plugBack(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .usb })
         XCTAssertEqual(rig.hub.currentHandle, handle)
         XCTAssertFalse(blePath.wantsNotifications)
         XCTAssertGreaterThan(blePath.releases, 0, "BYE and disconnect")
     }
 
     func testWiFiAnsweringMovesOffBluetoothAfterWiFiHasControl() {
-        let rig = makeRig()
-        let handle = rig.hub.currentHandle
+        let rig = makeRig(attachUSB: false)
         let (ble, _, made) = knownBLE()
         rig.hub.bleLinks = ble
         XCTAssertTrue(spin { !rig.hub.wifiReachable.isEmpty })
-        unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .ble })
+        pick(rig, expecting: .ble)
+        let handle = rig.hub.currentHandle
         let blePath = made.all[0]
         let wifi = rig.wifi!
         // Make before break: Bluetooth must still be held while Wi-Fi says HELLO.
@@ -649,13 +661,10 @@ final class BLELinkTests: XCTestCase {
     }
 
     func testTheDeviceListShowsABluetoothOnlyUnitAsBluetooth() {
-        let rig = makeRig()
+        let rig = makeRig(attachUSB: false)
         rig.hub.wifiLinks = nil
         let (ble, _, _) = knownBLE()
         rig.hub.bleLinks = ble
-        unplug(rig)
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .ble })
-        rig.hub.releaseWiFi()
         XCTAssertTrue(spin { rig.transport.availableDevices.contains { $0.serial == Self.serial } })
         let entry = rig.transport.availableDevices.first { $0.serial == Self.serial }
         XCTAssertEqual(entry?.link, .ble)
@@ -700,10 +709,8 @@ final class BLELinkTests: XCTestCase {
     }
 
     func testAnOpenUnitIsOfferedButNeverAutoConnected() {
-        let rig = makeRig()
+        let rig = makeRig(attachUSB: false)
         rig.hub.wifiLinks = nil
-        unplug(rig)
-        XCTAssertTrue(spin { !rig.hub.isDeviceAttached })
         let (c, central, made, _) = makeBLE(hasToken: false, identify: { _, done in
             done(.init(serial: "FEDCBA9876543210", name: "Kitchen", openMode: true))
         })

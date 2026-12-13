@@ -4,6 +4,8 @@
 
 None of the CoreBluetooth code has run against a real unit yet. The automated tests drive a fake central, so this script is the first real check. Console tries USB first, then Wi-Fi, then Bluetooth. A tester therefore reaches Bluetooth only with USB data gone and Wi-Fi control either off or out of reach. There is no override for this, by design.
 
+Losing USB data is a disconnect. Console does not carry on over Bluetooth or Wi-Fi in place; it reconnects the way it connects any unit that appears, and only while no other device is picked. Handovers between Wi-Fi and Bluetooth, and from either to USB, still happen in place.
+
 ## Before you start
 
 - **Unit.** A radio build of DSPi firmware from `release/v1.1.7` or later, which answers `RADIO.BLE_STATUS`. Keep a USB power source that carries no data, such as a phone charger or a data-blocker, so the unit stays powered when the data cable comes out.
@@ -27,16 +29,16 @@ None of the CoreBluetooth code has run against a real unit yet. The automated te
 4. Within about 15 s the log shows `identifying` and then `is <serial>`. That is Console matching the advertiser to this unit. It happens once per unit per Mac.
 5. Leave **Enable Wi-Fi Control** off for the next section. With only Bluetooth on, the open-mode row reads **Allow Any Console Over Bluetooth**.
 
-### USB unplug to Bluetooth
+### USB unplug, then Bluetooth
 
-6. Swap the USB data cable for the power-only source. Within a few seconds the connection indicator shows a Bluetooth rune, and a notice reads **USB disconnected. Continuing over Bluetooth.** Hovering the rune shows "Reached over Bluetooth. Meters update 4 times a second."
+6. Swap the USB data cable for the power-only source. Console shows the unit disconnected, as for any unplug, with no notice. Within about 20 s, once it sees the unit advertising, it reconnects over Bluetooth by itself and the connection indicator shows a Bluetooth rune. Hovering the rune shows "Reached over Bluetooth. Meters update 4 times a second."
 7. Move a gain or EQ control. The change is heard, and the control does not spring back. Meters move smoothly, a little slower than over USB.
 8. Open Settings, then Wireless. The banner reads "Connect the device over USB to change wireless settings. Changes made over Bluetooth could cut off the connection they travel on." Every control is disabled.
 9. Leave the unit untouched for 60 s. The link stays up, with no notice and no rune change. Console's keepalive beats the unit's 30 s idle disconnect.
 
 ### Wi-Fi return (handover back)
 
-10. Plug USB data back in, turn **Enable Wi-Fi Control** on, then unplug USB data again. Console moves to Wi-Fi, not Bluetooth, because Wi-Fi comes first when it answers. The open-mode row, seen over USB, read **Allow Any Console Over Wi-Fi or Bluetooth**.
+10. Plug USB data back in, turn **Enable Wi-Fi Control** on, then unplug USB data again. Console disconnects, then reconnects and settles on Wi-Fi, not Bluetooth, because Wi-Fi comes first when it answers. If Bluetooth is seen first, Console moves to Wi-Fi a moment later with the notice **Back on Wi-Fi.** The open-mode row, seen over USB, read **Allow Any Console Over Wi-Fi or Bluetooth**.
 11. Turn off Wi-Fi on the Mac. Within several seconds the notice reads **Wi-Fi lost. Continuing over Bluetooth.** and the Bluetooth rune shows.
 12. Turn the Mac's Wi-Fi back on. Once the unit answers on Wi-Fi again, the notice reads **Back on Wi-Fi.** The log shows `Wi-Fi answered, moving off Bluetooth`. Controls keep working with no gap you can hear, because Console takes Wi-Fi before letting Bluetooth go.
 
@@ -81,6 +83,16 @@ None of the CoreBluetooth code has run against a real unit yet. The automated te
     ```
 
     The round trip should sit near 60 ms. It can be higher while a phone streams Bluetooth audio. Most writes should be superseded, because only the newest value of a dragged control is sent. The depth stays in single figures or low tens and drops back to 0 or 1 once you let go. A depth that keeps climbing during the drag means writes are being sent one by one again.
+
+### A returning unit does not take over
+
+*Added 2026-12-13*
+
+29. This needs a second device: another DSPi on USB, on Wi-Fi or through a hub. With Console on the unit over USB, swap its data cable for the power-only source, then pick the second device straight away, before the unit reconnects.
+30. Wait 30 s. The unit appears in the device picker over Bluetooth (or Wi-Fi), but Console stays on the second device. Plugging the unit's USB data back in lists it on USB and still does not switch.
+31. With two units on USB and Console on the first, unplug the first. Console switches to the second at once. Replug the first: Console stays on the second. Unplug the second and plug a third unit into the same cable: it connects at once.
+32. With two units on USB and Console on the first, use "Enter bootloader mode without installing" on the first, then copy its UF2 back within 15 s. The picker shows the first unit disconnected, with the second listed, and Console reconnects to the first on any port without switching. Repeat and leave the first in bootloader mode: Console moves to the second after about 15 s, or at once if the second is picked.
+33. With two units on USB and Console on the first, sleep the Mac for a minute and wake it. Console comes back on the first, never the second.
 
 ## If something looks wrong
 

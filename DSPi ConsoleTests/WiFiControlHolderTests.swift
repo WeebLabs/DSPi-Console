@@ -533,25 +533,17 @@ final class WiFiControlHubTests: XCTestCase {
         })
     }
 
-    func testFailoverWhileAnotherMacHoldsWiFiShowsInUseAndDoesNotLoop() {
+    /// A lost USB is a disconnect: no prompt about a device nobody tried to reach.
+    func testUSBUnplugLeavesAHeldDeviceAloneWithNoPrompt() {
         let rig = makeRig(attachUSB: true)
         rig.links.update(discovered: [sighting(holder: Self.studio)])
-        unplug(rig)
-        XCTAssertTrue(spin { !rig.hub.isDeviceAttached })
-        XCTAssertEqual(rig.hub.wifiConflict?.problem, .inUse(holder: "Studio Mac"))
-        settle(0.5)
-        XCTAssertEqual(rig.path?.contacted, false)
-    }
-
-    func testFailoverMeetingInUseFromTheDeviceTriesOnce() {
-        let rig = makeRig(attachUSB: true)   // no DISCOVER view: the device itself says IN_USE
         rig.path?.holder = "Studio Mac"
         unplug(rig)
-        XCTAssertTrue(spin { rig.hub.wifiConflict != nil })
         XCTAssertFalse(rig.hub.isDeviceAttached)
-        XCTAssertEqual(rig.hub.wifiConflict?.problem, .inUse(holder: "Studio Mac"))
         settle(0.5)
-        XCTAssertEqual(rig.path?.probes, 1, "no loop")
+        XCTAssertNil(rig.hub.wifiConflict)
+        XCTAssertNil(rig.hub.wifiHeldElsewhere[Self.serial])
+        XCTAssertEqual(rig.path?.contacted, false)
         XCTAssertNil(rig.hub.wifiRetrySerial)
     }
 

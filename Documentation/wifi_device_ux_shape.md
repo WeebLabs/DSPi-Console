@@ -175,9 +175,8 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Wi-Fi, online | green | `wifi` | tooltip "Connected over Wi-Fi" |
 | Wi-Fi, degraded (no reply for 4 s) | amber | `wifi.exclamationmark` | tooltip "The device is slow to answer over Wi-Fi" |
 | Wi-Fi, offline (10 s) | red | `wifi.slash` | "Lost contact with the device over Wi-Fi." (existing hub wording) |
-| Failover USB to Wi-Fi | stays green | glyph changes to `wifi` | notice for 4 s: "USB disconnected. Continuing over Wi-Fi." |
-| Back to USB | green | glyph goes away | notice for 4 s: "Back on USB." |
-| Failover fails | red | none | existing disconnected behaviour, tooltip "USB disconnected and the device did not answer over Wi-Fi." |
+| USB lost | red | none | existing disconnected behaviour. No failover to Wi-Fi: the board is USB powered, so it has almost always lost power. It returns through auto-connect, on whichever link it appears, only while nothing else is picked. *Revised 2026-12-13.* |
+| Back to USB (board on Wi-Fi plugged in) | green | glyph goes away | notice for 4 s: "Back on USB." |
 | Token rejected | red | `wifi.slash` | "The device rejected this Mac's access token. Connect it over USB to set it up again." Recovery: plugging in USB opens Settings > Wireless with the token row highlighted and a **Set Up Again** button that regenerates. |
 | Control switched off on device | red | `wifi.slash` | "Wi-Fi control is off on the device. Connect it over USB to turn it on." |
 
@@ -203,7 +202,7 @@ The access messages are the strings in `WiFiAccessProblem.userMessage` (`WiFiWir
 - Stacked rows keep the icon, title and trailing-control columns aligned, as the existing helpers do.
 - Motion: the glyph swap and dot colour change fade in 0.2 s, as other status changes do. No banner slides.
 - No modal except the destructive confirmations (token replace, resets, open mode on) and the join sheet. Take Control has no confirmation: the notice already names who is disconnected, and the button's tooltip repeats it.
-- The failover notice reuses the orange notice slot only for errors. Informational notices (failover, back on USB) use the same slot in secondary colour, so it does not read as a warning. Assumption.
+- The orange notice slot is for errors. Informational notices (a handover, back on USB) use the same slot in secondary colour, so they do not read as warnings. Assumption.
 
 ## 5. Scope and anti-goals
 

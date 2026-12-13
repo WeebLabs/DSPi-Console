@@ -3,7 +3,7 @@
 //  DSPi Console
 //
 //  The contract between the Wi-Fi link to one device and the hub that may
-//  attach it.  The UDP engine implements it; the hub's failover logic and its
+//  attach it.  The UDP engine implements it; the hub's link handling and its
 //  tests program against it.  See Documentation/wifi_device_support_plan.md.
 //
 

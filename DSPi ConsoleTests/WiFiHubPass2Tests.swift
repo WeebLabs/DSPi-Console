@@ -74,6 +74,18 @@ private final class Rig {
         usb.selectedDevice = nil
         hub.usbConnectionChanged(connected: false, generation: generation)
     }
+
+    /// A person picks the board over Wi-Fi.
+    func pick() {
+        hub.selectWiFiDevice(serial: serial)
+        XCTAssertTrue(spin { self.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+    }
+
+    /// The attached Wi-Fi path goes silent and stays so.
+    func dropSilently() {
+        path?.answers = false
+        path?.livenessSubject.send(.offline)
+    }
 }
 
 private func discovered(_ s: String, name: String? = nil) -> WiFiDiscoveredDevice {
@@ -122,14 +134,15 @@ final class WiFiRadioPolicyTests: XCTestCase {
 // MARK: - 2. Reconnect through the offline grace
 
 final class WiFiRetryTests: XCTestCase {
-    func testAFailedFailoverKeepsTryingAndReattachesWithTheSameHandle() {
-        let rig = Rig()
+    func testAWiFiDropKeepsTryingAndReattachesWithTheSameHandle() {
+        let rig = Rig(attachUSB: false)
+        rig.pick()
         let handle = rig.hub.currentHandle
-        rig.path?.answers = false
-        rig.unplug()
-        XCTAssertTrue(spin { !rig.hub.isDeviceAttached }, "the failover fails")
+        rig.dropSilently()
+        XCTAssertTrue(spin { !rig.hub.isDeviceAttached })
         XCTAssertEqual(rig.hub.wifiRetrySerial, serial)
-        XCTAssertTrue(spin { (rig.path?.probes ?? 0) >= 2 }, "and is tried again")
+        let probes = rig.path?.probes ?? 0
+        XCTAssertTrue(spin { (rig.path?.probes ?? 0) >= probes + 2 }, "and is tried again")
 
         rig.path?.answers = true
         XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
@@ -140,13 +153,11 @@ final class WiFiRetryTests: XCTestCase {
     }
 
     func testADropKeepsTryingUntilTheGraceRunsOut() {
-        let rig = Rig()
+        let rig = Rig(attachUSB: false)
         rig.hub.registry.offlineGrace = 0.5
-        rig.unplug()
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .wifi })
+        rig.pick()
 
-        rig.path?.answers = false
-        rig.path?.livenessSubject.send(.offline)
+        rig.dropSilently()
         XCTAssertTrue(spin { !rig.hub.isDeviceAttached })
         XCTAssertEqual(rig.hub.wifiRetrySerial, serial)
         XCTAssertTrue(spin { rig.hub.wifiRetrySerial == nil }, "gives up at the end of the grace")
@@ -158,29 +169,37 @@ final class WiFiRetryTests: XCTestCase {
     }
 
     func testAnAccessProblemIsNotRetried() {
-        let rig = Rig()
-        rig.unplug()
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .wifi })
+        let rig = Rig(attachUSB: false)
+        rig.pick()
         rig.path?.refuse(.tokenRejected)
         XCTAssertTrue(spin { !rig.hub.isDeviceAttached })
         XCTAssertNil(rig.hub.wifiRetrySerial)
         XCTAssertEqual(rig.hub.wifiAccessProblem, .tokenRejected)
     }
 
-    func testUSBReturningEndsTheRetry() {
+    func testAUSBUnplugStartsNoRetry() {
         let rig = Rig()
-        rig.path?.answers = false
         rig.unplug()
+        _ = spin(0.3) { false }
+        XCTAssertNil(rig.hub.wifiRetrySerial)
+        XCTAssertEqual(rig.path?.probes ?? 0, 0)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+    }
+
+    func testUSBReturningEndsTheRetry() {
+        let rig = Rig(attachUSB: false)
+        rig.pick()
+        rig.dropSilently()
         XCTAssertTrue(spin { rig.hub.wifiRetrySerial == serial })
-        rig.plug(generation: 2)
+        rig.plug(generation: 1)
         XCTAssertNil(rig.hub.wifiRetrySerial)
         XCTAssertEqual(rig.hub.attachment?.link, .usb)
     }
 
     func testPickingAnotherDeviceEndsTheRetry() {
-        let rig = Rig()
-        rig.path?.answers = false
-        rig.unplug()
+        let rig = Rig(attachUSB: false)
+        rig.pick()
+        rig.dropSilently()
         XCTAssertTrue(spin { rig.hub.wifiRetrySerial == serial })
         rig.hub.releaseWiFi()
         XCTAssertNil(rig.hub.wifiRetrySerial)
@@ -216,7 +235,7 @@ final class WiFiRouteTests: XCTestCase {
         XCTAssertEqual(merged[1].routes.map { $0.routeID }, ["local", "hub-1"])
     }
 
-    func testLocalEntriesCarryTheirLinkAndFollowAFailover() {
+    func testLocalEntriesCarryTheirLinkAndFollowTheBoardOntoWiFi() {
         let rig = Rig(tokens: [serial: token, otherSerial: token], adopt: [serial, otherSerial])
         rig.links.update(discovered: [discovered(serial), discovered(otherSerial, name: "Rack")])
         XCTAssertTrue(spin { rig.transport.availableDevices.count == 2 })
@@ -224,7 +243,9 @@ final class WiFiRouteTests: XCTestCase {
         XCTAssertEqual(rig.transport.availableDevices.map { $0.routeLabel }, ["via USB (Direct)", "via Wi-Fi"])
 
         rig.unplug()
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .wifi })
+        rig.links.update(discovered: [discovered(serial), discovered(otherSerial, name: "Rack")])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) },
+                      "the last board comes back, not the other one")
         XCTAssertTrue(spin { rig.transport.selectedDevice?.link == .wifi })
         XCTAssertEqual(rig.transport.availableDevices.filter { $0.serial == serial }.count, 1)
     }
@@ -248,11 +269,10 @@ final class WiFiRouteTests: XCTestCase {
         let rig = Rig()
         let onUSB = rig.transport.generation
         rig.unplug()
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .wifi })
+        rig.pick()
         let onWiFi = rig.transport.generation
         XCTAssertNotEqual(onWiFi, onUSB)
-        rig.hub.usbConnectionChanged(connected: true, generation: 1)   // the same USB open number
-        XCTAssertTrue(spin { rig.hub.attachment?.link == .usb })
+        rig.plug(generation: 1)   // the same USB open number
         XCTAssertNotEqual(rig.transport.generation, onWiFi)
         XCTAssertNotEqual(rig.transport.generation, onUSB)
     }
@@ -429,7 +449,7 @@ final class WiFiLinkStatusFeederTests: XCTestCase {
             wifiHost: { $0 == serial ? "192.0.2.10" : nil }), noticeDuration: notice)
     }
 
-    func testFailoverAndReturnSetLinkLivenessHostAndNotices() {
+    func testUSBLossThenWiFiIsNoHandoverButReturnToUSBIs() {
         let status = DeviceLinkStatus()
         let f = feeder(status, notice: 0.3)
         selected.send(DSPiDevice(serial: serial, locationID: 1, link: .usb))
@@ -439,21 +459,23 @@ final class WiFiLinkStatusFeederTests: XCTestCase {
         XCTAssertNil(status.notice)
         XCTAssertNil(status.wifiHost)
 
+        attachment.send(nil)   // USB lost: a detach
+        XCTAssertTrue(spin { status.link == nil })
         attachment.send(HubAttachment(serial: serial, link: .wifi))
         liveness.send(.online)
         XCTAssertTrue(spin { status.link == .wifi && status.liveness == .online })
-        XCTAssertEqual(status.notice, .failedOverToWiFi)
+        XCTAssertNil(status.notice, "an arrival over Wi-Fi is not a handover")
         XCTAssertEqual(status.wifiHost, "192.0.2.10")
         XCTAssertTrue(status.isWiredOnlyUnavailable)
         XCTAssertFalse(status.firmwareInstallAvailable)
         liveness.send(.degraded)
         XCTAssertTrue(spin { status.liveness == .degraded })
-        XCTAssertTrue(spin { status.notice == nil }, "the notice clears on its own")
 
         attachment.send(HubAttachment(serial: serial, link: .usb))
         liveness.send(.idle)
         XCTAssertTrue(spin { status.link == .usb })
         XCTAssertEqual(status.notice, .backOnUSB)
+        XCTAssertTrue(spin { status.notice == nil }, "the notice clears on its own")
         XCTAssertEqual(status.liveness, .idle)
         XCTAssertNil(status.wifiHost)
         withExtendedLifetime(f) {}
@@ -468,7 +490,7 @@ final class WiFiLinkStatusFeederTests: XCTestCase {
         problem.send(.tokenRejected)
         XCTAssertTrue(spin { status.accessProblem == .tokenRejected })
         XCTAssertNil(status.link)
-        XCTAssertNil(status.notice, "a drop is not a failover")
+        XCTAssertNil(status.notice, "a drop is not a handover")
         withExtendedLifetime(f) {}
     }
 
@@ -486,7 +508,7 @@ final class WiFiLinkStatusFeederTests: XCTestCase {
         XCTAssertFalse(status.isAvailable(VC.RADIO.CTRL_CONFIG, set: true))
         XCTAssertFalse(status.firmwareInstallAvailable)
 
-        // The local hub failing its own board over is not news on this view.
+        // The local hub handing its own board over is not news on this view.
         attachment.send(HubAttachment(serial: otherSerial, link: .wifi))
         _ = spin(0.1) { false }
         XCTAssertNil(status.notice)
@@ -502,9 +524,10 @@ final class WiFiLinkStatusFeederTests: XCTestCase {
         let f = DeviceLinkStatusFeeder(status: status, transport: composite, hub: rig.hub)
         XCTAssertTrue(spin { status.link == .usb })
         rig.unplug()
-        rig.path?.livenessSubject.send(.online)
-        XCTAssertTrue(spin { status.link == .wifi && status.notice == .failedOverToWiFi })
-        XCTAssertTrue(spin { status.liveness == .online })
+        XCTAssertTrue(spin { status.link == nil })
+        rig.links.update(discovered: [discovered(serial)])
+        XCTAssertTrue(spin { status.link == .wifi && status.liveness == .online })
+        XCTAssertNil(status.notice)
         XCTAssertEqual(status.wifiHost, "127.0.0.1")
         rig.path?.refuse(.controlDisabled)
         XCTAssertTrue(spin { status.accessProblem == .controlDisabled })
@@ -581,19 +604,61 @@ final class WiFiIdleAutoConnectTests: XCTestCase {
         XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
     }
 
-    func testAfterTheGraceRunsOutTheNextDiscoverAnswerConnects() {
+    /// A USB unplug is a disconnect; the board reconnects only by answering, as any board would.
+    func testAfterAUSBUnplugTheBoardAnsweringDiscoverReconnects() {
         let rig = Rig()
-        rig.hub.registry.offlineGrace = 0.3
-        rig.links.update(discovered: [sighting(serial, sources: [.bonjour])])
-        rig.path?.answers = false
         rig.unplug()
-        XCTAssertTrue(spin { rig.hub.wifiRetrySerial == serial })
-        XCTAssertTrue(spin { rig.hub.wifiRetrySerial == nil }, "the grace runs out")
         XCTAssertFalse(rig.hub.isDeviceAttached)
-
-        rig.path?.answers = true
+        XCTAssertNil(rig.hub.wifiRetrySerial)
         rig.links.update(discovered: [sighting(serial, sources: [.bonjour, .discover])])
         XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: serial, link: .wifi) })
+    }
+
+    /// An unplug waits for nothing: another board answering takes over at once.
+    func testAfterAnUnplugAnotherBoardOnWiFiConnectsAtOnce() {
+        let rig = Rig(tokens: [serial: token, otherSerial: token], adopt: [serial, otherSerial])
+        rig.unplug()
+        rig.links.update(discovered: [sighting(otherSerial)])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: otherSerial, link: .wifi) })
+    }
+
+    /// A board Console restarted is waited for: another board answering meanwhile
+    /// does not take over until the wait runs out.
+    func testAnotherBoardWaitsWhileARestartedBoardIsExpectedBack() {
+        let rig = Rig(tokens: [serial: token, otherSerial: token], adopt: [serial, otherSerial])
+        rig.hub.expectedReturnWindow = 0.5
+        let other = rig.links.path(forSerial: otherSerial) as? FakeWiFiPath
+        rig.hub.expectReturn(of: serial)
+        rig.unplug()
+        rig.links.update(discovered: [sighting(otherSerial)])
+        settle(0.2)
+        XCTAssertFalse(rig.hub.isDeviceAttached)
+        XCTAssertEqual(other?.probes ?? 0, 0)
+
+        XCTAssertTrue(spin { rig.hub.awaitedSerial == nil })
+        rig.links.update(discovered: [sighting(otherSerial)])
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: otherSerial, link: .wifi) })
+    }
+
+    /// A person moved on while the board was away: it waits in the list, on any link.
+    func testAReturningBoardDoesNotTakeOverAPick() {
+        let rig = Rig(tokens: [serial: token, otherSerial: token], adopt: [serial, otherSerial])
+        rig.unplug()
+        rig.hub.selectWiFiDevice(serial: otherSerial)
+        XCTAssertTrue(spin { rig.hub.attachment == HubAttachment(serial: otherSerial, link: .wifi) })
+
+        rig.links.update(discovered: [sighting(serial), sighting(otherSerial)])
+        settle()
+        XCTAssertEqual(rig.path?.probes ?? 0, 0, "the returning board is not contacted")
+
+        let listed = DSPiDevice(serial: serial, locationID: 1)
+        rig.usb.availableDevices = [listed]
+        rig.usb.selectedDevice = listed
+        rig.hub.usbConnectionChanged(connected: true, generation: 2)
+        settle()
+        XCTAssertEqual(rig.hub.attachment, HubAttachment(serial: otherSerial, link: .wifi))
+        XCTAssertEqual(rig.transport.selectedDevice?.serial, otherSerial)
+        XCTAssertTrue(rig.transport.availableDevices.contains { $0.serial == serial }, "listed, waiting")
     }
 
     func testABoardAnotherControllerHoldsIsNotContactedAndRaisesNoPrompt() {

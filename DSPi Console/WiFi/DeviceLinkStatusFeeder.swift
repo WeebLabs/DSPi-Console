@@ -79,14 +79,13 @@ final class DeviceLinkStatusFeeder {
         MeterBarNSView.slowGlide = status.isSlowTelemetry
     }
 
-    /// A change of link under the same device is a failover or a return.
+    /// A change of link under the same device is a handover.  A lost USB is a
+    /// detach, so it never reaches here as a change of link.
     private func noteLinkChange(to attachment: HubAttachment?, local: Bool) {
         let previous = lastAttachment
         lastAttachment = attachment
         guard local, let previous, let attachment, previous.serial == attachment.serial else { return }
         switch (previous.link, attachment.link) {
-        case (.usb, .wifi): show(.failedOverToWiFi)
-        case (.usb, .ble): show(.usbToBluetooth)
         case (.wifi, .ble): show(.wifiToBluetooth)
         case (.ble, .wifi): show(.backOnWiFi)
         case (.wifi, .usb), (.ble, .usb): show(.backOnUSB)

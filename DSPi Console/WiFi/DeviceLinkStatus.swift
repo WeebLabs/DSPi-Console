@@ -16,8 +16,6 @@ struct LinkChangeNotice: Equatable {
     var text: String
     var kind: Kind
 
-    static let failedOverToWiFi = LinkChangeNotice(text: "USB disconnected. Continuing over Wi-Fi.", kind: .info)
-    static let usbToBluetooth = LinkChangeNotice(text: "USB disconnected. Continuing over Bluetooth.", kind: .info)
     static let wifiToBluetooth = LinkChangeNotice(text: "Wi-Fi lost. Continuing over Bluetooth.", kind: .info)
     static let backOnWiFi = LinkChangeNotice(text: "Back on Wi-Fi.", kind: .info)
     static let backOnUSB = LinkChangeNotice(text: "Back on USB.", kind: .info)

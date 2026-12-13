@@ -70,7 +70,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
 
     /// USB devices plus adopted devices reachable over Wi-Fi, one entry per
     /// serial, USB first.  The selection follows a device the hub holds over
-    /// Wi-Fi, so a failover keeps the same serial selected.
+    /// a wireless link, so a handover keeps the same serial selected.
     var availableDevices: [DSPiDevice] { devicesSubject.value }
     var availableDevicesPublisher: AnyPublisher<[DSPiDevice], Never> { devicesSubject.eraseToAnyPublisher() }
     var selectedDevice: DSPiDevice? { selectedSubject.value }
@@ -85,7 +85,11 @@ final class HubTransport: DeviceTransport, ObservableObject {
     var deviceProtocol: DeviceProtocolState { protocolSubject.value }
     /// Straight to USB: the hub never attaches a legacy board, so no router
     /// could carry it.
-    func enterLegacyBootloader() -> LinkStatus { usb.enterLegacyBootloader() }
+    func enterLegacyBootloader() -> LinkStatus {
+        let serial = usb.selectedDevice?.serial
+        DispatchQueue.main.async { self.hub.expectReturn(of: serial) }
+        return usb.enterLegacyBootloader()
+    }
     /// Over Wi-Fi, from the attached board's own SYS.PAGE_COMMANDS: USB's
     /// answer would describe whichever board it has open.
     func implements(_ command: VendorCommand, set: Bool) -> Bool? {
@@ -125,6 +129,10 @@ final class HubTransport: DeviceTransport, ObservableObject {
     func setWiFiAutoConnectGate(_ allowed: @escaping () -> Bool) {
         hub.wifiAutoConnectAllowed = allowed
     }
+    /// A board the hub expects back after a restart or a wake (`LinkHub.awaitedSerial`).
+    var awaitedSerial: String? { hub.awaitedSerial }
+    func endWait() { hub.endWait() }
+    var awaitedSerialPublisher: AnyPublisher<String?, Never> { hub.awaitedSerialPublisher }
     func reconnect() { usb.reconnect() }
     func disconnect() {
         hub.releaseWiFi()
@@ -146,8 +154,6 @@ final class HubTransport: DeviceTransport, ObservableObject {
     /// which fires before the property is stored, so it is never read back.
     private var usbDevices: [DSPiDevice] = []
     private var usbSelected: DSPiDevice?
-    /// The last board USB had selected, to tell an unplug from no USB at all.
-    private var lastUSBSerial: String?
     private var usbError: String?
     private var usbProtocol: DeviceProtocolState = .unknown
     private var wifiDevices: [WiFiReachableDevice] = []
@@ -161,10 +167,8 @@ final class HubTransport: DeviceTransport, ObservableObject {
             .store(in: &cancellables)
         usb.selectedDevicePublisher
             .sink { [weak self] device in
-                guard let self else { return }
-                self.usbSelected = device
-                if let device { self.lastUSBSerial = device.serial }
-                self.publishAll(forceSelection: true)
+                self?.usbSelected = device
+                self?.publishAll(forceSelection: true)
             }
             .store(in: &cancellables)
         usb.errorMessagePublisher
@@ -202,20 +206,11 @@ final class HubTransport: DeviceTransport, ObservableObject {
         publishProtocol()
     }
 
-    /// The serial the hub holds over Wi-Fi, attached or on its way.
+    /// The serial the hub holds over a wireless link, attached or on its way.
+    /// The selection follows it rather than USB's own.
     private var heldOverWiFi: String? {
         if let a = attachment, a.link.isWireless { return a.serial }
         return wifiFocus
-    }
-
-    /// The device the selection follows when it is not USB's own.  USB drops
-    /// an unplugged board before the hub hears of it, so the attached device
-    /// holds the selection until the hub has failed over or let go.
-    private var heldSerial: String? {
-        if let held = heldOverWiFi { return held }
-        guard let a = attachment, a.serial == lastUSBSerial,
-              !usbDevices.contains(where: { $0.serial == a.serial }) else { return nil }
-        return a.serial
     }
 
     private func wifiEntry(_ serial: String) -> DSPiDevice {
@@ -224,7 +219,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
                           inUseBy: heldOverWiFi == serial ? nil : reachable?.heldBy)
     }
 
-    /// A held device keeps USB as its link until the hub has failed it over.
+    /// Once attached, a held device carries the link the hub has it on.
     private func heldEntry(_ serial: String) -> DSPiDevice {
         var entry = wifiEntry(serial)
         if let a = attachment, a.serial == serial { entry.link = a.link }
@@ -245,7 +240,9 @@ final class HubTransport: DeviceTransport, ObservableObject {
         var list = usbDevices.map(usbEntry)
         var seen = Set(list.map { $0.serial })
         for d in wifiDevices where seen.insert(d.serial).inserted { list.append(wifiEntry(d.serial)) }
-        if let held = heldSerial, seen.insert(held).inserted { list.append(heldEntry(held)) }
+        if let held = heldOverWiFi, seen.insert(held).inserted { list.append(heldEntry(held)) }
+        // A dropped board USB still waits for stays listed, so the picker keeps showing it.
+        if let waiting = usbSelected, seen.insert(waiting.serial).inserted { list.append(usbEntry(waiting)) }
         let old = devicesSubject.value
         if force || old.map({ $0.serial }) != list.map({ $0.serial })
             || old.map({ $0.remoteName }) != list.map({ $0.remoteName })
@@ -256,7 +253,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
     }
 
     private func publishSelection(force: Bool) {
-        let selected: DSPiDevice? = heldSerial.map { held in
+        let selected: DSPiDevice? = heldOverWiFi.map { held in
             usbDevices.first { $0.serial == held }.map(usbEntry) ?? heldEntry(held)
         } ?? usbSelected.map(usbEntry)
         if force || selectedSubject.value?.serial != selected?.serial
@@ -265,7 +262,7 @@ final class HubTransport: DeviceTransport, ObservableObject {
 
     /// USB's "Device Removed" is stale while the hub still holds the device.
     private func publishError() {
-        let message = wifiError ?? (heldSerial == nil ? usbError : nil)
+        let message = wifiError ?? (heldOverWiFi == nil ? usbError : nil)
         if errorSubject.value != message { errorSubject.send(message) }
     }
 

@@ -561,31 +561,8 @@ class USBDevice: ObservableObject {
         guard !newDevices.isEmpty else { return }
 
         DispatchQueue.main.async {
-            // Add new devices, avoiding duplicates
-            for device in newDevices {
-                if !self.availableDevices.contains(where: { $0.serial == device.serial }) {
-                    self.availableDevices.append(device)
-                }
-            }
-
-            // Auto-connect logic — open directly from the retained service handle
-            var deviceToConnect: DSPiDevice?
-            if self.selectedDevice == nil {
-                // Connect to a device from this batch: we hold its service
-                // handle, whereas availableDevices[0] can be an older entry we
-                // have no handle for, which silently skipped the connect and
-                // left the picker showing a device we never opened.
-                deviceToConnect = newDevices.first(where: { serviceForSerial[$0.serial] != nil })
-            } else if let selected = self.selectedDevice,
-                      let rematched = newDevices.first(where: { $0.serial == selected.serial }),
-                      self.deviceInterface == nil || rematched.locationID == selected.locationID {
-                // A match is a *new* instance of the device, so any handle we
-                // still hold for it belongs to the dead one (a termination we
-                // haven't processed yet) - reopen instead of sitting on it.
-                // The locationID check keeps a same-serial unit on another
-                // port from stealing a healthy connection.
-                deviceToConnect = rematched
-            }
+            // Every board in the batch has its retained service handle to open from.
+            let deviceToConnect = self.boardsMatched(newDevices)
 
             if let device = deviceToConnect, let service = serviceForSerial[device.serial] {
                 // Release every service except the one handed to openWithRetry,
@@ -620,54 +597,57 @@ class USBDevice: ObservableObject {
         // If serial was unreadable (device yanked), diff against fresh scan
         let currentSerials = hasUnreadable ? scanAvailableSerials() : nil
 
-        DispatchQueue.main.async {
-            if let currentSerials = currentSerials {
-                // Remove devices not found in fresh scan
-                self.availableDevices.removeAll { !currentSerials.contains($0.serial) }
-            } else {
-                self.availableDevices.removeAll { terminatedSerials.contains($0.serial) }
-            }
+        DispatchQueue.main.async { self.boardsLeft(terminated: terminatedSerials, stillPresent: currentSerials) }
+    }
 
-            // Check if selected device was removed.
-            //
-            // We treat the selected device as terminated whenever it's no
-            // longer in `availableDevices`, regardless of whether *this*
-            // callback's batch contained its serial.  This catches the race
-            // where two devices are unplugged near-simultaneously and IOKit
-            // delivers two separate `onTerminated` callbacks: the first
-            // removes the selected device A and dispatches a switch to B,
-            // and the second removes B before the switch lands.  Without
-            // this broader check the second callback would see selected==A
-            // (the in-flight switch hasn't updated it yet) and A wouldn't
-            // be in *its* terminatedSerials, so wasTerminated would be
-            // false and the user would end up stuck on dead A with C
-            // unselected.
-            if let selected = self.selectedDevice {
-                let wasTerminated = terminatedSerials.contains(selected.serial) ||
-                    !self.availableDevices.contains(where: { $0.serial == selected.serial })
+    /// Main thread.  `stillPresent` is a fresh scan, used when a serial was unreadable.
+    func boardsLeft(terminated: [String], stillPresent: Set<String>?) {
+        if let stillPresent = stillPresent {
+            availableDevices.removeAll { !stillPresent.contains($0.serial) }
+        } else {
+            availableDevices.removeAll { terminated.contains($0.serial) }
+        }
 
-                if wasTerminated {
-                    self.serialQueue.sync {
-                        self.closeDevice()
-                    }
-                    self.isConnected = false
-                    self.errorMessage = "Device Removed"
-                    // Don't clear selectedDevice — allows auto-reconnect on re-plug.
+        // Two near-simultaneous unplugs can arrive as two callbacks, so the
+        // selected board counts as gone whenever it is no longer listed.
+        guard let selected = selectedDevice,
+              terminated.contains(selected.serial) ||
+                !availableDevices.contains(where: { $0.serial == selected.serial }) else { return }
+        // The selection stays, so a board LinkHub expects back reopens when it
+        // returns; for any other drop LinkHub calls stopWaiting(unlessFor:) at once.
+        serialQueue.sync { closeDevice() }
+        isConnected = false
+        errorMessage = "Device Removed"
+    }
 
-                    // If another DSPi is still connected, automatically switch
-                    // to it so the user isn't stranded on a phantom selection
-                    // with a disabled dropdown (count==1 hides the picker
-                    // affordance, leaving them unable to pick the survivor).
-                    if let next = self.availableDevices.first {
-                        self.selectDevice(next)
-                    }
-                }
-            }
+    /// Main thread.  Lists a matched batch and returns the board to open, if any.
+    func boardsMatched(_ newDevices: [DSPiDevice]) -> DSPiDevice? {
+        for device in newDevices where !availableDevices.contains(where: { $0.serial == device.serial }) {
+            availableDevices.append(device)
+        }
+        guard let selected = selectedDevice else {
+            return newDevices.first
+        }
+        if let rematched = newDevices.first(where: { $0.serial == selected.serial }),
+           deviceInterface == nil || rematched.locationID == selected.locationID {
+            // A match is a *new* instance of the device, so any handle we still
+            // hold belongs to the dead one.  The locationID check keeps a
+            // same-serial unit on another port from stealing a healthy connection.
+            return rematched
+        }
+        return nil
+    }
 
-            // Clear selectedDevice if all devices are gone
-            if self.availableDevices.isEmpty {
-                self.selectedDevice = nil
-            }
+    /// Give up on a selected board that dropped, unless it is `serial`: switch
+    /// to another listed board, or clear the selection.  Main thread.
+    func stopWaiting(unlessFor serial: String?) {
+        guard let selected = selectedDevice, selected.serial != serial, !isConnected,
+              !availableDevices.contains(where: { $0.serial == selected.serial }) else { return }
+        if let next = availableDevices.first {
+            selectedDevice = next   // at once, so a second call does not reopen it
+            selectDevice(next)
+        } else {
+            selectedDevice = nil
         }
     }
 

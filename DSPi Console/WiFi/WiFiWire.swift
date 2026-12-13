@@ -32,9 +32,8 @@ enum WiFiTuning {
     /// Silence after which the next request starts with HELLO.  The device
     /// lapses a silent holder after 10 s; this plus `reliableBudget` stays under it.
     static let reclaimAfter: TimeInterval = 7
-    /// How long a USB detach may wait for the Wi-Fi path before the device
-    /// goes offline like any other detach.
-    static let failoverWindow: TimeInterval = 2
+    /// How long a Wi-Fi path has to identify itself before a connect gives up.
+    static let connectWindow: TimeInterval = 2
     /// Largest GET reply or SET payload, and the largest datagram the device
     /// takes.  It drops IP fragments, so nothing longer is ever answered.
     static let chunkSize = 512

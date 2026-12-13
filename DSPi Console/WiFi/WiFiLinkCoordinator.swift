@@ -1,10 +1,10 @@
 //
-//  WiFiFailover.swift
+//  WiFiLinkCoordinator.swift
 //  DSPi Console
 //
 //  Keeps one Wi-Fi path per adopted device, from discovery and the adoption
-//  records, for the hub to fail over to when USB detaches and for the picker
-//  to list.  Rules: DSPi-Link spec 9.1.2 "One device, two links".
+//  records, for the hub to connect, hand over to and from, and for the picker
+//  to list.
 //
 
 import Foundation
