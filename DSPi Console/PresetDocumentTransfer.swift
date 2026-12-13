@@ -250,6 +250,107 @@ struct PresetApplyOptions {
     /// the output limiters and the AC-3 / DTS decode settings.  Off by default - these describe a board, not a
     /// listening setup.
     var hardwareIO = false
+
+    /// Restoring a backup slot rather than importing a file.  An import
+    /// leaves alone whatever the document does not mention; a restore must
+    /// not, or each slot would inherit whatever the previous one left live.
+    /// So an absent feature block turns that feature off, a channel without
+    /// bands is flattened, and missing channels and crosspoints take their
+    /// factory state (see `PresetDocument.filledForRestore`).
+    var restoreMode = false
+}
+
+/// What the connected device has, for `PresetDocument.filledForRestore`.
+/// Separate from the view model so the fill is testable without one.
+struct PresetRestoreCapabilities {
+    var platform = ""
+    var inputs = MAX_MATRIX_INPUTS
+    var outputs = WIRE_MAX_OUTPUT_CHANNELS
+    var psybass = false
+    var subharm = false
+    var tube = false
+    var upmix = false
+    var spatial = false
+    var crossover = false
+    var limiter = false
+    var decode = false
+
+    init() {}
+
+    init(vm: DSPViewModel) {
+        platform = vm.platformName
+        inputs = vm.chOut1
+        outputs = vm.numOutputChannels
+        psybass = vm.firmwareSupportsPsybass
+        subharm = vm.firmwareSupportsSubharm
+        tube = vm.firmwareSupportsTube
+        upmix = vm.firmwareSupportsUpmixer
+        spatial = vm.firmwareSupportsSpatializer
+        crossover = vm.firmwareSupportsCrossover
+        limiter = vm.firmwareSupportsLimiter
+        decode = vm.decodeConfigSupported
+    }
+}
+
+extension PresetDocument {
+    /// This document with every gap filled by the factory state, for a
+    /// restore.  Only features the device has are filled, so a gap for a
+    /// feature it lacks is not reported as skipped.
+    func filledForRestore(_ caps: PresetRestoreCapabilities) -> PresetDocument {
+        var doc = self
+        if doc.psybass == nil, caps.psybass { doc.psybass = PsybassBlock() }
+        if doc.subharm == nil, caps.subharm { doc.subharm = SubharmBlock() }
+        if doc.tube == nil, caps.tube { doc.tube = TubeBlock() }
+        if doc.spatial == nil, caps.spatial { doc.spatial = SpatialBlock(SpatialConfig()) }
+        if doc.upmix == nil, caps.upmix {
+            var block = UpmixBlock(UpmixProfile())
+            block.additionalProfiles = [UpmixBlock(UpmixProfile())]
+            doc.upmix = block
+        }
+        if doc.decode == nil, caps.decode { doc.decode = DecodeBlock(DecodeConfig()) }
+
+        // One flat band is enough: the apply flattens every band past the
+        // ones a document carries.
+        let flat = [BandBlock()]
+        var present = Set<PresetChannelRef>()
+        for i in doc.channels.indices {
+            if let ref = doc.channels[i].ref(platform: caps.platform) { present.insert(ref) }
+            if doc.channels[i].eq.isEmpty { doc.channels[i].eq = flat }
+            guard doc.channels[i].isOutput else { continue }
+            if doc.channels[i].crossover.isEmpty, caps.crossover { doc.channels[i].crossover = flat }
+            if doc.channels[i].limiter == nil, caps.limiter { doc.channels[i].limiter = LimiterBlock() }
+        }
+        for input in 0..<caps.inputs where !present.contains(.input(input)) {
+            var ch = ChannelBlock()
+            ch.channelId = PresetChannelID.id(forInput: input)
+            ch.inputIndex = input
+            ch.eq = flat
+            doc.channels.append(ch)
+        }
+        for output in 0..<caps.outputs where !present.contains(.output(output)) {
+            var ch = ChannelBlock()
+            ch.channelId = PresetChannelID.id(forOutput: output, platform: caps.platform)
+            ch.isOutput = true
+            ch.outputIndex = output
+            ch.outputDelayMs = 0
+            ch.eq = flat
+            if caps.crossover { ch.crossover = flat }
+            if caps.limiter { ch.limiter = LimiterBlock() }
+            doc.channels.append(ch)
+        }
+
+        var routed = Set<Int>()
+        for cp in doc.matrix { routed.insert(cp.input * 256 + cp.output) }
+        for input in 0..<MAX_MATRIX_INPUTS {
+            for output in 0..<caps.outputs where !routed.contains(input * 256 + output) {
+                var cp = CrosspointBlock()
+                cp.input = input
+                cp.output = output
+                doc.matrix.append(cp)
+            }
+        }
+        return doc
+    }
 }
 
 /// What an import actually did, so the user is told rather than left to infer
@@ -297,12 +398,19 @@ enum PresetDocumentApply {
     ///
     /// Steps are run one per run-loop turn so a progress sheet actually redraws;
     /// `completion` lands back on the main thread when everything has been sent.
+    ///
+    /// `holdingLock`: the caller already holds the device lock (a backup
+    /// restore, which applies several documents under one).  Taking it again
+    /// here would release the caller's lock at the end, as releases are not
+    /// counted.
     static func apply(_ doc: PresetDocument, to vm: DSPViewModel,
                       options: PresetApplyOptions,
+                      holdingLock: Bool = false,
                       progress: @escaping (Double) -> Void = { _ in },
                       completion: @escaping (PresetApplyReport) -> Void) {
         let report = PresetApplyReport()
         let platform = vm.platformName
+        let doc = options.restoreMode ? doc.filledForRestore(PresetRestoreCapabilities(vm: vm)) : doc
 
         // Index the document by the channel it refers to on *this* device, and
         // name the blocks that don't land anywhere.
@@ -326,7 +434,9 @@ enum PresetDocumentApply {
             steps += audioSteps(doc, vm: vm, byRef: byRef, report: report, ioOwnsStarts: ioOwnsStarts)
         }
         if options.volumeLevels {
-            steps.append(Step(blocking: false) { applyVolumes(doc, vm: vm, report: report) })
+            steps.append(Step(blocking: false) {
+                applyVolumes(doc, vm: vm, report: report, quietIndependent: options.restoreMode)
+            })
         }
         if options.hardwareIO {
             steps.append(Step(blocking: true) { applyIO(doc, vm: vm, applySource: options.audioProcessing,
@@ -342,6 +452,10 @@ enum PresetDocumentApply {
         // The whole apply holds the device lock (spec 7.7) so no other session
         // interleaves its writes with the document's.  Acquiring may wait on
         // the network, so it happens off the main thread.
+        if holdingLock {
+            run(steps, index: 0, progress: progress) { completion(report) }
+            return
+        }
         let transport = vm.transport
         DispatchQueue.global(qos: .userInitiated).async {
             let locked = transport.acquireDeviceLock(reason: "Applying configuration",
@@ -717,14 +831,16 @@ enum PresetDocumentApply {
         }
     }
 
+    /// `quietIndependent`: a restore sets the independent master volume
+    /// itself, so it is not a skip worth reporting once per slot.
     private static func applyVolumes(_ doc: PresetDocument, vm: DSPViewModel,
-                                     report: PresetApplyReport) {
+                                     report: PresetApplyReport, quietIndependent: Bool) {
         // Master volume is only per-preset when the device says so; in
         // independent mode it is device-global and saved separately, so
         // overwriting it from a file would fight the user's own setting.
         if vm.presetMasterVolumeMode == MASTER_VOLUME_MODE_WITH_PRESET {
             vm.setMasterVolume(doc.global.masterVolumeDb)
-        } else {
+        } else if !quietIndependent {
             report.skip("Master volume (device is in independent master-volume mode)")
         }
         vm.setUserVolume(doc.global.userVolumeDb)

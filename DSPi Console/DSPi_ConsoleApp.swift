@@ -1343,6 +1343,12 @@ final class SettingsSaveCoordinator: ObservableObject {
     // `csBusy` is deliberately not reset here: in-flight operations release
     // their own claim, and zeroing the count would let a late release clear a
     // claim taken for the new device.
+    /// A backup restore rewrote every setting these drafts hold, so pending
+    /// edits no longer describe anything.  Main thread.
+    func discardPendingAfterRestore() {
+        resetForNewDevice()
+    }
+
     private func resetForNewDevice() {
         globalUserEdited = false
         outputConfigDirty = false
@@ -10479,15 +10485,19 @@ struct GraphPopOutView: View {
 ///
 /// Presented as a sheet rather than a modal alert so the apply's main-queue
 /// steps keep running: a nested modal loop would stall them.
-private final class ConfigurationProgressSheet {
+final class ConfigurationProgressSheet {
     private let bar = NSProgressIndicator()
+    private let label = NSTextField(labelWithString: "")
     private var sheet: NSWindow?
     private weak var host: NSWindow?
 
-    func begin() {
+    func begin(_ text: String = "Writing settings to the device...") {
         guard let host = NSApp.keyWindow ?? NSApp.mainWindow else { return }
 
-        let label = NSTextField(labelWithString: "Writing settings to the device...")
+        label.stringValue = text
+        // Fixed width so a longer step name does not resize the sheet.
+        label.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        label.lineBreakMode = .byTruncatingTail
         bar.isIndeterminate = false
         bar.minValue = 0
         bar.maxValue = 1
@@ -10511,6 +10521,11 @@ private final class ConfigurationProgressSheet {
     }
 
     func update(_ fraction: Double) {
+        bar.doubleValue = fraction
+    }
+
+    func update(_ text: String, _ fraction: Double) {
+        label.stringValue = text
         bar.doubleValue = fraction
     }
 
@@ -11872,8 +11887,16 @@ struct DSPi_ConsoleApp: App {
                     FileMenuActions.importConfiguration()
                 }
 
+                Button("Restore Device from Backup...") {
+                    FileMenuActions.restoreDeviceFromBackup()
+                }
+
                 Button("Export Device Configuration...") {
                     FileMenuActions.exportConfiguration()
+                }
+
+                Button("Back Up Device...") {
+                    FileMenuActions.backUpDevice()
                 }
 
                 Divider()
