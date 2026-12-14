@@ -1256,11 +1256,11 @@ let CS_NOUN_WIFI_CONNECTED: Int     = 97   // bool, read-only
 let CS_NOUN_WIFI_ENABLE: Int        = 98   // bool
 let CS_NOUN_BT_ENABLE: Int          = 99   // bool
 let CS_NOUN_AIRPLAY_ENABLE: Int     = 100  // bool, AirPlay images only
-// Caps v26: the stream pages, all read-only.  BT_SIGNAL is an offset from the
-// controller's golden receive range, not dBm.  The AirPlay two need an AirPlay image.
+// Caps v26: the stream pages, all read-only.  BT_SIGNAL is dBm on the WIFI_RSSI
+// scale (-100 means no reading).  The AirPlay two need an AirPlay image.
 let CS_NOUN_BT_STREAM: Int          = 101  // text
 let CS_NOUN_BT_BITRATE: Int         = 102  // continuous kbit/s 0..1000 (CS_UNIT_KBPS)
-let CS_NOUN_BT_SIGNAL: Int          = 103  // continuous dB -60..+20
+let CS_NOUN_BT_SIGNAL: Int          = 103  // continuous dBm -100..-20 (CS_UNIT_DB), read-only
 let CS_NOUN_BT_BUFFER: Int          = 104  // continuous ms 1..500 (CS_UNIT_MS_LOG)
 let CS_NOUN_AIRPLAY_STREAM: Int     = 105  // text
 let CS_NOUN_AIRPLAY_BITRATE: Int    = 106  // continuous kbit/s 0..2000 (CS_UNIT_KBPS)

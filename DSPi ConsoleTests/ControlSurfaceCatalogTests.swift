@@ -223,7 +223,7 @@ final class ControlSurfaceCatalogTests: XCTestCase {
             CsNounDesc(kind: CS_KIND_BOOL, actions: storedBool),            // 100 AIRPLAY_ENABLE
             text,                                                           // 101 BT_STREAM
             meter(0, 1000, CS_UNIT_KBPS),                                   // 102 BT_BITRATE
-            meter(-60 * 256, 20 * 256, CS_UNIT_DB),                         // 103 BT_SIGNAL
+            meter(-100 * 256, -20 * 256, CS_UNIT_DB),                       // 103 BT_SIGNAL
             meter(1, 500, CS_UNIT_MS_LOG),                                  // 104 BT_BUFFER
             text,                                                           // 105 AIRPLAY_STREAM
             meter(0, 2000, CS_UNIT_KBPS),                                   // 106 AIRPLAY_BITRATE
