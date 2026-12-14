@@ -499,6 +499,21 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(csDefaultStep(CS_UNIT_MS_LOG), 1.0 / 12.0, accuracy: 0.0001)
     }
 
+    /// `CS_UNIT_KBPS` (7, caps v26) holds whole kbit/s like Hz but steps
+    /// linearly, so an indicator threshold of 320 kbps encodes as 320, not 320 * 256.
+    func testKbpsUnitEncoding() {
+        XCTAssertEqual(CS_UNIT_KBPS, 7)
+        XCTAssertFalse(csUnitIsFixedPoint(CS_UNIT_KBPS))
+        XCTAssertFalse(csUnitIsLog(CS_UNIT_KBPS))
+        XCTAssertEqual(csUnitSymbol(CS_UNIT_KBPS), "kbps")
+        XCTAssertEqual(csEncodeValue(320, unit: CS_UNIT_KBPS), 320)
+        XCTAssertEqual(csEncodeValue(2000, unit: CS_UNIT_KBPS), 2000)
+        XCTAssertEqual(csDecodeValue(1000, unit: CS_UNIT_KBPS), 1000, accuracy: 0.0001)
+        XCTAssertEqual(csEncodeStep(1.0, unit: CS_UNIT_KBPS), 256)     // 8.8 kbit/s
+        XCTAssertEqual(csDecodeStep(2560, unit: CS_UNIT_KBPS), 10, accuracy: 0.0001)
+        XCTAssertEqual(csDefaultStep(CS_UNIT_KBPS), 1.0, accuracy: 0.0001)
+    }
+
     /// A v4 caps header is byte-identical to v3 apart from the version and the
     /// grown noun count, so the v3 parser must read it unchanged (§11.4).
     func testCapsHeaderV4SameLayout() {

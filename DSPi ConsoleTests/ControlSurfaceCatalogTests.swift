@@ -205,6 +205,131 @@ final class ControlSurfaceCatalogTests: XCTestCase {
         XCTAssertTrue(CsCatalog.displayPageNouns(Self.v22).allSatisfy { $0 < CS_NOUN_BT_PLAY })
     }
 
+    // Caps v25/v26 rows as control_surfaces_nouns.c serves them, appended to the v24 capture.
+    static let storedBool = CS_ACT_BIT(CS_ACT_TOGGLE) | CS_ACT_BIT(CS_ACT_SET)
+        | CS_ACT_BIT(CS_ACT_FOLLOW) | CS_ACT_BIT(CS_ACT_IND_EQUALS)
+    static let contRO = CS_ACT_BIT(CS_ACT_IND_ABOVE) | CS_ACT_BIT(CS_ACT_IND_LEVEL)
+    static let text = CsNounDesc(kind: CS_KIND_TEXT, dflags: CS_NDF_DISPLAY)
+    static func meter(_ lo: Int16, _ hi: Int16, _ unit: UInt8) -> CsNounDesc {
+        CsNounDesc(kind: CS_KIND_CONTINUOUS, actions: contRO, minQ8: lo, maxQ8: hi, unit: unit)
+    }
+    static var v26Radio: [CsNounDesc] {
+        v24Radio + [
+            text, text,                                                     // 94 WIFI_STATUS, 95 WIFI_IP
+            meter(-100 * 256, -20 * 256, CS_UNIT_DB),                       // 96 WIFI_RSSI
+            CsNounDesc(kind: CS_KIND_BOOL, actions: CS_ACT_BIT(CS_ACT_IND_EQUALS)), // 97
+            CsNounDesc(kind: CS_KIND_BOOL, actions: storedBool),            // 98 WIFI_ENABLE
+            CsNounDesc(kind: CS_KIND_BOOL, actions: storedBool),            // 99 BT_ENABLE
+            CsNounDesc(kind: CS_KIND_BOOL, actions: storedBool),            // 100 AIRPLAY_ENABLE
+            text,                                                           // 101 BT_STREAM
+            meter(0, 1000, CS_UNIT_KBPS),                                   // 102 BT_BITRATE
+            meter(-60 * 256, 20 * 256, CS_UNIT_DB),                         // 103 BT_SIGNAL
+            meter(1, 500, CS_UNIT_MS_LOG),                                  // 104 BT_BUFFER
+            text,                                                           // 105 AIRPLAY_STREAM
+            meter(0, 2000, CS_UNIT_KBPS),                                   // 106 AIRPLAY_BITRATE
+        ]
+    }
+    static let airplay = [CS_NOUN_AIRPLAY_ENABLE, CS_NOUN_AIRPLAY_STREAM, CS_NOUN_AIRPLAY_BITRATE]
+    static let streamNouns = Array(CS_NOUN_BT_STREAM...CS_NOUN_AIRPLAY_BITRATE)
+    static let meters = [CS_NOUN_BT_BITRATE, CS_NOUN_BT_SIGNAL, CS_NOUN_BT_BUFFER, CS_NOUN_AIRPLAY_BITRATE]
+    /// A radio image built without AirPlay: those three rows read all zero.
+    static var v26NoAirPlay: [CsNounDesc] {
+        var d = v26Radio
+        for n in airplay { d[n].actions = 0; d[n].dflags = 0 }
+        return d
+    }
+    static var v26NoRadio: [CsNounDesc] {
+        var d = v26Radio
+        for n in CS_NOUN_BT_PLAY...CS_NOUN_AIRPLAY_BITRATE { d[n].actions = 0; d[n].dflags &= ~CS_NDF_DISPLAY }
+        return d
+    }
+    static var v25Radio: [CsNounDesc] { Array(v26Radio.prefix(CS_NOUN_AIRPLAY_ENABLE + 1)) }
+
+    func testV25V26NumberingMatchesFirmware() {
+        XCTAssertEqual(Array(CS_NOUN_WIFI_STATUS...CS_NOUN_AIRPLAY_ENABLE), Array(94...100))
+        XCTAssertEqual([CS_NOUN_WIFI_STATUS, CS_NOUN_WIFI_IP, CS_NOUN_WIFI_RSSI, CS_NOUN_WIFI_CONNECTED,
+                        CS_NOUN_WIFI_ENABLE, CS_NOUN_BT_ENABLE, CS_NOUN_AIRPLAY_ENABLE, CS_NOUN_BT_STREAM,
+                        CS_NOUN_BT_BITRATE, CS_NOUN_BT_SIGNAL, CS_NOUN_BT_BUFFER, CS_NOUN_AIRPLAY_STREAM,
+                        CS_NOUN_AIRPLAY_BITRATE], Array(94...106))
+        XCTAssertEqual(Self.v26Radio.count, 107)
+        XCTAssertEqual(Self.v25Radio.count, 101)
+    }
+
+    func testEveryNounThroughV26IsNamedAndGroupedOnce() {
+        for n in 0..<Self.v26Radio.count {
+            for indicator in [false, true] {
+                let name = CsCatalog.nounName(n, indicator: indicator)
+                XCTAssertFalse(name.hasPrefix("Parameter"), "noun \(n) has no name")
+                XCTAssertFalse(name.contains("\u{2014}"), "noun \(n) name has an em-dash")
+            }
+            let homes = CsCatalog.categories.filter { $0.nouns.contains(n) }.map(\.name)
+            XCTAssertEqual(homes.count, 1, "noun \(n) is in \(homes)")
+        }
+        let groups = CsCatalog.groups(of: Array(Self.v26Radio.indices))
+        XCTAssertFalse(groups.contains { $0.cat.name == "Other" })
+        XCTAssertEqual(CsCatalog.nounName(CS_NOUN_BT_STREAM, indicator: false), "Bluetooth Stream")
+        XCTAssertEqual(CsCatalog.nounName(CS_NOUN_BT_BITRATE, indicator: false), "Bluetooth Bitrate")
+        XCTAssertEqual(CsCatalog.nounName(CS_NOUN_BT_SIGNAL, indicator: true), "Bluetooth Signal")
+        XCTAssertEqual(CsCatalog.nounName(CS_NOUN_BT_BUFFER, indicator: false), "Bluetooth Buffer")
+        XCTAssertEqual(CsCatalog.nounName(CS_NOUN_AIRPLAY_STREAM, indicator: false), "AirPlay Stream")
+        XCTAssertEqual(CsCatalog.nounName(CS_NOUN_AIRPLAY_BITRATE, indicator: false), "AirPlay Bitrate")
+        let bt = groups.first { $0.cat.name == "Bluetooth" }
+        XCTAssertEqual(bt?.cat.enableNoun, CS_NOUN_BT_ENABLE)
+        XCTAssertTrue(Set(bt?.nouns ?? []).isSuperset(of: CS_NOUN_BT_STREAM...CS_NOUN_BT_BUFFER))
+        XCTAssertEqual(groups.first { $0.cat.name == "AirPlay" }?.nouns, Self.airplay)
+    }
+
+    func testStreamPagesOfferedOnV26RadioWithBarsOnTheMetersOnly() {
+        let d = Self.v26Radio
+        let pages = Set(CsCatalog.displayPageNouns(d))
+        XCTAssertTrue(pages.isSuperset(of: Self.streamNouns))
+        XCTAssertTrue(pages.isSuperset(of: CS_NOUN_WIFI_STATUS...CS_NOUN_AIRPLAY_ENABLE))
+        for n in Self.meters + [CS_NOUN_WIFI_RSSI] {
+            XCTAssertTrue(CsCatalog.barAllowed(n, d, barSupported: true), "noun \(n)")
+        }
+        for n in [CS_NOUN_BT_STREAM, CS_NOUN_AIRPLAY_STREAM, CS_NOUN_WIFI_STATUS, CS_NOUN_WIFI_IP,
+                  CS_NOUN_WIFI_CONNECTED, CS_NOUN_BT_ENABLE] {
+            XCTAssertFalse(CsCatalog.barAllowed(n, d, barSupported: true), "noun \(n)")
+        }
+        XCTAssertFalse(CsCatalog.barAllowed(CS_NOUN_BT_BITRATE, d, barSupported: false))
+    }
+
+    /// The meters are read-only: indicators may watch them, nothing may drive them.
+    func testStreamNounsReachOnlyIndicatorPickers() {
+        let d = Self.v26Radio
+        let types = Self.caps.types
+        for t in [CS_TYPE_BUTTON, CS_TYPE_SWITCH, CS_TYPE_POT, CS_TYPE_ENCODER] {
+            let offered = Set(CsCatalog.bindableNouns(d, actions: types[t].actions))
+            XCTAssertTrue(offered.isDisjoint(with: Self.streamNouns), "type \(t)")
+        }
+        let macro = CS_MACRO_STEP_ACTIONS.reduce(UInt16(0)) { $0 | CS_ACT_BIT($1) }
+        XCTAssertTrue(Set(CsCatalog.bindableNouns(d, actions: macro)).isDisjoint(with: Self.streamNouns))
+        let pwm = Set(CsCatalog.bindableNouns(d, actions: types[CS_TYPE_LED_PWM].actions))
+        XCTAssertTrue(pwm.isSuperset(of: Self.meters))
+        for mask in Self.pickerMasks {
+            let offered = Set(CsCatalog.bindableNouns(d, actions: mask))
+            XCTAssertFalse(offered.contains(CS_NOUN_BT_STREAM))
+            XCTAssertFalse(offered.contains(CS_NOUN_AIRPLAY_STREAM))
+        }
+    }
+
+    /// A v25 device has no rows past 100, and a noun with no actions and no
+    /// display flag (no radio, no AirPlay) reaches no picker.
+    func testStreamNounsGatedByDeviceTable() {
+        func everything(_ d: [CsNounDesc]) -> Set<Int> {
+            var s = Set(CsCatalog.displayPageNouns(d))
+            for mask in Self.pickerMasks { s.formUnion(CsCatalog.bindableNouns(d, actions: mask)) }
+            return s
+        }
+        XCTAssertTrue(everything(Self.v25Radio).allSatisfy { $0 <= CS_NOUN_AIRPLAY_ENABLE })
+        XCTAssertTrue(everything(Self.v25Radio).contains(CS_NOUN_WIFI_STATUS))
+        let noAirPlay = everything(Self.v26NoAirPlay)
+        XCTAssertTrue(noAirPlay.isDisjoint(with: Self.airplay))
+        XCTAssertTrue(noAirPlay.isSuperset(of: CS_NOUN_BT_STREAM...CS_NOUN_BT_BUFFER))
+        XCTAssertTrue(everything(Self.v26NoRadio).isDisjoint(with: CS_NOUN_BT_PLAY...CS_NOUN_AIRPLAY_BITRATE))
+        XCTAssertTrue(everything(Self.v24Radio).allSatisfy { $0 < CS_NOUN_WIFI_STATUS })
+    }
+
     func testTransportTriggersNameTheirCommand() {
         XCTAssertEqual((CS_NOUN_BT_PLAY...CS_NOUN_BT_PLAY_PAUSE).compactMap(CsCatalog.btTransportCommand),
                        ["Play", "Pause", "Stop", "Next Track", "Previous Track", "Play/Pause"])

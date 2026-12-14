@@ -888,7 +888,8 @@ let PARAM_SRC_GPIO: UInt8              = 5
 // 0x04-0x07, nouns 68-69; see control_surfaces_aux_spec.md) and v19 the tube
 // preamp nouns 70-73.  v20 adds the output limiter nouns 74-78 and the
 // CS_UNIT_MS_LOG unit, v21 the PRESET_SAVE trigger noun 79, and v22 the
-// OUTPUT_LATENCY enum noun 80.  No caps header
+// OUTPUT_LATENCY enum noun 80.  v23-v26 add the radio nouns 81-106 and
+// CS_UNIT_KBPS.  No caps header
 // field is added after v9: the type table simply grows.
 
 // Target-group and macro commands (caps v9; groups+macros spec §3).  Same
@@ -1246,6 +1247,23 @@ let CS_NOUN_BT_PLAYING: Int         = 90   // bool, read-only
 let CS_NOUN_BT_PROGRESS: Int        = 91   // continuous percent 0..100, read-only
 let CS_NOUN_BT_NOW_PLAYING: Int     = 92   // text, two lines; its bar plots BT_PROGRESS
 let CS_NOUN_BT_TRACK: Int           = 93   // text, two lines
+// Caps v25: the radio page.  The enables are stored settings (no MOMENTARY);
+// BT_ENABLE and AIRPLAY_ENABLE can only be bound from USB.
+let CS_NOUN_WIFI_STATUS: Int        = 94   // text, two lines: network name over join state
+let CS_NOUN_WIFI_IP: Int            = 95   // text
+let CS_NOUN_WIFI_RSSI: Int          = 96   // continuous dBm -100..-20 (CS_UNIT_DB), read-only
+let CS_NOUN_WIFI_CONNECTED: Int     = 97   // bool, read-only
+let CS_NOUN_WIFI_ENABLE: Int        = 98   // bool
+let CS_NOUN_BT_ENABLE: Int          = 99   // bool
+let CS_NOUN_AIRPLAY_ENABLE: Int     = 100  // bool, AirPlay images only
+// Caps v26: the stream pages, all read-only.  BT_SIGNAL is an offset from the
+// controller's golden receive range, not dBm.  The AirPlay two need an AirPlay image.
+let CS_NOUN_BT_STREAM: Int          = 101  // text
+let CS_NOUN_BT_BITRATE: Int         = 102  // continuous kbit/s 0..1000 (CS_UNIT_KBPS)
+let CS_NOUN_BT_SIGNAL: Int          = 103  // continuous dB -60..+20
+let CS_NOUN_BT_BUFFER: Int          = 104  // continuous ms 1..500 (CS_UNIT_MS_LOG)
+let CS_NOUN_AIRPLAY_STREAM: Int     = 105  // text
+let CS_NOUN_AIRPLAY_BITRATE: Int    = 106  // continuous kbit/s 0..2000 (CS_UNIT_KBPS)
 /// `CS_NOUN_MACRO` live value while no macro is running (also
 /// `CsExtStatusPacket.macroRunning` when idle).
 let CS_MACRO_NONE: UInt8            = 0xFF
@@ -1302,6 +1320,7 @@ let CS_UNIT_Q: UInt8       = 3   // 8.8 Q (0.707 = 181), logarithmic stepping (s
 let CS_UNIT_PERCENT: UInt8 = 4   // 8.8 percent (1 % = 256), linear stepping
 let CS_UNIT_MS: UInt8      = 5   // 8.8 milliseconds (1 ms = 256), linear stepping; default step 0.1 ms
 let CS_UNIT_MS_LOG: UInt8  = 6   // plain integer ms, logarithmic stepping (step = 8.8 octaves); caps v20
+let CS_UNIT_KBPS: UInt8    = 7   // plain integer kbit/s, linear stepping (step = 8.8 kbit/s); caps v26
 
 /// The firmware's default step for a unit when `CsBinding.step` is 0 (spec
 /// §2.1): one unit for the linear units, 1/12 octave for the log units, and
@@ -1426,6 +1445,7 @@ func csUnitSymbol(_ unit: UInt8) -> String {
     case CS_UNIT_Q:       return "Q"
     case CS_UNIT_PERCENT: return "%"
     case CS_UNIT_MS, CS_UNIT_MS_LOG: return "ms"
+    case CS_UNIT_KBPS:    return "kbps"
     default:              return ""
     }
 }

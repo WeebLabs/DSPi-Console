@@ -62,11 +62,20 @@ enum CsCatalog {
                        nouns: [CS_NOUN_PRESET, CS_NOUN_PRESET_RELOAD, CS_NOUN_PRESET_SAVE, CS_NOUN_INPUT_SOURCE,
                                CS_NOUN_LG_SYNC, CS_NOUN_OUTPUT_LATENCY]),
         CsNounCategory(name: "Bluetooth",
-                       nouns: [CS_NOUN_BT_PLAY_PAUSE, CS_NOUN_BT_PLAY, CS_NOUN_BT_PAUSE, CS_NOUN_BT_STOP,
-                               CS_NOUN_BT_NEXT, CS_NOUN_BT_PREV, CS_NOUN_BT_PLAYING, CS_NOUN_BT_PROGRESS,
-                               CS_NOUN_BT_NOW_PLAYING, CS_NOUN_BT_TRACK, CS_NOUN_BT_TITLE,
-                               CS_NOUN_BT_ARTIST, CS_NOUN_BT_ALBUM],
-                       strip: ["Bluetooth"]),
+                       nouns: [CS_NOUN_BT_ENABLE, CS_NOUN_BT_PLAY_PAUSE, CS_NOUN_BT_PLAY, CS_NOUN_BT_PAUSE,
+                               CS_NOUN_BT_STOP, CS_NOUN_BT_NEXT, CS_NOUN_BT_PREV, CS_NOUN_BT_PLAYING,
+                               CS_NOUN_BT_PROGRESS, CS_NOUN_BT_NOW_PLAYING, CS_NOUN_BT_TRACK,
+                               CS_NOUN_BT_TITLE, CS_NOUN_BT_ARTIST, CS_NOUN_BT_ALBUM,
+                               CS_NOUN_BT_STREAM, CS_NOUN_BT_BITRATE, CS_NOUN_BT_SIGNAL,
+                               CS_NOUN_BT_BUFFER],
+                       strip: ["Bluetooth"], enableNoun: CS_NOUN_BT_ENABLE),
+        CsNounCategory(name: "AirPlay",
+                       nouns: [CS_NOUN_AIRPLAY_ENABLE, CS_NOUN_AIRPLAY_STREAM, CS_NOUN_AIRPLAY_BITRATE],
+                       strip: ["AirPlay"], enableNoun: CS_NOUN_AIRPLAY_ENABLE),
+        CsNounCategory(name: "Wi-Fi",
+                       nouns: [CS_NOUN_WIFI_ENABLE, CS_NOUN_WIFI_STATUS, CS_NOUN_WIFI_IP,
+                               CS_NOUN_WIFI_RSSI, CS_NOUN_WIFI_CONNECTED],
+                       strip: ["Wi-Fi"], enableNoun: CS_NOUN_WIFI_ENABLE),
         CsNounCategory(name: "Channels",
                        nouns: [CS_NOUN_PREAMP, CS_NOUN_OUTPUT_GAIN, CS_NOUN_OUTPUT_MUTE,
                                CS_NOUN_OUTPUT_ENABLE, CS_NOUN_OUTPUT_DELAY]),
@@ -214,6 +223,20 @@ enum CsCatalog {
         case CS_NOUN_BT_PROGRESS:        return "Bluetooth Track Progress"
         case CS_NOUN_BT_NOW_PLAYING:     return "Bluetooth Now Playing"
         case CS_NOUN_BT_TRACK:           return "Bluetooth Track"
+        // The enables carry the family name, like Loudness; submenus show "Enable/Disable".
+        case CS_NOUN_WIFI_ENABLE:        return "Wi-Fi"
+        case CS_NOUN_BT_ENABLE:          return "Bluetooth"
+        case CS_NOUN_AIRPLAY_ENABLE:     return "AirPlay"
+        case CS_NOUN_WIFI_STATUS:        return "Wi-Fi Status"
+        case CS_NOUN_WIFI_IP:            return "Wi-Fi IP Address"
+        case CS_NOUN_WIFI_RSSI:          return "Wi-Fi Signal"
+        case CS_NOUN_WIFI_CONNECTED:     return "Wi-Fi Connected"
+        case CS_NOUN_BT_STREAM:          return "Bluetooth Stream"
+        case CS_NOUN_BT_BITRATE:         return "Bluetooth Bitrate"
+        case CS_NOUN_BT_SIGNAL:          return "Bluetooth Signal"
+        case CS_NOUN_BT_BUFFER:          return "Bluetooth Buffer"
+        case CS_NOUN_AIRPLAY_STREAM:     return "AirPlay Stream"
+        case CS_NOUN_AIRPLAY_BITRATE:    return "AirPlay Bitrate"
         default:                         return "Parameter \(noun)"
         }
     }

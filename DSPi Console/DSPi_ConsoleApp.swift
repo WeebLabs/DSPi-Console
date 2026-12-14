@@ -7822,6 +7822,7 @@ struct ControlSurfacesSettingsTab: View {
         case CS_NOUN_USB_STREAMING, CS_NOUN_ADAT_ACTIVE, CS_NOUN_SIGGEN: return on ? "Active" : "Idle"
         case CS_NOUN_LG_PRESENT:  return on ? "Present" : "Absent"
         case CS_NOUN_BT_PLAYING:  return on ? "Playing" : "Not playing"
+        case CS_NOUN_WIFI_CONNECTED: return on ? "Connected" : "Offline"
         default:                  return on ? "On" : "Off"
         }
     }
@@ -7966,6 +7967,7 @@ struct ControlSurfacesSettingsTab: View {
         case CS_UNIT_DB:      return String(format: "%.1f dB", v)
         case CS_UNIT_MS:      return String(format: "%.2f ms", v)
         case CS_UNIT_MS_LOG:  return String(format: "%.0f ms", v)
+        case CS_UNIT_KBPS:    return String(format: "%.0f kbps", v)
         default:              return String(format: "%.0f", v)
         }
     }
@@ -7973,7 +7975,7 @@ struct ControlSurfacesSettingsTab: View {
     /// Scroll-wheel / field increment appropriate to a unit.
     private func unitScrollStep(_ unit: UInt8) -> Float {
         switch unit {
-        case CS_UNIT_HZ, CS_UNIT_MS_LOG: return 10
+        case CS_UNIT_HZ, CS_UNIT_MS_LOG, CS_UNIT_KBPS: return 10
         case CS_UNIT_Q:       return 0.1
         case CS_UNIT_PERCENT: return 1
         case CS_UNIT_MS:      return 0.1
@@ -7984,7 +7986,7 @@ struct ControlSurfacesSettingsTab: View {
     /// Field decimal places appropriate to a unit (Hz/percent whole, Q/ms fine).
     private func unitDecimals(_ unit: UInt8) -> Int {
         switch unit {
-        case CS_UNIT_HZ, CS_UNIT_PERCENT, CS_UNIT_MS_LOG: return 0
+        case CS_UNIT_HZ, CS_UNIT_PERCENT, CS_UNIT_MS_LOG, CS_UNIT_KBPS: return 0
         case CS_UNIT_Q, CS_UNIT_MS:       return 2
         default:                          return 1   // dB
         }
