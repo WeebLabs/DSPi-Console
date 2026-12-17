@@ -2117,12 +2117,15 @@ extension DSPViewModel {
         let list = transport.getData(VC.RADIO.WL_SOURCES, length: WirelessSwitches.replyLength)
             .flatMap(WirelessSources.init(reply:))
         let bt = list?.row(WirelessSources.bluetooth), ap = list?.row(WirelessSources.airplay)
+        let vban = list?.row(WirelessSources.vban)
         DispatchQueue.main.async {
             guard self.transport.generation == generation else { return }
             self.bluetoothInputSupported = bt?.isBuilt == true && bt?.caps.contains(.input) == true
             self.bluetoothInputEnabled = bt?.enabled == true
             self.airplayInputSupported = ap?.isBuilt == true && ap?.caps.contains(.input) == true
             self.airplayInputEnabled = ap?.enabled == true
+            self.vbanInputSupported = vban?.isBuilt == true && vban?.caps.contains(.input) == true
+            self.vbanInputEnabled = vban?.enabled == true
         }
     }
 
@@ -2347,7 +2350,7 @@ extension DSPViewModel {
         // block is off; the refusal notice resyncs the picker.  No follow-up
         // fetch: the firmware notifies input_config.input_source once the
         // deferred switch completes (applyNotifiedParamChange).
-        guard source == INPUT_SOURCE_BLUETOOTH || source == INPUT_SOURCE_AIRPLAY else {
+        guard DSPViewModel.wirelessInputSources.contains(source) else {
             transport.send(VC.INPUT.SOURCE, data: byte)
             return
         }
@@ -2355,8 +2358,7 @@ extension DSPViewModel {
             DeviceRefusal.notice.post(VendorRefusal(command: VC.INPUT.SOURCE, value: 0, status: status))
             guard status == .vcState else { return }
             // Switched off since the picker offered it (another console, a reset).
-            DeviceRefusal.notice.show(source == INPUT_SOURCE_AIRPLAY ? DSPViewModel.airplaySourceOffMessage
-                                        : DSPViewModel.bluetoothSourceOffMessage, lines: 2)
+            DeviceRefusal.notice.show(DSPViewModel.sourceOffMessage(source), lines: 2)
             DispatchQueue.global(qos: .userInitiated).async { self?.fetchWirelessInputConfig() }
         }
     }

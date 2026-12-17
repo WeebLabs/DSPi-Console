@@ -40,6 +40,11 @@ private final class SnapshotRadio: DeviceTransport {
     /// VBAN and Opus over RTP rows; nil reads not built.  `opus` non-nil adds the fourth row.
     var vban: UInt8?
     var opus: UInt8?
+    var vbanLive: UInt8 = 0
+    var vbanIsSource = false
+    /// RADIO.VBAN_NAME in effect; answered only while the VBAN row is built.
+    var vbanName = ""
+    var vbanNameSets: [[UInt8]] = []
     /// Every WL_SOURCES SET taken, in order.
     var sourceSets: [[UInt8]] = []
     /// A row SET stays queued for this many WL_SOURCES reads before it is stored.
@@ -128,10 +133,13 @@ private final class SnapshotRadio: DeviceTransport {
             var rows = [Row(inEffect: btQueued ?? btConfig, stored: btConfig, caps: btCaps, live: btLive,
                             queued: btQueued != nil),
                         airplay.map { Row(inEffect: $0, caps: airplayCaps, live: airplayLive) } ?? Row(caps: 0),
-                        vban.map { Row(inEffect: $0, caps: 0x0B) } ?? Row(caps: 0)]
+                        vban.map { Row(inEffect: $0, caps: 0x0B, live: vbanLive) } ?? Row(caps: 0)]
             if let opus { rows.append(Row(inEffect: opus, caps: 0x0B)) }
             let reply = WLSourcesFixture.reply(rows: rows)
             for (i, b) in reply.prefix(out.count).enumerated() { out[i] = b }
+        case VC.RADIO.VBAN_NAME.id:
+            guard vban != nil else { return .failure(.vcUnknown) }
+            for (i, b) in vbanName.utf8.prefix(16).enumerated() { out[2 + i] = b; out[18 + i] = b }
         case VC.RADIO.WIFI_COUNTRY.id:
             out[2..<4] = country[0..<2]; out[4] = countryRefused ? 1 : 0
         case VC.RADIO.BT_AUDIO_STATUS.id:
@@ -158,6 +166,10 @@ private final class SnapshotRadio: DeviceTransport {
         case VC.RADIO.CTRL_CONFIG.id: ctrlBits = b[0]
         case VC.RADIO.WL_SOURCES.id:
             if let st = setSource(b) { lock.unlock(); completion(st); return }
+        case VC.RADIO.VBAN_NAME.id:
+            guard vban != nil else { lock.unlock(); completion(.vcUnknown); return }
+            vbanNameSets.append(b)
+            vbanName = String(decoding: b.prefix { $0 != 0 }, as: UTF8.self)
         case VC.RADIO.WIFI_FORGET.id:
             if !forgetScript.isEmpty {
                 let st = forgetScript.removeFirst()
@@ -193,6 +205,7 @@ private final class SnapshotRadio: DeviceTransport {
         case 2:
             guard vban != nil else { return .vcUnsupported }
             guard b[1] & ~0x09 == 0 else { return .vcValue }
+            if vbanIsSource && b[1] & 0x01 == 0 { return .vcState }
             vban = b[1]
         default: return .vcValue
         }
@@ -975,6 +988,118 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         XCTAssertTrue(radio.sourceSets.isEmpty)
         renderWiFi(s, "read_only", readOnly: true)
+    }
+
+    // MARK: VBAN
+
+    /// AirPlay advertised beside VBAN in every VBAN shot, as an AirPlay image would show them.
+    private func vbanRadio(_ settings: UInt8?, live: UInt8 = 0, name: String = "Bench1") {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x09
+        radio.airplayLive = 0x02
+        radio.vban = settings
+        radio.vbanLive = live
+        radio.vbanName = name
+    }
+
+    private func vbanSwitches() -> WirelessSwitches {
+        let s = wifiSwitches()
+        if radio.vban != nil { spin(until: { s.vbanName != nil }) }
+        return s
+    }
+
+    func testVbanBuiltAndOff() {
+        vbanRadio(0x08)
+        let s = vbanSwitches()
+        let v = s.wifiInputs(inputSource: INPUT_SOURCE_USB).item(WirelessSources.vban)!
+        XCTAssertTrue(v.isAvailable)
+        XCTAssertFalse(v.showsStreamName)
+        renderWiFi(s, "vban_off")
+    }
+
+    func testVbanOnAndListening() {
+        vbanRadio(0x09, live: 0x02)
+        let s = vbanSwitches()
+        let v = s.wifiInputs(inputSource: INPUT_SOURCE_USB).item(WirelessSources.vban)!
+        XCTAssertEqual(v.status?.word, "Listening")
+        XCTAssertEqual(v.streamName, "Bench1")
+        renderWiFi(s, "vban_on_idle", height: 600)
+    }
+
+    func testVbanPlayingAsTheInput() {
+        vbanRadio(0x09, live: 0x0F)
+        radio.vbanIsSource = true
+        let s = vbanSwitches()
+        let v = s.wifiInputs(inputSource: INPUT_SOURCE_VBAN).item(WirelessSources.vban)!
+        XCTAssertEqual(v.status?.word, "Playing")
+        XCTAssertTrue(v.locked)
+        renderWiFi(s, "vban_playing", inputSource: INPUT_SOURCE_VBAN, height: 600)
+    }
+
+    func testVbanEmptyNameWithAutoSwitch() {
+        vbanRadio(0x09, live: 0x02, name: "")
+        let s = vbanSwitches()
+        XCTAssertTrue(s.wifiInputs(inputSource: INPUT_SOURCE_USB).item(WirelessSources.vban)!.streamNameMissing)
+        renderWiFi(s, "vban_name_empty_auto_switch", height: 600)
+    }
+
+    func testVbanGreyedOnOlderFirmware() {
+        vbanRadio(nil)
+        let s = vbanSwitches()
+        XCTAssertNil(s.vbanName, "the name is never read where the row is not built")
+        XCTAssertEqual(s.wifiInputs(inputSource: nil).item(WirelessSources.vban)?.availability.note, "Not in this firmware")
+        renderWiFi(s, "vban_not_in_firmware")
+    }
+
+    func testVbanNameWrite() {
+        vbanRadio(0x09, live: 0x02, name: "")
+        let s = vbanSwitches()
+        var done = false
+        s.writeVbanName("Bench 2ü") { done = true }
+        XCTAssertEqual(s.wifiInputs(inputSource: nil).item(WirelessSources.vban)?.streamName, "Bench 2", "shows at once")
+        spin(until: { done })
+        XCTAssertEqual(radio.vbanNameSets, [Array("Bench 2".utf8)])
+        spin(until: { s.vbanNamePending.name == nil })
+        XCTAssertEqual(s.vbanName?.inEffect, "Bench 2")
+        s.writeVbanName("")
+        spin(until: { radio.vbanNameSets.count == 2 })
+        XCTAssertEqual(radio.vbanNameSets.last, [0], "clearing sends one NUL")
+        s.writeVbanName("")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(radio.vbanNameSets.count, 2, "an unchanged name is not written")
+    }
+
+    /// A typed name is a Settings draft like the board name: the orange dot, the shared save bar, no write yet.
+    func testVbanNameEditedWaitsForTheSaveBar() {
+        vbanRadio(0x09, live: 0x02)
+        let s = vbanSwitches()
+        let coordinator = SettingsSaveCoordinator.shared
+        let vm = AppState.shared.viewModel
+        let wasConnected = vm.isDeviceConnected
+        defer { coordinator.vbanNameEdit = nil; vm.isDeviceConnected = wasConnected }
+        let binding = coordinator.vbanNameBinding(stored: "Bench1")
+        binding.wrappedValue = "Bench2"
+        XCTAssertEqual(coordinator.vbanNameEdit, "Bench2")
+        binding.wrappedValue = "Bench1"
+        XCTAssertNil(coordinator.vbanNameEdit, "typing the stored name back is no edit")
+        binding.wrappedValue = "Desk mixer"
+        vm.isDeviceConnected = true   // the bar's Save as a connected board shows it
+        DarkSnapshot.write(Form { WiFiInputsSection(switches: s, readOnly: false, locked: false, inputSource: nil) }
+                               .formStyle(.grouped)
+                               .safeAreaInset(edge: .bottom, spacing: 0) { SettingsSaveBar() },
+                           name: "wifi_inputs_vban_name_edited", size: CGSize(width: pane.width, height: 680))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(radio.vbanNameSets.isEmpty, "nothing is written until Save")
+    }
+
+    func testVbanNameReadOnlyOffUSB() {
+        vbanRadio(0x09, live: 0x02)
+        let s = wifiSwitches(usb: false)
+        spin(until: { s.vbanName != nil })
+        s.writeVbanName("Other")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(radio.vbanNameSets.isEmpty)
+        renderWiFi(s, "vban_read_only", readOnly: true, height: 620)
     }
 
     // MARK: Firmware before the source list

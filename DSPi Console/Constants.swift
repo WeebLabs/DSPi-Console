@@ -752,6 +752,9 @@ let INPUT_SOURCE_BLUETOOTH: Int = 7
 // AirPlay, RP2350 images built with it only; selectable only while its RADIO.WL_SOURCES
 // row is on.  Past INPUT_SOURCE_NAME_SLOTS, so the firmware has no name for it.
 let INPUT_SOURCE_AIRPLAY: Int = 8
+// VBAN, in the same images as AirPlay and gated the same way (its row is RADIO.WL_SOURCES 2).
+// No name slot either.
+let INPUT_SOURCE_VBAN: Int = 9
 
 // S/PDIF input inventory: input 1 is always present; inputs 2/3/4 are optional
 // and disabled by default.  Default RX GPIOs are 5 / 20 / 21 / 22.  This is the

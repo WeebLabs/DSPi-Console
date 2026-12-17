@@ -101,6 +101,7 @@ struct SpdifRxStatus {
         case INPUT_SOURCE_ADAT:   return "ADAT"
         case INPUT_SOURCE_BLUETOOTH: return "Bluetooth"
         case INPUT_SOURCE_AIRPLAY: return "AirPlay"
+        case INPUT_SOURCE_VBAN: return "VBAN"
         default: return "USB"
         }
     }
@@ -298,6 +299,7 @@ class StatsViewModel: ObservableObject {
     /// Wireless input health, read only while that source is the input; nil hides its section.
     @Published var bluetoothStats: BluetoothStreamStats? = nil
     @Published var airplayStats: AirPlayStreamStats? = nil
+    @Published var vbanStats: VbanStreamStats? = nil
     /// INPUT.SPDIF_RX_STATUS byte 1 from the last poll; fetch queue only.
     private var polledInputSource = -1
 
@@ -448,6 +450,7 @@ class StatsViewModel: ObservableObject {
         guard let transport = transport, isConnected else { return }
         var bt: BluetoothStreamStats? = nil
         var ap: AirPlayStreamStats? = nil
+        var vban: VbanStreamStats? = nil
         if polledInputSource == INPUT_SOURCE_BLUETOOTH {
             let read = transport.poll(VC.RADIO.BT_AUDIO_STATUS, length: BluetoothStreamStats.audioLength)
             if case .failure(let s) = read, s.isPollLoss { return }
@@ -460,10 +463,24 @@ class StatsViewModel: ObservableObject {
             let stream = transport.pollData(VC.RADIO.AIRPLAY_STREAM, length: AirPlayStreamStats.streamLength)
             let wifi = transport.pollData(VC.RADIO.WIFI_STATUS, length: RadioReplies.wifiStatusLength)
             ap = (try? read.get()).flatMap { AirPlayStreamStats.fromData(status: $0, stream: stream, wifi: wifi) }
+        } else if polledInputSource == INPUT_SOURCE_VBAN {
+            let read = transport.poll(VC.RADIO.VBAN_STATUS, length: VbanStreamStats.statusLength)
+            if case .failure(let s) = read, s.isPollLoss { return }
+            let wifi = transport.pollData(VC.RADIO.WIFI_STATUS, length: RadioReplies.wifiStatusLength)
+            vban = (try? read.get()).flatMap { VbanStreamStats.fromData(status: $0, wifi: wifi) }
         }
         DispatchQueue.main.async {
             if self.bluetoothStats != bt { self.bluetoothStats = bt }
             if self.airplayStats != ap { self.airplayStats = ap }
+            if self.vbanStats != vban { self.vbanStats = vban }
+        }
+    }
+
+    /// RADIO.VBAN_STATUS SET 1; the firmware clears only while VBAN is the input.
+    func clearVbanCounters() {
+        guard isConnected else { return }
+        fetchQueue.async { [weak self] in
+            self?.transport?.send(VC.RADIO.VBAN_STATUS, data: Data([1]))
         }
     }
 
@@ -804,7 +821,7 @@ struct StatsView: View {
     private var hasInterfaceSections: Bool {
         vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported || showI2sSlave || hasWireless
     }
-    private var hasWireless: Bool { vm.bluetoothStats != nil || vm.airplayStats != nil }
+    private var hasWireless: Bool { vm.bluetoothStats != nil || vm.airplayStats != nil || vm.vbanStats != nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -867,6 +884,10 @@ struct StatsView: View {
                                 if vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported || showI2sSlave { Divider() }
                                 airplaySection(ap)
                             }
+                            if let vban = vm.vbanStats {
+                                if vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported || showI2sSlave { Divider() }
+                                VbanStatsSection(stats: vban, onClear: { vm.clearVbanCounters() })
+                            }
                         }
                         .toolColumn()
                     }
@@ -885,27 +906,11 @@ struct StatsView: View {
     }
 
     private func sectionLabel(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 10, weight: .bold))
-            .foregroundColor(.secondary)
+        StatsSectionLabel(title: title)
     }
 
-    /// A row whose value carries a coloured state dot.
     private func stateRow(_ title: String, color: Color, value: String) -> some View {
-        HStack {
-            Text(title)
-                .font(.system(size: 11, weight: .medium))
-            Spacer()
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(color)
-                    .frame(width: 6, height: 6)
-                Text(value)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-            }
-        }
-        .padding(.vertical, 1)
+        StatsStateRow(title: title, color: color, value: value)
     }
 
     // MARK: - Device
@@ -1384,6 +1389,40 @@ struct BufferFillRow: View {
 }
 
 // MARK: - System Info Row
+struct StatsSectionLabel: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 10, weight: .bold))
+            .foregroundColor(.secondary)
+    }
+}
+
+/// A row whose value carries a coloured state dot.
+struct StatsStateRow: View {
+    let title: String
+    let color: Color
+    let value: String
+
+    var body: some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+            Spacer()
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(color)
+                    .frame(width: 6, height: 6)
+                Text(value)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.vertical, 1)
+    }
+}
+
 struct SystemInfoRow: View {
     let title: String
     let value: String

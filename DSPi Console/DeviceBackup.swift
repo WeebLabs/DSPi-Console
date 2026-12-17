@@ -239,6 +239,8 @@ struct DeviceBackup: Codable {
         var bluetoothConfig: Int?
         /// Every built RADIO.WL_SOURCES row's settings; preferred over `bluetoothConfig` when present.
         var sources: [SourceSettings]?
+        /// RADIO.VBAN_NAME, the stream VBAN's auto switch takes; empty is no name.  Absent before VBAN.
+        var vbanStreamName: String?
 
         struct SourceSettings: Codable, Equatable {
             var source: Int
@@ -252,6 +254,7 @@ struct DeviceBackup: Codable {
             bluetoothConfig = c.lenient(.bluetoothConfig, nil)
             let list = c.lenient(.sources, LossyArray<SourceSettings>()).elements
             sources = list.isEmpty ? nil : list
+            vbanStreamName = c.lenient(.vbanStreamName, nil)
         }
 
         /// What a restore writes, per source.  A file from before the source list

@@ -81,7 +81,7 @@ class AppState: ObservableObject {
     lazy var wirelessSwitches: WirelessSwitches = {
         let switches = WirelessSwitches(transport: transport, canWrite: WirelessSettingsTab.isLocalUSB)
         switches.follow(wifiAdoption)
-        // The source picker offers Bluetooth and AirPlay only while their stored switches are on.
+        // The source picker offers Bluetooth, AirPlay and VBAN only while their stored switches are on.
         bluetoothSourceSync = switches.$bluetooth.compactMap { $0?.sink }
             .sink { [weak self] on in
                 guard let vm = self?.viewModel, vm.bluetoothInputEnabled != on else { return }
@@ -95,10 +95,18 @@ class AppState: ObservableObject {
                 vm.airplayInputEnabled = on
                 DispatchQueue.global(qos: .userInitiated).async { vm.fetchInputSources() }
             }
+        vbanSourceSync = switches.$sources.compactMap { $0?.row(WirelessSources.vban).map(\.enabled) }
+            .removeDuplicates()
+            .sink { [weak self] on in
+                guard let vm = self?.viewModel, vm.vbanInputEnabled != on else { return }
+                vm.vbanInputEnabled = on
+                DispatchQueue.global(qos: .userInitiated).async { vm.fetchInputSources() }
+            }
         return switches
     }()
     private var bluetoothSourceSync: AnyCancellable?
     private var airplaySourceSync: AnyCancellable?
+    private var vbanSourceSync: AnyCancellable?
 
     /// The path to the selected device, for the status row and for disabling
     /// wired-only controls.  Fed by the transports.
@@ -1301,6 +1309,9 @@ final class SettingsSaveCoordinator: ObservableObject {
     @Published var sourceNameEdits: [Int: String] = [:]
     /// Edited board name; nil shows the stored one.
     @Published var deviceNameEdit: String?
+    /// Edited VBAN stream name (Settings > Inputs); nil shows the stored one.  Written by
+    /// WirelessSwitches, which holds the stored name, so this keeps only the text.
+    @Published var vbanNameEdit: String?
 
     /// Serial of the device the pending state belongs to. When the selection
     /// moves to a *different* device, pending edits are discarded - the draft
@@ -1358,6 +1369,7 @@ final class SettingsSaveCoordinator: ObservableObject {
         outputConfigDirty = false
         sourceNameEdits = [:]
         deviceNameEdit = nil
+        vbanNameEdit = nil
         globalDraft = GlobalSettingsDraft.from(vm)
         outputBaseline = SettingsSaveCoordinator.snapshot(vm)
     }
@@ -1416,8 +1428,25 @@ final class SettingsSaveCoordinator: ObservableObject {
         return trimmed == vm.deviceName ? nil : trimmed
     }
     var deviceNameDirty: Bool { vm.deviceNameSupported && pendingDeviceName != nil }
+    /// The edited VBAN stream name when it differs from the name the device reports.
+    var pendingVbanName: String? {
+        guard let edit = vbanNameEdit, let stored = AppState.shared.wirelessSwitches.vbanName else { return nil }
+        return edit == (AppState.shared.wirelessSwitches.vbanNamePending.name ?? stored.inEffect) ? nil : edit
+    }
+    var vbanNameDirty: Bool { pendingVbanName != nil }
     var hasPendingChanges: Bool {
-        globalDirty || outputDirty || csDirty || sourceNamesDirty || deviceNameDirty
+        globalDirty || outputDirty || csDirty || sourceNamesDirty || deviceNameDirty || vbanNameDirty
+    }
+
+    /// Binding for the VBAN stream name field, with the same draft rules as the names above.
+    func vbanNameBinding(stored: String) -> Binding<String> {
+        Binding(
+            get: { self.vbanNameEdit ?? stored },
+            set: { new in
+                let clean = VbanStreamName.sanitize(new)
+                self.vbanNameEdit = clean == stored ? nil : clean
+            }
+        )
     }
 
     // MARK: Control Surfaces operation gate
@@ -1505,6 +1534,14 @@ final class SettingsSaveCoordinator: ObservableObject {
         let sentEdits = sourceNameEdits
         let boardName = deviceNameDirty ? pendingDeviceName : nil
         let sentBoardEdit = deviceNameEdit
+        if let vbanName = pendingVbanName {
+            // Its own radio queue write; a refusal keeps the edit and shows under the field.
+            AppState.shared.wirelessSwitches.writeVbanName(vbanName) {
+                if AppState.shared.wirelessSwitches.vbanNameError == nil, self.vbanNameEdit == vbanName {
+                    self.vbanNameEdit = nil
+                }
+            }
+        }
         guard doGlobal || doOutput || doCs || !names.isEmpty || boardName != nil else { return }
         if doCs { beginCsOperation() }
         let pending = globalDraft
@@ -1573,6 +1610,7 @@ final class SettingsSaveCoordinator: ObservableObject {
     func revert() {
         sourceNameEdits = [:]
         deviceNameEdit = nil
+        vbanNameEdit = nil
         if globalDirty {
             globalUserEdited = false
             globalDraft = GlobalSettingsDraft.from(vm)
@@ -1678,14 +1716,14 @@ final class SettingsSaveCoordinator: ObservableObject {
 /// are pending changes (global draft, live output-config edits, and/or the
 /// Control Surfaces live preview, none yet flashed). One Save / one Revert acts
 /// on whatever is pending, so pages never stack bars of their own.
-private struct SettingsSaveBar: View {
+struct SettingsSaveBar: View {
     @ObservedObject var coordinator = SettingsSaveCoordinator.shared
     @ObservedObject var vm = AppState.shared.viewModel
 
     /// True when the only pending change is the Control Surfaces live preview.
     private var csOnly: Bool {
         coordinator.csDirty && !coordinator.globalDirty && !coordinator.outputDirty
-            && !coordinator.sourceNamesDirty && !coordinator.deviceNameDirty
+            && !coordinator.sourceNamesDirty && !coordinator.deviceNameDirty && !coordinator.vbanNameDirty
     }
 
     /// Control Surfaces changes are already live, so say so when that is all
@@ -8045,12 +8083,14 @@ struct ControlSurfacesSettingsTab: View {
 
 // MARK: - Hardware Settings Tab
 
-/// The filled name field shared by the source-name and board-name rows, with
-/// the orange not-saved dot to its left and a clear button inside.
-private struct DraftNameField: View {
+/// The filled name field shared by the source-name, board-name and VBAN stream name rows,
+/// with the orange not-saved dot to its left and a clear button inside.
+struct DraftNameField: View {
     let name: Binding<String>
     let edited: Bool
     let clearHelp: String
+    var width: CGFloat = 190
+    var sanitize: (String) -> String = DSPViewModel.sanitizeInputSourceName
     @FocusState private var focused: Bool
     /// The field's own text.  A focused NSTextField ignores a binding that
     /// rewrites what was typed, so the filtering has to write back here.
@@ -8081,7 +8121,7 @@ private struct DraftNameField: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .frame(width: 190)
+            .frame(width: width)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color.primary.opacity(focused ? 0.09 : 0.05))
@@ -8094,7 +8134,7 @@ private struct DraftNameField: View {
         }
         .onAppear { text = name.wrappedValue }
         .onChange(of: text) { _, typed in
-            let clean = DSPViewModel.sanitizeInputSourceName(typed)
+            let clean = sanitize(typed)
             if clean != typed { text = clean; return }
             if clean != name.wrappedValue { name.wrappedValue = clean }
         }
@@ -8693,7 +8733,7 @@ struct HardwareSettingsTab: View {
         }
         // The playout status reads differently once Bluetooth is or stops being the source.
         .onChange(of: vm.inputSource) { old, new in
-            let wireless = [INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY]
+            let wireless = DSPViewModel.wirelessInputSources
             guard bluetoothDevice != nil, wireless.contains(old) || wireless.contains(new) else { return }
             AppState.shared.wirelessSwitches.refresh()
         }

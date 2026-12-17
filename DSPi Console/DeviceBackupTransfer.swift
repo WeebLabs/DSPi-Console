@@ -117,6 +117,10 @@ enum DeviceBackupCapture {
                 ? transport.getData(VC.RADIO.WL_SOURCES, length: WirelessSwitches.replyLength)
                     .flatMap(WirelessSources.init(reply:))
                 : nil
+            let vbanName = sources?.row(WirelessSources.vban)?.isBuilt == true
+                && transport.implements(VC.RADIO.VBAN_NAME, set: false) != false
+                ? transport.getData(VC.RADIO.VBAN_NAME, length: VbanStreamName.replyLength).flatMap(VbanStreamName.init(reply:))
+                : nil
             let savedMaster = transport.getData(VC.ROUTE.MASTER_VOLUME_SAVED, length: 4)
                 .flatMap { $0.count >= 4 ? $0.withUnsafeBytes { $0.loadUnaligned(as: Float.self) } : nil }
             vm.fetchAllParams()
@@ -126,7 +130,8 @@ enum DeviceBackupCapture {
                 return
             }
 
-            var backup = DeviceStateCapture.onMain(vm: vm, sources: sources, savedMasterVolume: savedMaster)
+            var backup = DeviceStateCapture.onMain(vm: vm, sources: sources, vbanName: vbanName,
+                                                   savedMasterVolume: savedMaster)
             let active = backup.device.activeSlot ?? 0
             let slots = (0..<DeviceRestorePlanner.presetSlotCount).filter { occupied & UInt16(1 << $0) != 0 }
 
@@ -199,23 +204,24 @@ private enum DeviceStepsCapture {
 enum DeviceStateCapture {
     /// Everything outside the preset slots, from the view model.  Blocks on
     /// the main thread; call from a background queue after the fetches.
-    static func onMain(vm: DSPViewModel, sources: WirelessSources?,
+    static func onMain(vm: DSPViewModel, sources: WirelessSources?, vbanName: VbanStreamName? = nil,
                        savedMasterVolume: Float?) -> DeviceBackup {
-        DeviceSteps.onMain { capture(vm: vm, sources: sources, savedMasterVolume: savedMasterVolume) }
+        DeviceSteps.onMain { capture(vm: vm, sources: sources, vbanName: vbanName, savedMasterVolume: savedMasterVolume) }
     }
 
     /// The settings in effect of every built source; the Bluetooth row also as
     /// `bluetoothConfig`, which builds from before the source list restore.
-    static func wirelessBlock(_ sources: WirelessSources?) -> DeviceBackup.WirelessBlock? {
+    static func wirelessBlock(_ sources: WirelessSources?, vbanName: VbanStreamName? = nil) -> DeviceBackup.WirelessBlock? {
         let rows = sources?.rows.filter(\.isBuilt) ?? []
         guard !rows.isEmpty else { return nil }
         var w = DeviceBackup.WirelessBlock()
         w.sources = rows.map { .init(source: $0.index, settings: Int($0.inEffect)) }
         w.bluetoothConfig = rows.first { $0.index == WirelessSources.bluetooth }.map { Int($0.inEffect) }
+        w.vbanStreamName = vbanName?.inEffect
         return w
     }
 
-    private static func capture(vm: DSPViewModel, sources: WirelessSources?,
+    private static func capture(vm: DSPViewModel, sources: WirelessSources?, vbanName: VbanStreamName?,
                                 savedMasterVolume: Float?) -> DeviceBackup {
         var b = DeviceBackup()
         let live = PresetDocument.capture(from: vm)
@@ -278,7 +284,7 @@ enum DeviceStateCapture {
             ci.i2c = vm.i2cCtrlConfig.toData().hexString
             b.controlInterfaces = ci
         }
-        b.wireless = wirelessBlock(sources)
+        b.wireless = wirelessBlock(sources, vbanName: vbanName)
         return b
     }
 }
@@ -621,7 +627,8 @@ final class DeviceRestoreEngine {
     }
 
     private func wireless(final: Bool) {
-        guard let entries = backup.wireless?.restoreSettings, !entries.isEmpty else { return }
+        guard let block = backup.wireless, !block.restoreSettings.isEmpty || block.vbanStreamName != nil else { return }
+        let entries = block.restoreSettings
         guard transport.implements(VC.RADIO.WL_SOURCES, set: true) == true, let list = readSources() else {
             let why = transport.implements(VC.RADIO.BT_AUDIO_STATUS, set: false) == true
                 ? "update the firmware to restore it" : "this device has no wireless inputs"
@@ -634,10 +641,26 @@ final class DeviceRestoreEngine {
             report.skip("Wireless input settings (can only be changed over USB)")
             return
         }
+        // The name first, so an auto switch the rows turn on already has its stream.
+        if let name = block.vbanStreamName { applyVbanName(name, list: list) }
         for entry in entries { applySource(entry, list: list, final: final) }
         // The source picker (and a preset's Bluetooth source) follows this.
         vm.fetchWirelessInputConfig()
         _ = DeviceSteps.onMain { () }
+    }
+
+    private func applyVbanName(_ name: String, list: WirelessSources) {
+        guard list.row(WirelessSources.vban)?.isBuilt == true,
+              transport.implements(VC.RADIO.VBAN_NAME, set: true) != false else {
+            if !name.isEmpty { report.skip("VBAN stream name (not in this firmware)") }
+            return
+        }
+        let status = transport.setAndWait(VC.RADIO.VBAN_NAME, data: VbanStreamName.setPayload(name))
+        if status == .ok {
+            report.restored("VBAN stream name")
+        } else {
+            report.skip("VBAN stream name (\(VendorRefusal(command: VC.RADIO.VBAN_NAME, value: 0, status: status).reason))")
+        }
     }
 
     private func readSources() -> WirelessSources? {

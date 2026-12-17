@@ -903,7 +903,7 @@ enum PresetDocumentApply {
             }
             // The source belongs to the audio processing option; with it
             // ticked it is applied here, after the pins it needs.
-            // Bluetooth and AirPlay have no block in the pin routine, so their switches are checked here.
+            // The wireless sources have no block in the pin routine, so their switches are checked here.
             if applySource, let reason = wirelessSourceSkip(doc.global.inputSource, vm: vm) {
                 report.skip(reason)
             } else if applySource {
@@ -949,11 +949,11 @@ enum PresetDocumentApply {
 
     /// The S/PDIF pin a document holds for an input index, or nil when the
     /// document predates that input.  Index 3 lives in the additive field.
-    /// Why a Bluetooth or AirPlay source in the document cannot be selected here, or nil.
+    /// Why a Bluetooth, AirPlay or VBAN source in the document cannot be selected here, or nil.
     static func wirelessSourceSkip(_ source: Int, vm: DSPViewModel) -> String? {
-        guard source == INPUT_SOURCE_BLUETOOTH || source == INPUT_SOURCE_AIRPLAY,
+        guard DSPViewModel.wirelessInputSources.contains(source),
               !vm.inputSourceSelectable(source) else { return nil }
-        let name = source == INPUT_SOURCE_AIRPLAY ? "AirPlay" : "Bluetooth"
+        let name = vm.builtInInputSourceTitle(source)
         return vm.inputSourceMasks.exists(source)
             ? "Input source \(name) (the \(name) input is off; turn it on in Settings > Inputs)"
             : "Input source \(name) (this device has no \(name) input)"

@@ -20,6 +20,8 @@ private final class SourceFakeBoard: DeviceTransport {
     var airplay: UInt8?
     /// 0x0B on RP2350 (built, auto switch, an input); RP2040 AirPlay images omit 0x08.
     var airplayCaps: UInt8 = 0x0B
+    /// The VBAN row, built where AirPlay is (cfd3650): nil reads zero, as every image before it.
+    var vban: UInt8?
     var names: [Int: String] = [:]
     private(set) var sourceSets: [UInt8] = []
     private(set) var nameReads: [Int] = []
@@ -54,8 +56,9 @@ private final class SourceFakeBoard: DeviceTransport {
         switch id {
         case VC.RADIO.WL_SOURCES.id:
             guard radio else { return .failure(.vcUnknown) }
-            return .success(WLSourcesFixture.reply(bluetooth: .init(inEffect: btConfig),
-                                                   airplay: airplay.map { .init(inEffect: $0, caps: airplayCaps) }))
+            return .success(WLSourcesFixture.reply(rows: [.init(inEffect: btConfig),
+                                                          airplay.map { .init(inEffect: $0, caps: airplayCaps) } ?? .init(caps: 0),
+                                                          vban.map { .init(inEffect: $0, caps: airplayCaps) } ?? .init(caps: 0)]))
         case VC.RADIO.BT_AUDIO_STATUS.id:
             guard radio else { return .failure(.vcUnknown) }
             return .success(Data(count: Int(length)))
@@ -79,11 +82,13 @@ private final class SourceFakeBoard: DeviceTransport {
         if id == VC.INPUT.SOURCE.id, let src = data.first {
             sourceSets.append(src)
             // vc_page_input.c input_source_set: invalid -> VALUE, not selectable -> STATE.
-            let last = airplay != nil && airplayCaps & 0x08 != 0 ? INPUT_SOURCE_AIRPLAY
+            let last = vban != nil && airplayCaps & 0x08 != 0 ? INPUT_SOURCE_VBAN
+                : airplay != nil && airplayCaps & 0x08 != 0 ? INPUT_SOURCE_AIRPLAY
                 : radio ? INPUT_SOURCE_BLUETOOTH : INPUT_SOURCE_MAX
             if Int(src) > last { status = .vcValue }
             else if Int(src) == INPUT_SOURCE_BLUETOOTH, btConfig & 0x01 == 0 { status = .vcState }
             else if Int(src) == INPUT_SOURCE_AIRPLAY, (airplay ?? 0) & 0x01 == 0 { status = .vcState }
+            else if Int(src) == INPUT_SOURCE_VBAN, (vban ?? 0) & 0x01 == 0 { status = .vcState }
         }
         lock.unlock()
         completion(status)
@@ -389,5 +394,104 @@ final class BluetoothSourceTests: XCTestCase {
         fetch()
         vm.inputSource = INPUT_SOURCE_AIRPLAY
         renderPicker("source_picker_airplay_selected")
+    }
+
+    // MARK: VBAN (source 9)
+
+    func testVbanNumberMatchesFirmware() {
+        XCTAssertEqual(INPUT_SOURCE_VBAN, 9, "audio_input.h INPUT_SOURCE_VBAN")
+        XCTAssertFalse(INPUT_SOURCE_VBAN < INPUT_SOURCE_NAME_SLOTS, "input_source_names.h: VBAN has no name slot")
+        XCTAssertEqual(WiFiInputs.protocolFor(WirelessSources.vban).inputSource, INPUT_SOURCE_VBAN)
+    }
+
+    /// Every image before cfd3650 reads the VBAN row as zero: nothing changes there.
+    func testVbanNotListedWhereTheRowIsNotBuilt() {
+        board.airplay = 0x01
+        fetch()
+        XCTAssertFalse(vm.vbanInputSupported)
+        XCTAssertFalse(vm.allInputSources.contains(INPUT_SOURCE_VBAN))
+        XCTAssertEqual(vm.inputSourceOptions.last, INPUT_SOURCE_AIRPLAY)
+    }
+
+    func testVbanNotListedWithoutTheInputCapability() {
+        board.airplay = 0x01
+        board.vban = 0x01
+        board.airplayCaps = 0x03
+        fetch()
+        XCTAssertFalse(vm.vbanInputSupported)
+        XCTAssertFalse(vm.inputSourceOptions.contains(INPUT_SOURCE_VBAN))
+    }
+
+    func testVbanListedAfterAirPlayWhileOn() {
+        board.airplay = 0x01
+        board.vban = 0x01
+        fetch()
+        XCTAssertTrue(vm.vbanInputSupported)
+        XCTAssertTrue(vm.vbanInputEnabled)
+        XCTAssertEqual(Array(vm.inputSourceOptions.suffix(3)), [INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY, INPUT_SOURCE_VBAN])
+        XCTAssertEqual(vm.inputSourceTitle(INPUT_SOURCE_VBAN), "VBAN")
+        XCTAssertFalse(vm.nameableInputSources.contains(INPUT_SOURCE_VBAN))
+    }
+
+    func testVbanOffHidesItFromThePicker() {
+        board.vban = 0x08
+        fetch()
+        XCTAssertFalse(vm.inputSourceOptions.contains(INPUT_SOURCE_VBAN))
+        XCTAssertTrue(vm.allInputSources.contains(INPUT_SOURCE_VBAN))
+        vm.inputSource = INPUT_SOURCE_VBAN
+        XCTAssertEqual(vm.inputSourceOptions.last, INPUT_SOURCE_VBAN, "the live source always shows")
+    }
+
+    /// INPUT.SOURCES bit 9 is what the picker follows when the device reports it.
+    func testVbanFollowsTheDeviceMasks() {
+        vm.deviceInputSourceMasks = InputSourceMasks(valid: 0x0383, selectable: 0x0201)
+        XCTAssertEqual(vm.inputSourceOptions, [INPUT_SOURCE_USB, INPUT_SOURCE_VBAN])
+        vm.deviceInputSourceMasks = InputSourceMasks(valid: 0x0183, selectable: 0x0101)
+        XCTAssertFalse(vm.allInputSources.contains(INPUT_SOURCE_VBAN))
+    }
+
+    func testVbanIsStereoAndNamedInStatus() {
+        board.vban = 0x01
+        fetch()
+        vm.hostConfiguredInputChannels = 8
+        vm.inputSource = INPUT_SOURCE_VBAN
+        XCTAssertEqual(vm.effectiveInputChannels, BASE_MATRIX_INPUTS)
+        var s = SpdifRxStatus()
+        s.inputSource = UInt8(INPUT_SOURCE_VBAN)
+        XCTAssertEqual(s.sourceString, "VBAN")
+    }
+
+    func testSelectingVbanSendsNine() {
+        board.vban = 0x01
+        fetch()
+        vm.setInputSource(INPUT_SOURCE_VBAN)
+        pump(until: { !self.board.sourceSets.isEmpty })
+        XCTAssertEqual(board.sourceSets, [9])
+    }
+
+    func testPickingVbanWhileOffExplainsTheFix() {
+        board.vban = 0x01
+        fetch()
+        board.vban = 0x00
+        vm.setInputSource(INPUT_SOURCE_VBAN)
+        pump(until: { DeviceRefusal.notice.message == DSPViewModel.vbanSourceOffMessage && !self.vm.vbanInputEnabled })
+        XCTAssertEqual(DeviceRefusal.notice.message, "VBAN input is off. Turn it on in Settings > Inputs.")
+        XCTAssertFalse(vm.vbanInputEnabled)
+    }
+
+    func testVbanPresetSkipReasons() throws {
+        fetch()
+        XCTAssertEqual(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_VBAN, vm: vm),
+                       "Input source VBAN (this device has no VBAN input)")
+        board.vban = 0x08
+        fetch()
+        XCTAssertEqual(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_VBAN, vm: vm),
+                       "Input source VBAN (the VBAN input is off; turn it on in Settings > Inputs)")
+        board.vban = 0x01
+        fetch()
+        XCTAssertNil(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_VBAN, vm: vm))
+        vm.inputSource = INPUT_SOURCE_VBAN
+        let back = try JSONDecoder().decode(PresetDocument.self, from: JSONEncoder().encode(PresetDocument.capture(from: vm)))
+        XCTAssertEqual(back.global.inputSource, INPUT_SOURCE_VBAN)
     }
 }

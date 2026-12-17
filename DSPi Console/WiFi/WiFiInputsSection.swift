@@ -16,6 +16,8 @@ struct WiFiInputsSection: View {
     var locked: Bool
     /// The Source picker's selection, which leads the device's live bits after a switch.
     var inputSource: Int?
+    /// Holds the stream name edit until the Settings save bar writes it, as for the board name.
+    @ObservedObject var saveCoordinator = SettingsSaveCoordinator.shared
 
     static let title = "Wi-Fi Inputs"
     static let listFooter = "Protocols that are on appear in the Source picker."
@@ -32,9 +34,11 @@ struct WiFiInputsSection: View {
                 ForEach(model.items.filter(\.isAvailable)) { protocolRow($0, model) }
                 ForEach(model.items.filter { !$0.isAvailable }) { unavailableRow($0) }
             } header: {
+                let saving = switches.wifiInputsWriting > 0 || switches.vbanNameWriting > 0
                 RadioRows.sectionHeader(Self.title, icon: "wifi",
-                                        loading: switches.wifiInputsWriting > 0 || model.items.contains(where: \.writeQueued))
-                    .accessibilityValue(switches.wifiInputsWriting > 0 ? BluetoothInputSection.savingText : "")
+                                        loading: saving || model.items.contains(where: \.writeQueued)
+                                            || switches.vbanName?.writeQueued == true)
+                    .accessibilityValue(saving ? BluetoothInputSection.savingText : "")
             } footer: {
                 if model.groupAutoSwitch == nil { footerText(Self.listFooter + " " + Self.footer) }
             }
@@ -82,6 +86,11 @@ struct WiFiInputsSection: View {
             }
             notes(item, status: status, refusal: refusal)
                 .padding(.leading, Self.badgeSize + Self.badgeGap)
+            if item.showsStreamName {
+                streamName(item)
+                    .padding(.leading, Self.badgeSize + Self.badgeGap)
+                    .padding(.top, 4)
+            }
         }
         .padding(.vertical, 3)
         .accessibilityElement(children: .contain)
@@ -120,6 +129,39 @@ struct WiFiInputsSection: View {
         .accessibilityLabel(item.proto.name)
         .accessibilityValue("Unavailable, " + (item.availability.note ?? "").lowercased())
         .accessibilityHint(item.proto.detail)
+    }
+
+    // MARK: Stream name
+
+    /// VBAN's own setting: which stream its auto switch takes.
+    private func streamName(_ item: WiFiInputs.Item) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(WiFiInputs.streamNameLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                let stored = item.streamName ?? ""
+                DraftNameField(name: saveCoordinator.vbanNameBinding(stored: stored),
+                               edited: saveCoordinator.vbanNameEdit.map { $0 != stored } ?? false,
+                               clearHelp: "Remove the stream name", width: 160, sanitize: VbanStreamName.sanitize)
+                    .disabled(locked)
+                    .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "Up to \(VbanStreamName.maxLength) letters, digits or symbols")
+            }
+            if item.streamNameMissing {
+                Label(WiFiInputs.streamNameMissingNote, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                RadioRows.detailText(WiFiInputs.streamNameNote)
+            }
+            if let error = switches.vbanNameError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     // MARK: Auto switch

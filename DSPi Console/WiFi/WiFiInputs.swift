@@ -27,7 +27,7 @@ struct WiFiInputs: Equatable {
                  icon: "airplayaudio", reachableWord: "Advertised", inputSource: INPUT_SOURCE_AIRPLAY),
         WiFiProtocol(index: WirelessSources.vban, name: "VBAN",
                  detail: "Play from Voicemeeter and other VBAN senders.",
-                 icon: "point.3.connected.trianglepath.dotted", reachableWord: "Listening", inputSource: nil),
+                 icon: "point.3.connected.trianglepath.dotted", reachableWord: "Listening", inputSource: INPUT_SOURCE_VBAN),
         WiFiProtocol(index: WirelessSources.opusRTP, name: "Opus over RTP",
                  detail: "Play Opus streams sent over RTP from a computer.",
                  icon: "waveform", reachableWord: "Listening", inputSource: nil),
@@ -82,6 +82,8 @@ struct WiFiInputs: Equatable {
         var writeQueued: Bool
         /// The input, or about to be: the firmware refuses turning it off.
         var inUse: Bool
+        /// VBAN only: the stream name its auto switch takes, nil where the device has none to show.
+        var streamName: String? = nil
 
         var id: Int { proto.index }
         var isAvailable: Bool { availability == .available }
@@ -96,6 +98,12 @@ struct WiFiInputs: Equatable {
         }
 
         var lockMessage: String { WiFiInputs.inputHoldsMessage(proto.name) }
+
+        /// The name field shows while VBAN is on, as Bluetooth's scan options show while it is.
+        var showsStreamName: Bool { streamName != nil && isAvailable && enabled }
+
+        /// Auto Switch is on for VBAN but no name is stored, so it never switches.
+        var streamNameMissing: Bool { showsStreamName && hasAutoSwitch && autoSwitch && streamName?.isEmpty == true }
 
         /// Nil while off or unavailable.
         var status: Status? {
@@ -120,7 +128,8 @@ struct WiFiInputs: Equatable {
     var items: [Item]
 
     /// Catalogue entries first, then any Wi-Fi row the device reports that this Console cannot name.
-    init(sources: WirelessSources?, pending: [Int: UInt8] = [:], inputSource: Int? = nil) {
+    /// `vbanName` is the stream name to show, nil when the device reports none.
+    init(sources: WirelessSources?, pending: [Int: UInt8] = [:], inputSource: Int? = nil, vbanName: String? = nil) {
         let rows = (sources?.rows ?? []).filter { $0.index != WirelessSources.bluetooth }
         let known = Set(Self.catalogue.map(\.index))
         let protocols = Self.catalogue + rows.map(\.index).filter { !known.contains($0) }.sorted().map(Self.protocolFor)
@@ -133,7 +142,8 @@ struct WiFiInputs: Equatable {
             let selected = proto.inputSource != nil && proto.inputSource == inputSource
             return Item(proto: proto, availability: availability, settings: settings, caps: row?.caps ?? [],
                         live: live, writeQueued: row?.writeQueued == true,
-                        inUse: availability == .available && (live.contains(.isInput) || selected))
+                        inUse: availability == .available && (live.contains(.isInput) || selected),
+                        streamName: proto.index == WirelessSources.vban && availability == .available ? vbanName : nil)
         }
     }
 
@@ -173,6 +183,10 @@ struct WiFiInputs: Equatable {
 
     static let autoSwitchCaption = "When on, a sender that starts playing takes the input until it stops. When off, a protocol is reachable only while it is the input."
     static let mixedCaption = "Set differently for each protocol. Changing it sets them all."
+
+    static let streamNameLabel = "Stream name"
+    static let streamNameNote = "Auto Switch takes the input only for a stream with this name. Once VBAN is the input, any stream plays."
+    static let streamNameMissingNote = "Auto Switch is on, but with no stream name it never switches to VBAN."
 
     /// The protocols the auto switch reaches, as a sentence: "Applies to AirPlay and VBAN."
     var autoSwitchScope: String? {

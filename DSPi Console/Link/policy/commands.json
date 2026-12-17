@@ -272,6 +272,8 @@
     {"id": 3399, "name": "RADIO.TELEMETRY", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; the SET subscribes the UDP holder and is refused on every other transport"},
     {"id": 3400, "name": "RADIO.BLE_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3401, "name": "RADIO.WL_SOURCES", "classes": {"get": "read", "set": "config"}, "note": "radio builds only; no 1.1.6 opcode; radio settings are admin only; replaces RADIO.BT_CONFIG and RADIO.AIRPLAY_CONFIG"},
+    {"id": 3402, "name": "RADIO.VBAN_STATUS", "classes": {"get": "read", "set": "control"}, "note": "RP2350 AirPlay images only; no 1.1.6 opcode; the SET only clears the counters, classed like SYS.STATS_RESET"},
+    {"id": 3403, "name": "RADIO.VBAN_NAME", "classes": {"get": "read", "set": "config"}, "note": "RP2350 AirPlay images only; no 1.1.6 opcode; radio settings are admin only; the firmware takes the SET over USB only"},
     {"id": 3408, "name": "RADIO.BT_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3412, "name": "RADIO.BT_AUDIO_STATUS", "classes": {"get": "read"}, "note": "radio builds only"},
     {"id": 3414, "name": "RADIO.BT_REMOTE", "classes": {"get": "read", "set": "control"}, "note": "radio builds only; no 1.1.6 opcode; a transport press to the connected phone, classed like ROUTE.USER_MUTE"},

@@ -1601,7 +1601,8 @@ class DSPViewModel: ObservableObject {
 
     static let inputSourceMenuOrder = [INPUT_SOURCE_USB, INPUT_SOURCE_SPDIF, INPUT_SOURCE_SPDIF2,
                                        INPUT_SOURCE_SPDIF3, INPUT_SOURCE_SPDIF4, INPUT_SOURCE_I2S,
-                                       INPUT_SOURCE_ADAT, INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY]
+                                       INPUT_SOURCE_ADAT, INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY,
+                                       INPUT_SOURCE_VBAN]
 
     /// INPUT.SOURCES as last read; nil when the firmware lacks it or the read failed.
     @Published var deviceInputSourceMasks: InputSourceMasks?
@@ -1617,6 +1618,7 @@ class DSPViewModel: ObservableObject {
         if adatInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_ADAT) }
         if bluetoothInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_BLUETOOTH) }
         if airplayInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_AIRPLAY) }
+        if vbanInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_VBAN) }
 
         let spdifCount = multiSpdifSupported ? min(spdifRxCount, spdifInputCount) : 1
         var selectable = InputSourceMasks.bit(INPUT_SOURCE_USB)
@@ -1627,10 +1629,11 @@ class DSPViewModel: ObservableObject {
         }
         if bluetoothInputSupported && bluetoothInputEnabled { selectable |= InputSourceMasks.bit(INPUT_SOURCE_BLUETOOTH) }
         if airplayInputSupported && airplayInputEnabled { selectable |= InputSourceMasks.bit(INPUT_SOURCE_AIRPLAY) }
+        if vbanInputSupported && vbanInputEnabled { selectable |= InputSourceMasks.bit(INPUT_SOURCE_VBAN) }
         return InputSourceMasks(valid: valid, selectable: selectable)
     }
 
-    /// The sources the firmware keeps a name slot for (AirPlay has none).
+    /// The sources the firmware keeps a name slot for (AirPlay and VBAN have none).
     var nameableInputSources: [Int] { allInputSources.filter { $0 < INPUT_SOURCE_NAME_SLOTS } }
 
     /// Radio builds report Bluetooth in RADIO.WL_SOURCES (see fetchWirelessInputConfig()).
@@ -1644,6 +1647,22 @@ class DSPViewModel: ObservableObject {
     /// The stored AirPlay enable, the AirPlay source's "block".
     @Published var airplayInputEnabled: Bool = false
     static let airplaySourceOffMessage = "AirPlay input is off. Turn it on in Settings > Inputs."
+    /// AirPlay images on RP2350 also report a VBAN row that is an input (see fetchWirelessInputConfig()).
+    @Published var vbanInputSupported: Bool = false
+    /// The stored VBAN enable, the VBAN source's "block".
+    @Published var vbanInputEnabled: Bool = false
+    static let vbanSourceOffMessage = "VBAN input is off. Turn it on in Settings > Inputs."
+
+    /// The sources with no pin block: a radio switch in RADIO.WL_SOURCES is what makes each selectable.
+    static let wirelessInputSources = [INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY, INPUT_SOURCE_VBAN]
+
+    static func sourceOffMessage(_ source: Int) -> String {
+        switch source {
+        case INPUT_SOURCE_AIRPLAY: return airplaySourceOffMessage
+        case INPUT_SOURCE_VBAN: return vbanSourceOffMessage
+        default: return bluetoothSourceOffMessage
+        }
+    }
 
     /// Whether the device would accept `source` now (firmware input_source_selectable).
     func inputSourceSelectable(_ source: Int) -> Bool {
@@ -1716,6 +1735,7 @@ class DSPViewModel: ObservableObject {
         case INPUT_SOURCE_ADAT:   return "ADAT"
         case INPUT_SOURCE_BLUETOOTH: return "Bluetooth"
         case INPUT_SOURCE_AIRPLAY: return "AirPlay"
+        case INPUT_SOURCE_VBAN: return "VBAN"
         default: return "Source \(source)"
         }
     }
@@ -2059,8 +2079,8 @@ class DSPViewModel: ObservableObject {
             base = i2sInputChannels
         case INPUT_SOURCE_ADAT:
             base = 8   // ADAT is always 8 channels (input channels 0..7)
-        case INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY:
-            base = BASE_MATRIX_INPUTS   // A2DP and AirPlay are stereo
+        case INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY, INPUT_SOURCE_VBAN:
+            base = BASE_MATRIX_INPUTS   // A2DP, AirPlay and VBAN are stereo
         default:   // USB (or firmware without input switching, which reports USB)
             base = hostConfiguredInputChannels ?? activeInputChannels
         }

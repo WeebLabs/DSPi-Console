@@ -106,6 +106,11 @@ final class WirelessSwitches: ObservableObject {
     @Published private(set) var bluetoothError: String?
     /// The first refused Wi-Fi input write, shown under its own row.
     @Published private(set) var wifiInputsError: WiFiInputsRefusal?
+    /// RADIO.VBAN_NAME as last read; nil while the VBAN row is not built or the read failed.
+    @Published private(set) var vbanName: VbanStreamName?
+    @Published private(set) var vbanNamePending = VbanNamePending()
+    @Published private(set) var vbanNameError: String?
+    @Published private(set) var vbanNameWriting = 0
 
     private let transport: DeviceTransport
     private let canWrite: () -> Bool
@@ -151,7 +156,8 @@ final class WirelessSwitches: ObservableObject {
 
     /// The Wi-Fi Inputs section's rows, with this Console's unread writes over the device's values.
     func wifiInputs(inputSource: Int?) -> WiFiInputs {
-        WiFiInputs(sources: sources, pending: wifiPending.settings, inputSource: inputSource)
+        WiFiInputs(sources: sources, pending: wifiPending.settings, inputSource: inputSource,
+                   vbanName: vbanName.map { vbanNamePending.name ?? $0.inEffect })
     }
 
     func refresh(discardingEdits: Bool = false) { refresh(discardingEdits: discardingEdits, polls: 0) }
@@ -160,12 +166,18 @@ final class WirelessSwitches: ObservableObject {
     /// pending save clears on its own once the device has written it.
     private func refresh(discardingEdits: Bool, polls: Int) {
         let readAfter = wifiPending.seq
+        let nameReadAfter = vbanNamePending.seq
         queue.async { [self] in
             let generation = transport.generation
             let missing = transport.implements(VC.RADIO.WL_SOURCES, set: false) == false
             let list = missing ? nil
                 : transport.getData(VC.RADIO.WL_SOURCES, length: Self.replyLength).flatMap(WirelessSources.init(reply:))
             let live = transport.getData(VC.RADIO.BT_AUDIO_STATUS, length: 256).flatMap(BluetoothLive.init(status:))
+            // Firmware that builds the VBAN row has the name command; older firmware is never asked.
+            let name = list?.row(WirelessSources.vban)?.isBuilt == true
+                && transport.implements(VC.RADIO.VBAN_NAME, set: false) != false
+                ? transport.getData(VC.RADIO.VBAN_NAME, length: VbanStreamName.replyLength).flatMap(VbanStreamName.init(reply:))
+                : nil
             DispatchQueue.main.async {
                 self.needsFirmwareUpdate = missing
                 self.apply(list, live: live, generation: generation, discardingEdits: discardingEdits)
@@ -174,7 +186,13 @@ final class WirelessSwitches: ObservableObject {
                 } else if !self.wifiPending.entries.isEmpty {
                     self.wifiPending.clear()
                 }
-                if polls > 0, list?.rows.contains(where: \.writeQueued) == true {
+                self.vbanName = name
+                if self.wifiPendingGeneration == generation, name != nil {
+                    self.vbanNamePending.reconcile(readAfter: nameReadAfter)
+                } else {
+                    self.vbanNamePending.clear()
+                }
+                if polls > 0, list?.rows.contains(where: \.writeQueued) == true || name?.writeQueued == true {
                     DispatchQueue.main.asyncAfter(deadline: .now() + self.queuedPollInterval) {
                         guard self.transport.generation == generation else { return }
                         self.refresh(discardingEdits: false, polls: polls - 1)
@@ -192,7 +210,7 @@ final class WirelessSwitches: ObservableObject {
         // Edits made for another connection, or now matching the device, are no edits.
         let stale = discardingEdits || editsGeneration != generation
         if stale || bt == nil || bluetoothEdits == bt { bluetoothEdits = nil }
-        if wifiPendingGeneration != generation { wifiInputsError = nil }
+        if wifiPendingGeneration != generation { wifiInputsError = nil; vbanNameError = nil }
     }
 
     func setWiFiEnabled(_ on: Bool, then done: @escaping () -> Void) {
@@ -230,6 +248,29 @@ final class WirelessSwitches: ObservableObject {
                 self.wifiInputsWriting -= 1
                 for r in refused { self.wifiPending.failed(r.index, seq: r.seq) }
                 if let first = refused.first { self.wifiInputsError = WiFiInputsRefusal(index: first.index, message: first.message) }
+                self.refresh(discardingEdits: false, polls: self.queuedPollLimit)
+                done()
+            }
+        }
+    }
+
+    /// Stores the VBAN stream name; it shows at once and stays until a read sees it.  No-op when unchanged.
+    func writeVbanName(_ name: String, then done: @escaping () -> Void = {}) {
+        let clean = VbanStreamName.sanitize(name)
+        guard let current = vbanName, canWrite(), clean != (vbanNamePending.name ?? current.inEffect) else { return }
+        vbanNameError = nil
+        wifiPendingGeneration = transport.generation
+        let seq = vbanNamePending.begin(clean)
+        vbanNameWriting += 1
+        queue.async { [self] in
+            let status = transport.setAndWait(VC.RADIO.VBAN_NAME, data: VbanStreamName.setPayload(clean))
+            DispatchQueue.main.async {
+                self.vbanNameWriting -= 1
+                if status != .ok {
+                    self.vbanNamePending.failed(seq: seq)
+                    self.vbanNameError = status == .vcUnsupported ? "This firmware does not include VBAN."
+                        : WiFiAdoptionError.deviceRefused(status).userMessage
+                }
                 self.refresh(discardingEdits: false, polls: self.queuedPollLimit)
                 done()
             }
