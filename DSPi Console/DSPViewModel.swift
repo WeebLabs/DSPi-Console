@@ -1388,6 +1388,8 @@ class DSPViewModel: ObservableObject {
     // pills read them and they change on a click rather than during a gesture.
     // Every sweepable parameter is in the module object; see ToolParameters.swift.
     @Published var loudnessEnabled: Bool = false
+    /// The board answers DYN.LOUDNESS_TREBLE (firmware from 2026-12-16).
+    @Published var loudnessTrebleSupported = false
     let loudness = LoudnessParameters()
     @Published var crossfeedEnabled: Bool = false
     let crossfeed = CrossfeedParameters()
@@ -1584,10 +1586,8 @@ class DSPViewModel: ObservableObject {
     /// input 1 is labelled "S/PDIF 1" or the bare "S/PDIF".
     var anyOptionalSpdifEnabled: Bool { spdifRxCount > 1 }
 
-    /// The list of selectable input-source values for the current device config,
-    /// in menu order: USB, S/PDIF, I2S, ADAT, Bluetooth.  The firmware refuses
-    /// a source whose block is off (VC_ERR_STATE), so those are never offered.
-    /// The live source stays listed so the picker always shows what is playing.
+    /// The sources the picker offers, in menu order: those the device would
+    /// accept now, plus the live source so the picker always shows what is playing.
     var inputSourceOptions: [Int] {
         allInputSources.filter { inputSourceSelectable($0) || $0 == inputSource }
     }
@@ -1595,35 +1595,59 @@ class DSPViewModel: ObservableObject {
     /// Every source this board has, selectable or not, in menu order.  Source
     /// names are independent of the input blocks, so they list these.
     var allInputSources: [Int] {
-        var all: [Int] = [INPUT_SOURCE_USB]
-        all += (0..<(multiSpdifSupported ? spdifInputCount : 1)).map(spdifSource(forIndex:))
-        if i2sInputSupported { all.append(INPUT_SOURCE_I2S) }
-        if adatInputSupported { all.append(INPUT_SOURCE_ADAT) }
-        if bluetoothInputSupported { all.append(INPUT_SOURCE_BLUETOOTH) }
-        return all
+        let masks = inputSourceMasks
+        return Self.inputSourceMenuOrder.filter(masks.exists)
     }
 
-    /// Radio builds answer RADIO.BT_CONFIG (see fetchBluetoothInputConfig()).
+    static let inputSourceMenuOrder = [INPUT_SOURCE_USB, INPUT_SOURCE_SPDIF, INPUT_SOURCE_SPDIF2,
+                                       INPUT_SOURCE_SPDIF3, INPUT_SOURCE_SPDIF4, INPUT_SOURCE_I2S,
+                                       INPUT_SOURCE_ADAT, INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY]
+
+    /// INPUT.SOURCES as last read; nil when the firmware lacks it or the read failed.
+    @Published var deviceInputSourceMasks: InputSourceMasks?
+
+    /// The one source of truth for which sources exist and which are offered.
+    var inputSourceMasks: InputSourceMasks { deviceInputSourceMasks ?? fallbackInputSourceMasks }
+
+    /// The masks rebuilt from the individual input settings, for firmware without INPUT.SOURCES.
+    var fallbackInputSourceMasks: InputSourceMasks {
+        var valid = InputSourceMasks.bit(INPUT_SOURCE_USB)
+        for i in 0..<(multiSpdifSupported ? spdifInputCount : 1) { valid |= InputSourceMasks.bit(spdifSource(forIndex: i)) }
+        if i2sInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_I2S) }
+        if adatInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_ADAT) }
+        if bluetoothInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_BLUETOOTH) }
+        if airplayInputSupported { valid |= InputSourceMasks.bit(INPUT_SOURCE_AIRPLAY) }
+
+        let spdifCount = multiSpdifSupported ? min(spdifRxCount, spdifInputCount) : 1
+        var selectable = InputSourceMasks.bit(INPUT_SOURCE_USB)
+        for i in 0..<max(0, spdifCount) where spdifRxEnabled { selectable |= InputSourceMasks.bit(spdifSource(forIndex: i)) }
+        if i2sInputSupported && i2sInputEnabled { selectable |= InputSourceMasks.bit(INPUT_SOURCE_I2S) }
+        if adatInputSupported && adatInputEnabled && adatInputPin != ADAT_INPUT_PIN_UNSET {
+            selectable |= InputSourceMasks.bit(INPUT_SOURCE_ADAT)
+        }
+        if bluetoothInputSupported && bluetoothInputEnabled { selectable |= InputSourceMasks.bit(INPUT_SOURCE_BLUETOOTH) }
+        if airplayInputSupported && airplayInputEnabled { selectable |= InputSourceMasks.bit(INPUT_SOURCE_AIRPLAY) }
+        return InputSourceMasks(valid: valid, selectable: selectable)
+    }
+
+    /// The sources the firmware keeps a name slot for (AirPlay has none).
+    var nameableInputSources: [Int] { allInputSources.filter { $0 < INPUT_SOURCE_NAME_SLOTS } }
+
+    /// Radio builds report Bluetooth in RADIO.WL_SOURCES (see fetchWirelessInputConfig()).
     @Published var bluetoothInputSupported: Bool = false
     /// The stored Bluetooth sink switch, the Bluetooth source's "block".
     @Published var bluetoothInputEnabled: Bool = false
     /// Shown when the device refuses Bluetooth as the source because its input is off.
     static let bluetoothSourceOffMessage = "Bluetooth input is off. Turn it on in Settings > Inputs."
+    /// AirPlay images on RP2350 report an AirPlay row that is an input (see fetchWirelessInputConfig()).
+    @Published var airplayInputSupported: Bool = false
+    /// The stored AirPlay enable, the AirPlay source's "block".
+    @Published var airplayInputEnabled: Bool = false
+    static let airplaySourceOffMessage = "AirPlay input is off. Turn it on in Settings > Inputs."
 
-    /// Whether the device would accept `source` now (firmware
-    /// input_source_selectable): its block is on and, for S/PDIF, within the
-    /// count.  ADAT also needs a pin.
+    /// Whether the device would accept `source` now (firmware input_source_selectable).
     func inputSourceSelectable(_ source: Int) -> Bool {
-        switch source {
-        case INPUT_SOURCE_USB: return true
-        case INPUT_SOURCE_I2S: return i2sInputSupported && i2sInputEnabled
-        case INPUT_SOURCE_ADAT: return adatInputSupported && adatInputEnabled && adatInputPin != ADAT_INPUT_PIN_UNSET
-        case INPUT_SOURCE_BLUETOOTH: return bluetoothInputSupported && bluetoothInputEnabled
-        default:
-            guard let idx = spdifIndex(forSource: source) else { return false }
-            let count = multiSpdifSupported ? min(spdifRxCount, spdifInputCount) : 1
-            return spdifRxEnabled && idx < count
-        }
+        inputSourceMasks.isSelectable(source)
     }
 
     /// User names per input source ID, device-global (not per preset).  Empty
@@ -1691,6 +1715,7 @@ class DSPViewModel: ObservableObject {
         case INPUT_SOURCE_I2S:    return "I2S"
         case INPUT_SOURCE_ADAT:   return "ADAT"
         case INPUT_SOURCE_BLUETOOTH: return "Bluetooth"
+        case INPUT_SOURCE_AIRPLAY: return "AirPlay"
         default: return "Source \(source)"
         }
     }
@@ -2034,8 +2059,8 @@ class DSPViewModel: ObservableObject {
             base = i2sInputChannels
         case INPUT_SOURCE_ADAT:
             base = 8   // ADAT is always 8 channels (input channels 0..7)
-        case INPUT_SOURCE_BLUETOOTH:
-            base = BASE_MATRIX_INPUTS   // A2DP is stereo
+        case INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY:
+            base = BASE_MATRIX_INPUTS   // A2DP and AirPlay are stereo
         default:   // USB (or firmware without input switching, which reports USB)
             base = hostConfiguredInputChannels ?? activeInputChannels
         }
@@ -2536,6 +2561,7 @@ class DSPViewModel: ObservableObject {
                self.fetchAllParams(markDisconnectedOnFailure: false) {
                 _ = self.fetchPresetDirectory()
                 self.fetchPresetActive()
+                self.fetchInputSources()
                 fetched = true
             }
 
@@ -2561,6 +2587,35 @@ class DSPViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Bumped by every NOTIFY_EVT_INPUT_SOURCES, so a GET that was in flight when
+    /// one arrived drops its older answer.  Guarded by the lock.
+    private var inputSourcesEventCount: UInt64 = 0
+    private let inputSourcesLock = NSLock()
+
+    /// Read INPUT.SOURCES.  Firmware without it (VC_ERR_UNKNOWN, or absent from
+    /// SYS.PAGE_COMMANDS) leaves the masks nil, and the picker uses its own rules.
+    func fetchInputSources() {
+        let generation = transport.generation
+        inputSourcesLock.lock(); let events = inputSourcesEventCount; inputSourcesLock.unlock()
+        let masks = transport.implements(VC.INPUT.SOURCES, set: false) == false ? nil
+            : transport.getData(VC.INPUT.SOURCES, length: UInt16(InputSourceMasks.replyLength))
+                .flatMap(InputSourceMasks.init(reply:))
+        DispatchQueue.main.async {
+            self.inputSourcesLock.lock(); let superseded = self.inputSourcesEventCount != events
+            self.inputSourcesLock.unlock()
+            guard !superseded, self.transport.generation == generation,
+                  self.deviceInputSourceMasks != masks else { return }
+            self.deviceInputSourceMasks = masks
+        }
+    }
+
+    /// NOTIFY_EVT_INPUT_SOURCES: bytes 4 to 7 are the INPUT.SOURCES reply.  Main thread.
+    func applyInputSourcesEvent(_ packet: Data) {
+        guard let masks = InputSourceMasks(notification: packet) else { return }
+        inputSourcesLock.lock(); inputSourcesEventCount &+= 1; inputSourcesLock.unlock()
+        if deviceInputSourceMasks != masks { deviceInputSourceMasks = masks }
     }
 
     /// Reports the host-selected USB output channel count from CoreAudio, which
@@ -2769,6 +2824,10 @@ class DSPViewModel: ObservableObject {
                 self.publishBitstreamStatus(s)
             }
             self.pollQueue.asyncAfter(deadline: .now() + (probing ? 0.05 : 0)) { self.fetchBitstreamStatus() }
+        }
+
+        AppState.shared.interruptMonitor.onInputSources = { [weak self] packet in
+            self?.applyInputSourcesEvent(packet)
         }
 
         AppState.shared.interruptMonitor.onPinMapChanged = { [weak self] generation in
@@ -3021,6 +3080,7 @@ class DSPViewModel: ObservableObject {
             loudnessOutputMask: loudness.outputMask,
             loudnessRefSPL: loudness.refSPL,
             loudnessIntensity: loudness.intensity,
+            loudnessTreble: loudness.trebleEnabled,
             crossfeedEnabled: crossfeedEnabled,
             crossfeedPreset: crossfeed.preset,
             crossfeedFreq: crossfeed.freq,

@@ -25,9 +25,28 @@ private final class SnapshotRadio: DeviceTransport {
     var ctrlBits: UInt8 = 0
     var deviceToken = false
     var outcome = Outcome.joins
+    /// The WL_SOURCES Bluetooth row's stored settings.
     var btConfig: UInt8 = 0
-    /// A BT_CONFIG write the device holds but has not stored yet (GET flags bit 0, byte 2).
+    /// A Bluetooth row write the device holds but has not stored yet (header byte 3 bit 1, row byte 0).
     var btQueued: UInt8?
+    var btCaps: UInt8 = 0x0F
+    /// The Bluetooth row's live bits (1 input, 2 reachable, 4 playing, 8 return armed).
+    var btLive: UInt8 = 0
+    /// The AirPlay row's stored settings; nil on an image without AirPlay (the row reads zero).
+    var airplay: UInt8?
+    var airplayLive: UInt8 = 0
+    var airplayIsSource = false
+    var airplayCaps: UInt8 = 0x0B
+    /// VBAN and Opus over RTP rows; nil reads not built.  `opus` non-nil adds the fourth row.
+    var vban: UInt8?
+    var opus: UInt8?
+    /// Every WL_SOURCES SET taken, in order.
+    var sourceSets: [[UInt8]] = []
+    /// A row SET stays queued for this many WL_SOURCES reads before it is stored.
+    var queuedReads = 0
+    private var queuedReadsLeft = 0
+    /// False: the firmware predates WL_SOURCES (1.1.7 beta 3 and earlier).
+    var hasSourceList = true
     var btFlags: UInt8 = 0
     var btBonds: UInt8 = 0
     /// BT_AUDIO_STATUS from 168: Bluetooth is the input source, playing at `btRate`.
@@ -37,6 +56,9 @@ private final class SnapshotRadio: DeviceTransport {
     var btIsSource = false
     /// Statuses for the next WIFI_FORGET SETs, in order, instead of applying one.
     var forgetScript: [LinkStatus] = []
+    /// RADIO.WIFI_COUNTRY in use, and flag 1 (the radio refused it and fell back to XX).
+    var country: [UInt8] = Array("DE".utf8)
+    var countryRefused = false
     private var staged: [UInt8] = []
     private var joins: UInt16 = 0
     private var commitPolls = 0
@@ -62,6 +84,9 @@ private final class SnapshotRadio: DeviceTransport {
     func sendControlRequest(request: UInt8, value: UInt16, index: UInt16, data: Data) {}
     func addNotificationObserver(_ handler: @escaping (LinkNotification) -> Void) -> AnyCancellable {
         AnyCancellable {}
+    }
+    func implements(_ command: VendorCommand, set: Bool) -> Bool? {
+        command == VC.RADIO.WL_SOURCES && !hasSourceList ? false : nil
     }
 
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
@@ -92,9 +117,23 @@ private final class SnapshotRadio: DeviceTransport {
                 | (ctrlBits & 2 != 0 ? 0x10 : 0)
             out[4] = UInt8(truncatingIfNeeded: WiFiTuning.defaultPort)
             out[5] = UInt8(truncatingIfNeeded: WiFiTuning.defaultPort >> 8)
-        case VC.RADIO.BT_CONFIG.id:
-            out[0] = btConfig
-            if let q = btQueued, out.count >= 3 { out[1] = 0x01; out[2] = q }
+        case VC.RADIO.WL_SOURCES.id:
+            guard hasSourceList else { return .failure(.vcUnknown) }
+            if btQueued != nil, queuedReadsLeft > 0 {
+                queuedReadsLeft -= 1
+            } else if let q = btQueued, queuedReads > 0 {
+                btConfig = q; btQueued = nil
+            }
+            typealias Row = WLSourcesFixture.Row
+            var rows = [Row(inEffect: btQueued ?? btConfig, stored: btConfig, caps: btCaps, live: btLive,
+                            queued: btQueued != nil),
+                        airplay.map { Row(inEffect: $0, caps: airplayCaps, live: airplayLive) } ?? Row(caps: 0),
+                        vban.map { Row(inEffect: $0, caps: 0x0B) } ?? Row(caps: 0)]
+            if let opus { rows.append(Row(inEffect: opus, caps: 0x0B)) }
+            let reply = WLSourcesFixture.reply(rows: rows)
+            for (i, b) in reply.prefix(out.count).enumerated() { out[i] = b }
+        case VC.RADIO.WIFI_COUNTRY.id:
+            out[2..<4] = country[0..<2]; out[4] = countryRefused ? 1 : 0
         case VC.RADIO.BT_AUDIO_STATUS.id:
             out[0] = btFlags; out[25] = btBonds
             if btSelected, out.count >= 232 {
@@ -117,9 +156,8 @@ private final class SnapshotRadio: DeviceTransport {
         case VC.RADIO.WIFI_COMMIT.id: ssid = staged; state = 2; reason = 0; commitPolls = 1
         case VC.RADIO.CTRL_TOKEN.id: deviceToken = !b.allSatisfy { $0 == 0 }
         case VC.RADIO.CTRL_CONFIG.id: ctrlBits = b[0]
-        case VC.RADIO.BT_CONFIG.id:
-            if btIsSource && b[0] & 0x01 == 0 { lock.unlock(); completion(.vcState); return }
-            btConfig = b[0]; btQueued = nil
+        case VC.RADIO.WL_SOURCES.id:
+            if let st = setSource(b) { lock.unlock(); completion(st); return }
         case VC.RADIO.WIFI_FORGET.id:
             if !forgetScript.isEmpty {
                 let st = forgetScript.removeFirst()
@@ -128,6 +166,7 @@ private final class SnapshotRadio: DeviceTransport {
             switch b[0] {
             case 0: ssid = []; state = 0
             case 1: ssid = []; state = 0; ip = nil; ctrlBits = 0x04; deviceToken = false; btConfig = 0; btBonds = 0
+                    btQueued = nil
             case 2: btBonds = 0
             default: lock.unlock(); completion(.vcValue); return
             }
@@ -135,6 +174,29 @@ private final class SnapshotRadio: DeviceTransport {
         }
         lock.unlock()
         completion(.ok)
+    }
+
+    /// wireless_sources_spec.md section 4: nil when the row SET is taken.
+    private func setSource(_ b: [UInt8]) -> LinkStatus? {
+        guard b.count == 2 else { return .vcLength }
+        sourceSets.append(b)
+        switch b[0] {
+        case 0:
+            guard b[1] & ~0x0F == 0 else { return .vcValue }
+            if btIsSource && b[1] & 0x01 == 0 { return .vcState }
+            if queuedReads > 0 { btQueued = b[1]; queuedReadsLeft = queuedReads } else { btConfig = b[1]; btQueued = nil }
+        case 1:
+            guard airplay != nil else { return .vcUnsupported }
+            guard b[1] & ~0x09 == 0 else { return .vcValue }
+            if airplayIsSource && b[1] & 0x01 == 0 { return .vcState }
+            airplay = b[1]
+        case 2:
+            guard vban != nil else { return .vcUnsupported }
+            guard b[1] & ~0x09 == 0 else { return .vcValue }
+            vban = b[1]
+        default: return .vcValue
+        }
+        return nil
     }
 
     private func stepJoin() {
@@ -188,8 +250,8 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
                      bleRecords: bleRecords, timing: timing ?? fast)
     }
 
-    private func switches(usb: Bool = true, autoSwitchFirmware: Bool = false) -> WirelessSwitches {
-        let s = WirelessSwitches(transport: radio, canWrite: { usb }, autoSwitchFirmware: { autoSwitchFirmware })
+    private func switches(usb: Bool = true) -> WirelessSwitches {
+        let s = WirelessSwitches(transport: radio, canWrite: { usb })
         s.refresh()
         return s
     }
@@ -248,6 +310,16 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         m.join(ssid: "ExampleNet", passphrase: "example-passphrase", security: .wpa2); finish(m)
         XCTAssertEqual(m.state, .joined)
         render(m, switches(), "joined")
+    }
+
+    func testCountryRefused() {
+        joinedRadio()
+        radio.country = Array("XX".utf8)
+        radio.countryRefused = true
+        let m = model()
+        m.refresh(); finish(m)
+        XCTAssertEqual(m.snapshot?.country, RadioReplies.WiFiCountry(inUse: "XX", refused: true))
+        render(m, switches(), "country_refused")
     }
 
     func testAuthFailed() {
@@ -316,12 +388,13 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
 
     /// Settings > Inputs with the shared models' Bluetooth section, on the real page.
     private func renderInputs(_ m: WiFiAdoption, _ s: WirelessSwitches, _ name: String, readOnly: Bool = false,
-                              isInputSource: Bool = false) {
+                              isInputSource: Bool = false, inputSource: Int? = nil) {
         let vm = AppState.shared.viewModel
         let supported = vm.inputSourceSupported
         vm.inputSourceSupported = true
         defer { vm.inputSourceSupported = supported }
-        let section = BluetoothInputSection(adoption: m, switches: s, readOnly: readOnly, isInputSource: isInputSource)
+        let section = BluetoothInputSection(adoption: m, switches: s, readOnly: readOnly, isInputSource: isInputSource,
+                                            inputSource: inputSource)
         DarkSnapshot.write(HardwareSettingsTab(section: .spdif, bluetoothOverride: section),
                            name: "inputs_\(name)", size: CGSize(width: pane.width, height: 1500))
     }
@@ -643,7 +716,7 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         let m = model()
         DarkSnapshot.write(WirelessJoinSheet(adoption: m, initialSSID: "ExampleNet", canForget: true,
                                              onJoin: { _ in }, onForget: {}),
-                           name: "wireless_join_sheet", size: CGSize(width: 400, height: 290))
+                           name: "wireless_join_sheet", size: CGSize(width: 400, height: 250))
     }
 
     /// Control Interfaces as it shows while the device is reached over Wi-Fi.
@@ -654,7 +727,7 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         DarkSnapshot.write(ControlInterfacesSettingsTab(), name: "wireless_wired_only_control_interfaces", size: pane)
     }
 
-    // MARK: BT_CONFIG bits the Console does not own
+    // MARK: Row bits
 
     private func apply(_ s: WirelessSwitches, _ change: (inout WirelessSwitches.Bluetooth) -> Void) {
         var value = s.bluetoothDraft
@@ -666,40 +739,42 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         spin(until: { s.bluetooth?.raw == self.radio.btConfig })
     }
 
-    /// 0x40 stands for a bit a later firmware adds; it and auto switch ride through every toggle.
-    func testUnknownAndAutoSwitchBitsSurviveEachToggle() {
+    /// Auto switch rides through every other toggle, as one row SET carries all four bits.
+    func testAutoSwitchSurvivesEachToggle() {
         pairedRadio(bonds: 1)
-        radio.btConfig = 0x07 | 0x08 | 0x40
-        let s = switches(autoSwitchFirmware: true)
+        radio.btConfig = 0x0F
+        let s = switches()
         spin(until: { s.bluetooth != nil })
         apply(s) { $0.discoverable = false }
-        XCTAssertEqual(radio.btConfig, 0x4D)
+        XCTAssertEqual(radio.btConfig, 0x0D)
         apply(s) { $0.connectable = false }
-        XCTAssertEqual(radio.btConfig, 0x49)
+        XCTAssertEqual(radio.btConfig, 0x09)
         apply(s) { $0.sink = false }
-        XCTAssertEqual(radio.btConfig, 0x48)
+        XCTAssertEqual(radio.btConfig, 0x08)
         apply(s) { $0.sink = true; $0.discoverable = true; $0.connectable = true }
-        XCTAssertEqual(radio.btConfig, 0x4F)
+        XCTAssertEqual(radio.btConfig, 0x0F)
     }
 
     func testAutoSwitchToggleChangesOnlyItsBit() {
         pairedRadio(bonds: 1)
-        radio.btConfig = 0x47
-        let s = switches(autoSwitchFirmware: true)
+        radio.btConfig = 0x07
+        let s = switches()
         spin(until: { s.bluetooth != nil })
         XCTAssertTrue(s.autoSwitchSupported)
         apply(s) { $0.autoSwitch = true }
-        XCTAssertEqual(radio.btConfig, 0x4F)
+        XCTAssertEqual(radio.btConfig, 0x0F)
         apply(s) { $0.autoSwitch = false }
-        XCTAssertEqual(radio.btConfig, 0x47)
+        XCTAssertEqual(radio.btConfig, 0x07)
+        apply(s) { $0.autoSwitch = true }
         renderInputs(model(), s, "bluetooth_auto_switch")
     }
 
-    /// Firmware without the bit refuses it, so it is never sent and the toggle is hidden.
-    func testOldFirmwareIsNeverSentAutoSwitch() {
+    /// A row without the auto switch capability is never sent the bit and shows no toggle.
+    func testRowWithoutAutoSwitchIsNeverSentIt() {
         pairedRadio(bonds: 1)
         radio.btConfig = 0x07
-        let s = switches(autoSwitchFirmware: false)
+        radio.btCaps = 0x0D
+        let s = switches()
         spin(until: { s.bluetooth != nil })
         XCTAssertFalse(s.autoSwitchSupported)
         apply(s) { $0.autoSwitch = true; $0.discoverable = false }
@@ -707,38 +782,212 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         renderInputs(model(), s, "bluetooth_no_auto_switch")
     }
 
-    /// A device already holding the bit knows it, whatever the gate says, so it is kept.
-    func testStoredAutoSwitchProvesSupport() {
-        pairedRadio(bonds: 1)
-        radio.btConfig = 0x0F
-        let s = switches(autoSwitchFirmware: false)
-        spin(until: { s.bluetooth != nil })
-        XCTAssertTrue(s.autoSwitchSupported)
-        apply(s) { $0.connectable = false }
-        XCTAssertEqual(radio.btConfig, 0x0B)
-    }
-
     /// A write queued but not yet stored is the base for the next one.
     func testRewriteStartsFromTheQueuedConfig() {
         pairedRadio(bonds: 1)
         radio.btConfig = 0x07
         radio.btQueued = 0x0F
-        let s = switches(autoSwitchFirmware: true)
+        let s = switches()
         spin(until: { s.bluetooth != nil })
         XCTAssertEqual(s.bluetooth?.raw, 0x0F)
+        XCTAssertEqual(s.bluetoothRow?.writeQueued, true)
         apply(s) { $0.discoverable = false }
         XCTAssertEqual(radio.btConfig, 0x0D)
     }
 
-    func testReplyParsing() {
-        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x47, 0, 0x0F, 0]))?.raw, 0x47)
-        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x07, 0x01, 0x0F, 0]))?.raw, 0x0F)
-        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x07, 0x02, 0x0F, 0]))?.raw, 0x07, "bond write only")
-        XCTAssertEqual(WirelessSwitches.Bluetooth(reply: Data([0x09]))?.raw, 0x09)
-        XCTAssertNil(WirelessSwitches.Bluetooth(reply: Data()))
-        let b = WirelessSwitches.Bluetooth(raw: 0xC9)
-        XCTAssertTrue(b.sink && b.autoSwitch && !b.discoverable && !b.connectable)
-        XCTAssertEqual(b.otherBits, 0xC0)
+    /// The row's queued flag shows as a pending save until the device stores it, with no page action.
+    func testPendingWriteShowsUntilStored() {
+        pairedRadio(bonds: 1)
+        radio.queuedReads = 6
+        let s = switches()
+        s.queuedPollInterval = 0.05
+        spin(until: { s.bluetooth != nil })
+        var value = s.bluetoothDraft
+        value.discoverable = false
+        var done = false
+        s.setBluetooth(value) { done = true }
+        spin(until: { done && s.bluetoothRow?.writeQueued == true })
+        XCTAssertEqual(s.bluetooth?.raw, 0x05, "in effect while queued")
+        XCTAssertEqual(s.bluetoothRow?.stored, 0x07)
+        renderInputs(model(), s, "bluetooth_write_pending")
+        spin(until: { s.bluetoothRow?.writeQueued == false })
+        XCTAssertEqual(s.bluetoothRow?.stored, 0x05, "the poll saw the write land")
+    }
+
+    // MARK: Live state
+
+    func testReachableWhileAnotherInputIsSelected() {
+        pairedRadio(bonds: 1)
+        radio.btConfig = 0x0F
+        radio.btLive = 0x02
+        let s = switches()
+        spin(until: { s.bluetoothRow != nil })
+        XCTAssertEqual(BluetoothInputSection.statusPill(s.bluetoothLive, row: s.bluetoothRow).detail,
+                       BluetoothInputSection.reachableText)
+        renderInputs(model(), s, "bluetooth_reachable")
+    }
+
+    func testSwitchedHereAutomatically() {
+        pairedRadio(bonds: 1, connected: true)
+        radio.btConfig = 0x0F
+        radio.btLive = 0x01 | 0x04 | 0x08
+        radio.btSelected = true; radio.btPlaying = true; radio.btRate = 48000
+        let s = switches()
+        spin(until: { s.bluetoothLive.isInputSource && s.bluetoothRow != nil })
+        XCTAssertEqual(BluetoothInputSection.statusPill(s.bluetoothLive, row: s.bluetoothRow).detail,
+                       "Switched here automatically, 48.0 kHz")
+        renderInputs(model(), s, "bluetooth_auto_switched", isInputSource: true)
+    }
+
+    // MARK: Wi-Fi Inputs
+
+    /// The section alone in a grouped form at the pane width, for a close look.
+    private func renderWiFi(_ s: WirelessSwitches, _ name: String, readOnly: Bool = false, inputSource: Int? = nil,
+                            height: CGFloat = 520) {
+        DarkSnapshot.write(Form { WiFiInputsSection(switches: s, readOnly: readOnly, locked: readOnly,
+                                                    inputSource: inputSource) }.formStyle(.grouped),
+                           name: "wifi_inputs_\(name)", size: CGSize(width: pane.width, height: height))
+    }
+
+    private func wifiSwitches(usb: Bool = true) -> WirelessSwitches {
+        let s = switches(usb: usb)
+        spin(until: { s.sources != nil })
+        return s
+    }
+
+    func testAirPlayOnAndAdvertised() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x09
+        radio.airplayLive = 0x02
+        let s = wifiSwitches()
+        let m = s.wifiInputs(inputSource: INPUT_SOURCE_USB)
+        XCTAssertEqual(m.item(WirelessSources.airplay)?.status?.word, "Advertised")
+        XCTAssertEqual(m.groupAutoSwitch, .on)
+        renderWiFi(s, "airplay_advertised")
+        renderInputs(model(), s, "wifi_beside_bluetooth")
+    }
+
+    func testAirPlayOnWithAutoSwitchOff() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x01
+        let s = wifiSwitches()
+        XCTAssertEqual(s.wifiInputs(inputSource: INPUT_SOURCE_USB).item(WirelessSources.airplay)?.status?.word, "Standby")
+        renderWiFi(s, "airplay_standby")
+    }
+
+    func testAirPlayStreamingAsTheInput() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x09
+        radio.airplayLive = 0x0F
+        radio.airplayIsSource = true
+        let s = wifiSwitches()
+        let m = s.wifiInputs(inputSource: INPUT_SOURCE_AIRPLAY)
+        XCTAssertTrue(m.item(WirelessSources.airplay)!.locked)
+        XCTAssertTrue(m.writes(enable: WirelessSources.airplay, false).isEmpty, "the UI never asks")
+        renderWiFi(s, "airplay_streaming_input", inputSource: INPUT_SOURCE_AIRPLAY)
+    }
+
+    /// A race the lock cannot see (another Console switched the input): the refusal is worded and nothing sticks.
+    func testOffRefusedWhileTheInput() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x01
+        radio.airplayIsSource = true
+        let s = wifiSwitches()
+        var done = false
+        s.writeWiFiInputs([(WirelessSources.airplay, 0x00)]) { done = true }
+        XCTAssertEqual(s.wifiInputs(inputSource: nil).item(WirelessSources.airplay)?.enabled, false, "shows at once")
+        spin(until: { done })
+        XCTAssertEqual(s.wifiInputsError, WiFiInputsRefusal(index: WirelessSources.airplay, message: "AirPlay is the input source. Choose another source before turning AirPlay off."))
+        XCTAssertEqual(radio.airplay, 0x01)
+        spin(until: { s.wifiPending.entries.isEmpty })
+        XCTAssertEqual(s.wifiInputs(inputSource: nil).item(WirelessSources.airplay)?.enabled, true, "the device's value is back")
+        renderWiFi(s, "airplay_off_refused")
+    }
+
+    func testAirPlayOff() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x08
+        let s = wifiSwitches()
+        renderWiFi(s, "airplay_off")
+        var done = false
+        s.writeWiFiInputs(s.wifiInputs(inputSource: nil).writes(enable: WirelessSources.airplay, true)) { done = true }
+        spin(until: { done })
+        XCTAssertEqual(radio.sourceSets, [[1, 0x09]], "turning it on keeps the auto switch bit")
+    }
+
+    /// Two auto switch rows that disagree, as another client could leave them; one change makes them agree.
+    func testAutoSwitchMixed() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x09
+        radio.airplayLive = 0x02
+        radio.vban = 0x01
+        let s = wifiSwitches()
+        XCTAssertEqual(s.wifiInputs(inputSource: nil).groupAutoSwitch, .mixed)
+        renderWiFi(s, "auto_switch_mixed")
+        var done = false
+        s.writeWiFiInputs(s.wifiInputs(inputSource: nil).writes(autoSwitch: true)) { done = true }
+        spin(until: { done })
+        XCTAssertEqual(radio.sourceSets, [[2, 0x09]])
+        spin(until: { s.wifiPending.entries.isEmpty })
+        XCTAssertEqual(s.wifiInputs(inputSource: nil).groupAutoSwitch, .on)
+    }
+
+    /// The group write reaches a protocol that is off, one row SET at a time in display order.
+    func testAutoSwitchWritesOffRowsInOrder() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x01
+        radio.vban = 0x00
+        let s = wifiSwitches()
+        var done = false
+        s.writeWiFiInputs(s.wifiInputs(inputSource: nil).writes(autoSwitch: true)) { done = true }
+        spin(until: { done })
+        XCTAssertEqual(radio.sourceSets, [[1, 0x09], [2, 0x08]])
+        XCTAssertEqual(radio.vban, 0x08, "VBAN stays off and already carries the setting")
+    }
+
+    /// Firmware with a fourth row: Opus over RTP works with no app change.
+    func testOpusRowBuilt() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x09
+        radio.airplayLive = 0x02
+        radio.opus = 0x08
+        let s = wifiSwitches()
+        XCTAssertTrue(s.wifiInputs(inputSource: nil).item(WirelessSources.opusRTP)!.isAvailable)
+        renderWiFi(s, "opus_built")
+    }
+
+    /// Every shipping image without AirPlay: no Wi-Fi protocol is built, so the section does not show.
+    func testNoWiFiRowBuilt() {
+        pairedRadio(bonds: 1)
+        let s = wifiSwitches()
+        XCTAssertEqual(s.sources?.rows.count, 3)
+        XCTAssertFalse(s.wifiInputs(inputSource: nil).isShown)
+        renderInputs(model(), s, "wifi_none_built")
+    }
+
+    func testReadOnlyOverAWirelessLink() {
+        pairedRadio(bonds: 1)
+        radio.airplay = 0x09
+        radio.airplayLive = 0x02
+        let s = wifiSwitches(usb: false)
+        s.writeWiFiInputs([(WirelessSources.airplay, 0x08)])
+        XCTAssertTrue(s.wifiPending.entries.isEmpty, "no write leaves this Mac off USB")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertTrue(radio.sourceSets.isEmpty)
+        renderWiFi(s, "read_only", readOnly: true)
+    }
+
+    // MARK: Firmware before the source list
+
+    func testFirmwareWithoutSourceListAsksForAnUpdate() {
+        pairedRadio(bonds: 1)
+        radio.hasSourceList = false
+        let s = switches()
+        spin(until: { s.needsFirmwareUpdate })
+        XCTAssertTrue(s.needsFirmwareUpdate)
+        XCTAssertNil(s.bluetooth)
+        XCTAssertNil(s.sources)
+        renderInputs(model(), s, "bluetooth_needs_firmware_update")
     }
 
 }

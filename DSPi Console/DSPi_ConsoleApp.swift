@@ -79,22 +79,26 @@ class AppState: ObservableObject {
     /// change made on either shows on the other.
     lazy var wifiAdoption = WiFiAdoption(transport: transport, isLocalUSB: WirelessSettingsTab.isLocalUSB)
     lazy var wirelessSwitches: WirelessSwitches = {
-        // Auto switch predates control surface caps v23 (the Bluetooth triggers); the
-        // firmware version cannot tell them apart, since both shipped inside 1.1.7 beta 3.
-        let switches = WirelessSwitches(transport: transport, canWrite: WirelessSettingsTab.isLocalUSB,
-                                        autoSwitchFirmware: { [weak self] in
-                                            (self?.viewModel.csCaps.capsVersion ?? 0) >= 23
-                                        })
+        let switches = WirelessSwitches(transport: transport, canWrite: WirelessSettingsTab.isLocalUSB)
         switches.follow(wifiAdoption)
-        // The source picker offers Bluetooth only while its stored switch is on.
+        // The source picker offers Bluetooth and AirPlay only while their stored switches are on.
         bluetoothSourceSync = switches.$bluetooth.compactMap { $0?.sink }
             .sink { [weak self] on in
                 guard let vm = self?.viewModel, vm.bluetoothInputEnabled != on else { return }
                 vm.bluetoothInputEnabled = on
             }
+        // A Wi-Fi input switched on or off changes INPUT.SOURCES once applied; read it rather than wait.
+        airplaySourceSync = switches.$sources.compactMap { $0?.row(WirelessSources.airplay).map(\.enabled) }
+            .removeDuplicates()
+            .sink { [weak self] on in
+                guard let vm = self?.viewModel, vm.airplayInputEnabled != on else { return }
+                vm.airplayInputEnabled = on
+                DispatchQueue.global(qos: .userInitiated).async { vm.fetchInputSources() }
+            }
         return switches
     }()
     private var bluetoothSourceSync: AnyCancellable?
+    private var airplaySourceSync: AnyCancellable?
 
     /// The path to the selected device, for the status row and for disabling
     /// wired-only controls.  Fed by the transports.
@@ -8184,7 +8188,8 @@ struct HardwareSettingsTab: View {
         return BluetoothInputSection(adoption: AppState.shared.wifiAdoption,
                                      switches: AppState.shared.wirelessSwitches,
                                      readOnly: !WirelessSettingsTab.isLocalUSB(),
-                                     isInputSource: vm.inputSource == INPUT_SOURCE_BLUETOOTH)
+                                     isInputSource: vm.inputSource == INPUT_SOURCE_BLUETOOTH,
+                                     inputSource: vm.inputSource)
     }
 
     @ObservedObject private var vm = AppState.shared.viewModel
@@ -8688,7 +8693,8 @@ struct HardwareSettingsTab: View {
         }
         // The playout status reads differently once Bluetooth is or stops being the source.
         .onChange(of: vm.inputSource) { old, new in
-            guard bluetoothDevice != nil, old == INPUT_SOURCE_BLUETOOTH || new == INPUT_SOURCE_BLUETOOTH else { return }
+            let wireless = [INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY]
+            guard bluetoothDevice != nil, wireless.contains(old) || wireless.contains(new) else { return }
             AppState.shared.wirelessSwitches.refresh()
         }
     }
@@ -9504,7 +9510,7 @@ struct HardwareSettingsTab: View {
                     // Not `id: \.self`: a bare source number collides with the
                     // S/PDIF and I2S pin rows' 0-based ids in this Form, and
                     // focusing USB's field (source 0) scrolled to "S/PDIF 1".
-                    ForEach(vm.allInputSources.map(InputSourceNameRow.ID.init)) { row in
+                    ForEach(vm.nameableInputSources.map(InputSourceNameRow.ID.init)) { row in
                         InputSourceNameRow(source: row.source)
                     }
                 } header: {

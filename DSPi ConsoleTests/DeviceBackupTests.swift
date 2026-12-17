@@ -160,6 +160,25 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertEqual(b.presets[0].slot, 2)
     }
 
+    /// A Wi-Fi country in a file (hand-edited or from another client) is ignored:
+    /// the country is fixed in the firmware, so a restore never writes it.
+    func testWiFiCountryInABackupIsSkipped() throws {
+        let json = """
+        {
+          "schema": 1,
+          "device": {"name": "Den"},
+          "presets": [],
+          "wireless": {"bluetoothConfig": 7, "country": "GB", "wifiCountry": "GB"}
+        }
+        """
+        let b = try DeviceBackupFile.decode(Data(json.utf8))
+        XCTAssertEqual(b.wireless?.restoreSettings,
+                       [.init(source: WirelessSources.bluetooth, settings: 7)])
+        let again = try JSONSerialization.jsonObject(with: DeviceBackupFile.encode(b)) as! [String: Any]
+        XCTAssertEqual(Set((again["wireless"] as! [String: Any]).keys), ["bluetoothConfig"])
+        XCTAssertFalse(String(decoding: try DeviceBackupFile.encode(b), as: UTF8.self).lowercased().contains("country"))
+    }
+
     func testMissingSectionsAndBadEntriesAreTolerated() throws {
         let json = """
         {

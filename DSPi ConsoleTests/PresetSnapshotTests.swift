@@ -39,6 +39,7 @@ final class PresetSnapshotTests: XCTestCase {
             loudnessOutputMask: LOUDNESS_DEFAULT_OUTPUT_MASK,
             loudnessRefSPL: 80,
             loudnessIntensity: 0,
+            loudnessTreble: true,
             crossfeedEnabled: false,
             crossfeedPreset: 0,
             crossfeedFreq: 700,

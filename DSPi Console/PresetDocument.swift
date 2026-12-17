@@ -158,6 +158,7 @@ struct PresetDocument: Codable {
         var refSpl: Float = 83
         var intensityPct: Float = 100
         var outputMask: Int = Int(LOUDNESS_DEFAULT_OUTPUT_MASK)
+        var trebleEnabled = true
 
         init() {}
 
@@ -167,6 +168,7 @@ struct PresetDocument: Codable {
             refSpl = c.value(.refSpl, 83)
             intensityPct = c.value(.intensityPct, 100)
             outputMask = c.value(.outputMask, Int(LOUDNESS_DEFAULT_OUTPUT_MASK))
+            trebleEnabled = c.value(.trebleEnabled, true)
         }
     }
 

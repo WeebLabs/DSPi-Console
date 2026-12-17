@@ -216,7 +216,8 @@ struct LoudnessView: View {
                 // graph alone rather than the whole window.
                 LiveGraphHost(flexibleHeight: true) {
                     LoudnessGraphPane(
-                        base: .init(refSPL: loudness.refSPL, intensity: loudness.intensity),
+                        base: .init(refSPL: loudness.refSPL, intensity: loudness.intensity,
+                                     treble: loudness.trebleEnabled || !vm.loudnessTrebleSupported),
                         isEnabled: vm.loudnessEnabled, live: graphLive)
                     .padding(8)
                 }
@@ -264,6 +265,25 @@ struct LoudnessView: View {
                 live: { v in vm.sendFloatParamToDevice(VC.DYN.LOUDNESS_INTENSITY, v); graphLive.set(.intensity, v) },
                 set: { vm.setLoudnessIntensity($0) }
             )
+
+            if vm.loudnessTrebleSupported {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Treble", isOn: Binding(
+                        get: { loudness.trebleEnabled },
+                        set: { vm.setLoudnessTreble($0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11, weight: .medium))
+                    .disabled(!vm.isDeviceConnected)
+
+                    Text("Turn off to compensate the bass only and leave the treble untouched.")
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 
@@ -361,7 +381,7 @@ enum LoudnessGraphKey: Hashable { case refSPL, intensity }
 /// The compensation curve, resolving live overrides over the committed values.
 /// Lives in a `LiveGraphHost`, so a live update costs the layout of this view alone.
 private struct LoudnessGraphPane: View {
-    struct Base: Equatable { var refSPL, intensity: Float }
+    struct Base: Equatable { var refSPL, intensity: Float; var treble: Bool }
     let base: Base
     let isEnabled: Bool
     @ObservedObject var live: GraphLive<LoudnessGraphKey>
@@ -370,6 +390,7 @@ private struct LoudnessGraphPane: View {
         CompensationCurveView(
             refSPL: live[.refSPL, or: base.refSPL],
             intensity: live[.intensity, or: base.intensity],
+            treble: base.treble,
             isEnabled: isEnabled
         )
         .onChange(of: base) { _ in live.clear() }
@@ -379,6 +400,7 @@ private struct LoudnessGraphPane: View {
 private struct CompensationCurveView: View {
     let refSPL: Float
     let intensity: Float
+    let treble: Bool
     let isEnabled: Bool
 
     // Fixed visualization volume to show representative curve
@@ -393,7 +415,8 @@ private struct CompensationCurveView: View {
         if effectivePhon > refSPL { effectivePhon = refSPL }
         
         return isoTable.map { data in
-            let gain = loudnessCompensationDB(
+            // Bass only: the device leaves everything above the bass shelf flat.
+            let gain = !treble && data.f > 1000 ? 0 : loudnessCompensationDB(
                 tf: data.tf, af: data.af, lu: data.lu,
                 refSPL: refSPL, effectivePhon: effectivePhon,
                 intensity: intensity

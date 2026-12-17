@@ -100,6 +100,7 @@ struct SpdifRxStatus {
         case INPUT_SOURCE_I2S:    return "I2S"
         case INPUT_SOURCE_ADAT:   return "ADAT"
         case INPUT_SOURCE_BLUETOOTH: return "Bluetooth"
+        case INPUT_SOURCE_AIRPLAY: return "AirPlay"
         default: return "USB"
         }
     }
@@ -294,6 +295,12 @@ class StatsViewModel: ObservableObject {
     @Published var i2sSlaveStatus: I2sSlaveStatus = I2sSlaveStatus()
     @Published var i2sClockModeSupported: Bool = false
 
+    /// Wireless input health, read only while that source is the input; nil hides its section.
+    @Published var bluetoothStats: BluetoothStreamStats? = nil
+    @Published var airplayStats: AirPlayStreamStats? = nil
+    /// INPUT.SPDIF_RX_STATUS byte 1 from the last poll; fetch queue only.
+    private var polledInputSource = -1
+
     private var previousStarvationTotal: UInt32? = nil
     /// Whether buffer fill is shown against the 512-frame ring.  Set with the
     /// ring health read, the feature gate for that ring size; fetch queue only.
@@ -434,6 +441,30 @@ class StatsViewModel: ObservableObject {
         fetchLgSoundSyncStatus()
         fetchAdatStatus()
         fetchI2SSlaveStatus()
+        fetchWirelessStats()
+    }
+
+    private func fetchWirelessStats() {
+        guard let transport = transport, isConnected else { return }
+        var bt: BluetoothStreamStats? = nil
+        var ap: AirPlayStreamStats? = nil
+        if polledInputSource == INPUT_SOURCE_BLUETOOTH {
+            let read = transport.poll(VC.RADIO.BT_AUDIO_STATUS, length: BluetoothStreamStats.audioLength)
+            if case .failure(let s) = read, s.isPollLoss { return }
+            let aac = transport.implements(VC.RADIO.BT_AAC_STATUS, set: false) == true
+                ? transport.pollData(VC.RADIO.BT_AAC_STATUS, length: BluetoothStreamStats.aacLength) : nil
+            bt = (try? read.get()).flatMap { BluetoothStreamStats.fromData(audio: $0, aac: aac) }
+        } else if polledInputSource == INPUT_SOURCE_AIRPLAY {
+            let read = transport.poll(VC.RADIO.AIRPLAY_STATUS, length: AirPlayStreamStats.statusLength)
+            if case .failure(let s) = read, s.isPollLoss { return }
+            let stream = transport.pollData(VC.RADIO.AIRPLAY_STREAM, length: AirPlayStreamStats.streamLength)
+            let wifi = transport.pollData(VC.RADIO.WIFI_STATUS, length: RadioReplies.wifiStatusLength)
+            ap = (try? read.get()).flatMap { AirPlayStreamStats.fromData(status: $0, stream: stream, wifi: wifi) }
+        }
+        DispatchQueue.main.async {
+            if self.bluetoothStats != bt { self.bluetoothStats = bt }
+            if self.airplayStats != ap { self.airplayStats = ap }
+        }
     }
 
     private func fetchRingHealth() {
@@ -598,6 +629,7 @@ class StatsViewModel: ObservableObject {
         var status = SpdifRxStatus()
         status.state = data[0]
         status.inputSource = data[1]
+        polledInputSource = Int(data[1])
         status.lockCount = data[2]
         status.lossCount = data[3]
         status.sampleRate = data.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
@@ -770,8 +802,9 @@ struct StatsView: View {
 
     /// Whether the device reports any optional input or interface section.
     private var hasInterfaceSections: Bool {
-        vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported || showI2sSlave
+        vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported || showI2sSlave || hasWireless
     }
+    private var hasWireless: Bool { vm.bluetoothStats != nil || vm.airplayStats != nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -825,6 +858,14 @@ struct StatsView: View {
                             if showI2sSlave {
                                 if vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported { Divider() }
                                 i2sSlaveSection
+                            }
+                            if let bt = vm.bluetoothStats {
+                                if vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported || showI2sSlave { Divider() }
+                                bluetoothSection(bt)
+                            }
+                            if let ap = vm.airplayStats {
+                                if vm.inputSourceSupported || vm.lgSoundSyncSupported || vm.adatSupported || showI2sSlave { Divider() }
+                                airplaySection(ap)
                             }
                         }
                         .toolColumn()
@@ -1005,6 +1046,51 @@ struct StatsView: View {
                 // Slip count should stay 0; nonzero flags a stalled main
                 // loop or DMA fault (spec §"AdatStatus").
                 SystemInfoRow(title: "Slip Count", value: "\(vm.adatStatus.slipCount)")
+            }
+        }
+    }
+
+    private func bluetoothSection(_ s: BluetoothStreamStats) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionLabel("BLUETOOTH INPUT")
+            VStack(alignment: .leading, spacing: 6) {
+                stateRow("Playout", color: s.playoutColor, value: s.connected ? s.playoutString : "No Phone")
+                SystemInfoRow(title: "Codec", value: s.codecString)
+                SystemInfoRow(title: "Phone Signal", value: s.rssiDbm.map { "\($0) dBm" } ?? "-")
+                SystemInfoRow(title: "Buffer", value: String(format: "%.1f / %u ms", s.fillMs, s.depthMs))
+                SystemInfoRow(title: "Lowest Fill", value: "\(s.lowestFillFrames) frames")
+                SystemInfoRow(title: "Underruns", value: "\(s.underruns) (\(s.underrunMs) ms)",
+                              valueColor: s.underruns > 0 ? .orange : .primary)
+                SystemInfoRow(title: "Late Frames Dropped", value: "\(s.lateDropped)")
+                SystemInfoRow(title: "Sequence Gaps", value: "\(s.sequenceGaps)")
+                SystemInfoRow(title: "Bad Frames", value: "\(s.badFrames)")
+                SystemInfoRow(title: "Longest Arrival Gap", value: String(format: "%.1f ms", s.longestGapMs))
+                SystemInfoRow(title: "Clock Trim", value: String(format: "%+.2f ppm", s.trimPpm))
+                SystemInfoRow(title: "Decode CPU", value: String(format: "%.1f%%", s.cpuPercent))
+            }
+        }
+    }
+
+    private func airplaySection(_ s: AirPlayStreamStats) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionLabel("AIRPLAY INPUT")
+            VStack(alignment: .leading, spacing: 6) {
+                stateRow("Session", color: s.sessionColor, value: s.sessionString)
+                SystemInfoRow(title: "Sender", value: s.peer)
+                SystemInfoRow(title: "Playout", value: s.playoutString)
+                SystemInfoRow(title: "Latency", value: "\(s.latencyMs) ms")
+                SystemInfoRow(title: "Buffer", value: String(format: "%.0f ms", Double(s.ringPackets) * AirPlayStreamStats.packetMs))
+                SystemInfoRow(title: "Underruns", value: "\(s.underruns)",
+                              valueColor: s.underruns > 0 ? .orange : .primary)
+                SystemInfoRow(title: "Missed Audio", value: String(format: "%.0f ms", s.missedMs),
+                              valueColor: s.missedPackets > 0 ? .orange : .primary)
+                SystemInfoRow(title: "Resends", value: "\(s.resendsReceived) of \(s.resendsAsked)")
+                SystemInfoRow(title: "Longest Arrival Gap", value: String(format: "%.1f ms", s.longestGapMs))
+                SystemInfoRow(title: "Worst Lateness", value: String(format: "%.1f ms", s.worstLatenessMs))
+                SystemInfoRow(title: "Sender Clock", value: String(format: "%+.2f ppm", s.senderPpm))
+                SystemInfoRow(title: "Wi-Fi Signal", value: wirelessSignalString(s.wifiRssi))
+                SystemInfoRow(title: "Wi-Fi Channel", value: s.wifiChannel == 0 ? "-" : "\(s.wifiChannel)")
+                SystemInfoRow(title: "Wi-Fi Drops", value: "\(s.wifiLosses)")
             }
         }
     }

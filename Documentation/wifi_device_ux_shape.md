@@ -38,6 +38,9 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 |  [wifi]     Network          ExampleNet               [Change...] |
 |             Connected, signal good (-58 dBm), channel 6           |
 |  [network]  Address          192.0.2.40                           |
+|  [flag]     Country          Germany (DE)                         |
+|             Built into the firmware. Sets the channels the radio  |
+|             may use.                                              |
 |  [power]    Join this network                          [ (o)  ]   |
 |                                                                   |
 | [antenna] Wi-Fi Control                     ( Active )   [ (o) ]  |
@@ -65,7 +68,6 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 |  Network name   [ExampleNet           ]       |
 |  Password       [••••••••             ] [eye] |
 |  Security       [Automatic        v]          |
-|  Country        [Automatic        v]          |
 |                                               |
 |  ( progress line: Sending network... )        |
 |                              [Cancel] [Join]  |
@@ -75,6 +77,7 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 - Network name is typed. A Scan button (RADIO.WIFI_SCAN) is a later addition. Open question.
 - The password field is a `SecureField`. It is cleared when the sheet closes, whatever the outcome, and never prefilled. Console does not store it.
 - Join stays disabled until the name is 1 to 32 bytes and the password is empty (open network) or 8 to 63 characters or 64 hex digits.
+- No country field. *Updated 2026-12-17: the Wi-Fi country is one code fixed in the firmware, and `RADIO.WIFI_COUNTRY` is read only. Console never writes it, on any firmware.*
 
 ### 2.2 Device picker and status row (existing, extended)
 
@@ -109,14 +112,65 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 +------------------------------------------------------------------+
 ```
 
-- Shown only when the connected build implements `RADIO.BT_CONFIG`. The Inputs page itself is listed when the device answers the input source probe or implements `RADIO.BT_CONFIG`, so a radio build never loses its Bluetooth settings to a hidden page.
+- Shown only on radio builds: the connected build implements `RADIO.WL_SOURCES`, or, on firmware from before it, `RADIO.BT_AUDIO_STATUS` (then the section is the update note in 2.4). The Inputs page itself is listed when the device answers the input source probe or the section is shown, so a radio build never loses its Bluetooth settings to a hidden page. *Updated 2026-12-16: `RADIO.BT_CONFIG` is retired.*
 - Writes go over local USB only. Over Wi-Fi or through a hub the section keeps showing the device's values, every control is disabled with the tooltip "Available over USB only.", and the section opens with the caption "Connect over USB to change these settings."
 - The live state, shown as a pill on the old Wireless page, is a Status row with a coloured dot, as the I2S and ADAT lock rows show theirs.
 - The section and the Wireless page share one `WiFiAdoption` and one `WirelessSwitches` (`AppState`). The switches re-read the Bluetooth state when a pairing or wireless reset ends, whichever page started it.
 - The Forget Bluetooth Pairings confirmation is a modal `NSAlert`, as the I2S clock mode switch on the same page uses.
-- *Updated 2026-12-06.* Bluetooth is input source 7. It is listed wherever the other sources are (sidebar Source picker, Source Names, the Statistics window's active source, preset apply) on boards that answer `RADIO.BT_CONFIG`, and the picker offers it only while the sink switch is on, as it offers a wired source only while its input block is on. Bluetooth is stereo, so the input strips follow the two-channel layout.
+- *Updated 2026-12-06.* Bluetooth is input source 7. It is listed wherever the other sources are (sidebar Source picker, Source Names, the Statistics window's active source, preset apply) on radio builds, and the picker offers it only while the sink switch is on, as it offers a wired source only while its input block is on. Bluetooth is stereo, so the input strips follow the two-channel layout.
 - Copy calls the unit "this DSPi" wherever it meets the Bluetooth devices that pair with it, so "device" always means the phone, tablet or computer.
 - Unapplied edits live in the shared `WirelessSwitches`, not the view. A refresh never drops them; a confirmed pairing or wireless reset that the device carried out, a device switch or a reconnect does, and so does a refresh that finds the device already holds them.
+
+### 2.4 Wireless sources (`RADIO.WL_SOURCES`)
+
+*Added 2026-12-16.* Firmware 1.1.7 (81a5825) replaced `RADIO.BT_CONFIG` and `RADIO.AIRPLAY_CONFIG` with one list of wireless audio sources, row 0 Bluetooth, row 1 AirPlay, row 2 VBAN (firmware `wireless_sources_spec.md`). Console reads it into `WirelessSources` (`WiFi/WirelessSources.swift`) and writes one row per SET.
+
+- **Two sections.** *Updated 2026-12-17.* Row 0 is the Bluetooth Input section (2.3). Every other row belongs to the Wi-Fi Inputs section (2.7), which replaced the AirPlay Input section.
+- **Auto Switch** on Bluetooth shows only when the row reports the capability. Copy: "Reachable while another input is selected. A device that starts playing takes the input, and the previous input comes back when it disconnects."
+- **Live state** comes from the row's live bits, beside the Bluetooth playout already read from `RADIO.BT_AUDIO_STATUS`. Status detail "Switched here automatically" when the auto switch moved the input (return armed), "Reachable while another input is selected" when Bluetooth is reachable from another input.
+- **Read length.** *Added 2026-12-17.* Console asks for 36 bytes (room for eight rows). The device answers only the rows it has and the parser takes the count from the header, so a firmware that adds a row needs no app change.
+- **Pending write (Bluetooth).** The controls show the row's "in effect" byte. While the row's own write-queued bit is set, the line left of Revert reads "Saving to the device..." with a small spinner, and the model re-reads every 0.25 s (up to 6 s) until the device has stored it. Another radio setting queued (header flag 1) does not show here.
+- **Refusals.** `VC_ERR_STATE` on turning a source off: "Bluetooth is the input source. Choose another source before turning this input off." and, for any Wi-Fi row, "<Name> is the input source. Choose another source before turning <Name> off." `VC_ERR_UNSUPPORTED`: "This firmware does not include <Name>." `VC_ERR_VALUE`: "This firmware does not accept that <Name> setting." Anything else uses the generic refusal text. Bluetooth shows them left of Revert and Apply; the Wi-Fi Inputs section shows them in orange under the row that was refused. *Updated 2026-12-17.*
+- **Firmware before the list** (1.1.7 beta 1 to 3, `BT_CONFIG` and no `WL_SOURCES`). Console and firmware ship as a matched pair and Console offers the update, so there is no `BT_CONFIG` path: the generated command table no longer has it. The Bluetooth Input section is one row, "Firmware Update Needed" / "Update the firmware to change Bluetooth input settings.", and Bluetooth is not offered in the Source picker.
+- **Backups.** The `wireless` block carries `sources` (each built row's settings in effect) and still writes `bluetoothConfig` (the Bluetooth row byte) so older Console builds can restore it. A file with only `bluetoothConfig`, from an earlier Console, restores as the Bluetooth row. Bits a row does not take are dropped with a note, and a row the device does not build is skipped with a note when the file had it on. The restore step is titled "Wireless inputs".
+
+### 2.5 AirPlay as input source 8
+
+*Added 2026-12-16 (owner approved). Updated 2026-12-16.* AirPlay is `INPUT_SOURCE_AIRPLAY` 8 on RP2350 images built with AirPlay. Firmware with `INPUT.SOURCES` says directly whether AirPlay exists and is selectable (section 2.6). On firmware without it, Console reads `RADIO.WL_SOURCES` (`fetchWirelessInputConfig()`), offers AirPlay only when the AirPlay row reports "built" and "an input on this platform" (RP2040 AirPlay images report built without the input bit, as `airplay_selectable()` is false there), and treats the row's enable bit as the source's block, as it does for Bluetooth.
+
+- **Picker.** AirPlay follows Bluetooth in the Source picker, titled "AirPlay", offered only while enabled. Off, it is hidden like Bluetooth with its sink off, and still shown while it is the live source.
+- **Refusal.** Picking it after another Console turned it off: "AirPlay input is off. Turn it on in Settings > Inputs.", then the switch is re-read.
+- **Auto switch and return** arrive as the `input_config.input_source` PARAM_CHANGED notification, which moves the picker, as for Bluetooth. The Inputs page re-reads the source list when the input moves to or from AirPlay.
+- **Settings** live in the Wi-Fi Inputs section (2.7). *Updated 2026-12-17.* The switch is held on while AirPlay is the input. When the AirPlay row's enable bit changes, Console also re-reads `INPUT.SOURCES` so the picker follows without waiting for the event.
+- **No name.** The firmware's name table has 8 slots (0 to 7) and no entry for AirPlay, so AirPlay has no Source Names row, no rename menu, nothing in a backup's source names and never a name read. Its title is always "AirPlay".
+- **Stereo.** The input strips use the two-channel layout, as for Bluetooth. Rate and output latency come from the device's own reports; the firmware runs 0.67 and 1 ms as 2 ms while AirPlay (or Bluetooth) is the input and says so per option in `OUTPUT.LATENCY` options, which Console already shows. No extra copy was added, as none exists for Bluetooth.
+- **Presets.** A preset naming AirPlay keeps source 8; applying it where AirPlay is off or absent is skipped with the same wording as Bluetooth ("Input source AirPlay (the AirPlay input is off; turn it on in Settings > Inputs)").
+
+### 2.6 How the Source picker decides what to offer
+
+*Added 2026-12-16.* Firmware with `INPUT.SOURCES` (0x0313, INPUT page revision 3) answers two little-endian u16 masks: bit n of the first is set when source n exists in the build, bit n of the second when a SET of `INPUT.SOURCE` to n would be accepted now. Console holds them in `deviceInputSourceMasks` and derives everything from `inputSourceMasks`.
+
+- **Picker.** The sources in the selectable mask, in menu order (USB, S/PDIF 1 to 4, I2S, ADAT, Bluetooth, AirPlay), plus the live source even when it is no longer selectable. Source Names lists the valid mask.
+- **Valid means the board can ever offer it.** ADAT is clear on RP2040, and Bluetooth and AirPlay are clear when no radio is fitted, so such a board has no Source Names row for them. Before this, a radio image with no radio fitted still listed Bluetooth, because its `RADIO.WL_SOURCES` row reports built and input either way. Console trusts the mask as it arrives, keeping selectable within valid. A preset naming a source outside the valid mask is skipped as "this device has no ... input".
+- **Older firmware.** When the command is absent from `SYS.PAGE_COMMANDS`, or the read fails or is short, `fallbackInputSourceMasks` builds the same two masks from the individual settings (S/PDIF block switch and count, I2S enable, ADAT enable and pin, the Bluetooth and AirPlay rows of `RADIO.WL_SOURCES`). The picker reads the masks either way, so there is one code path.
+- **Updates.** *Updated 2026-12-16.* The firmware pushes `NOTIFY_EVT_INPUT_SOURCES` (0x16, 8 bytes, bytes 4 to 7 the GET reply) within about 50 ms of any change from any cause, coalesced, latest wins, never at boot. Console applies it directly over USB, a Link hub and Wi-Fi alike. The masks are also read on connect and on every full resync (BULK_INVALIDATED, a Link RESYNC, a refused write), which covers a missed event. A read already in flight when an event arrives drops its answer, so it cannot put older masks back. Older firmware never sends the event and the fallback rebuilds the masks from settings that already update live.
+- **Refusal copy** ("AirPlay input is off. Turn it on in Settings > Inputs.") still comes from the per-source reason, which the masks do not carry. The Bluetooth and Wi-Fi Inputs settings sections stay driven by `RADIO.WL_SOURCES`.
+
+### 2.7 Wi-Fi Inputs section
+
+*Added 2026-12-17.* One section on the Inputs page, after Bluetooth Input, for every Wi-Fi audio protocol: the Bluetooth section's equal for the network side. Model in `WiFi/WiFiInputs.swift` (pure, unit tested), view in `WiFi/WiFiInputsSection.swift`.
+
+- **Rows.** Console keeps a catalogue of the Wi-Fi protocols it can name, in display order: AirPlay (row 1), VBAN (row 2), Opus over RTP (row 3, the next row the firmware will add). Each entry is matched to the device's row of the same index. A row index the device reports and the catalogue lacks is still listed, as "Wireless source <n>", so the list stays device driven.
+- **Available rows** (built and an input on this platform) show the icon, name, a one-line description, the live status (dot and word, as the Bluetooth Status row) and a switch. Descriptions: AirPlay "Play from a Mac, iPhone or iPad on this network.", VBAN "Play from Voicemeeter and other VBAN senders.", Opus over RTP "Play Opus streams sent over RTP from a computer."
+- **Unavailable rows** (no row, or a row not built) collapse to one quiet line below the working rows: a dimmed tile, the name, and "Not in this firmware" (built but not an input here: "Not available on this device") at the trailing edge. No switch and no description; the description is the tooltip. VoiceOver reads "<Name>, Unavailable, not in this firmware". They stay listed so the section reads as the list of supported protocols. *Updated 2026-12-17 (redesign).*
+- **Layout.** *Redesigned 2026-12-17.* A list, one row per protocol: a 28 pt rounded tile with the protocol glyph (accent-tinted while on), the name with the status as a small capsule (dot and word) beside it, the description below at full width, and the switch at the trailing edge, so every switch lines up whatever the status word. A new protocol is one catalogue entry and needs no view change.
+- **Section shown** only while at least one protocol is available. Images without AirPlay (every RP2040 image, RP2350 images built without it) show no Wi-Fi Inputs section at all, so they never see a list of protocols that cannot work.
+- **Status words.** Switching (yellow, "A stream is waiting for the input"), Playing (green) or Waiting (yellow, "No audio yet") while it is the input, the reachable word (AirPlay "Advertised", others "Listening", green) when reachable from another input, Inactive (orange, "Not reachable on the network now") when auto switch is on yet it is not reachable, Standby (grey, "<word> only while it is the input") when auto switch is off. Off shows no status.
+- **In-use lock.** While a protocol is the input (live bit 1) or the Source picker has it selected (which covers the pending input), its switch is disabled and a lock line reads "In use as the input" (", switched here automatically" when a return is armed). The tooltip carries the refusal text. A `VC_ERR_STATE` that still arrives (another Console changed the input) shows under the row and the switch returns to the device's value.
+- **Auto Switch** is one switch in its own group below the protocol list (it governs the list, so it is not drawn as one of its rows), with the same tile column, a line naming the protocols it applies to ("Applies to AirPlay and VBAN."), and the footer under it. It is shown when any available row has the capability. It writes bit 8 to every such row, including rows that are off: the firmware stores AirPlay's auto switch separately from its enable and takes it on an off row (`radio_wl_sources_set`), so a protocol turned on later already agrees. When the rows disagree (another client set them), the switch shows off with "On for AirPlay, off for VBAN. Changing it sets them all." in place of the scope line and the next change writes only the rows that differ. Caption: "When on, a sender that starts playing takes the input until it stops. When off, a protocol is reachable only while it is the input."
+- **Writes are immediate,** one row SET each, sent in display order on the radio queue (`WirelessSwitches.writeWiFiInputs`). There is no Apply: each switch is one setting with no interplay, unlike Bluetooth's three related bits. The new value shows at once and is held in `WiFiInputsPending` until a read queued after the write reports it, so a read already in flight cannot flip a switch back. A refusal drops only its own row's value. While a write is in flight or any row reports its write queued, the section header shows a small spinner (the Wireless page's loading pattern), and the list is re-read every 0.25 s until the device has stored it.
+- **Off USB.** `WL_SOURCES` SET is USB only. Over Wi-Fi, Bluetooth control or a Link hub, the section shows the wired-only caption at the top, every switch is disabled with the "Available over USB only." tooltip, and no write is sent.
+- **Not here.** AirPlay stream health stays in the Statistics window (Stats for Nerds); the AirPlay latency setting (`RADIO.AIRPLAY_STREAM` SET) has no control in Console.
 
 ## 3. States and copy
 
@@ -130,6 +184,8 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Joining | Network row value with a spinner | "Connecting to ExampleNet..." |
 | Joined | Signal words from RSSI: good (-60 or better), fair (-61 to -72), weak (below -72) | "Connected, signal good (-58 dBm), channel 6" |
 | Joined, no address | Amber text | "Connected, waiting for an address from the router" |
+| Country row (shown when `RADIO.WIFI_COUNTRY` answers) | Read only; the code in use named in the Mac's language, XX as "Worldwide (XX)". The stored bytes are ignored. *Added 2026-12-17.* | Caption "Built into the firmware. Sets the channels the radio may use." |
+| Country refused (flag 1) | Caption in orange instead | "The radio refused the firmware's country, so it uses worldwide channels only. Networks on some channels may not be found." |
 | Wrong password | Red line under the row, sheet reopens on Change... | "The password was not accepted. Check it and try again." |
 | Network not found | Red line | "ExampleNet was not found. Check the name and that the network is in range." |
 | No address (timeout) | Red line | "Joined ExampleNet but the router gave no address. Check that DHCP is on." |
@@ -146,7 +202,7 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Control on, Wi-Fi not joined | Pill **Inactive** | "Inactive until the device joins a network." |
 | Applying | Apply row spinner, as Control Interfaces | "Saving to the device..." |
 | Reset row (WIFI_FORGET scope 1) | Last section before the closing caption, button **Reset...** | "Removes the network, turns off Wi-Fi control and the Bluetooth input, and forgets every Bluetooth pairing." |
-| Reset confirm | Alert | Title "Reset wireless settings?" Body names the network, Wi-Fi control, the Bluetooth input, pairings and country, then that this Mac cannot reach the device over Wi-Fi until control is on again and that each Bluetooth device must forget this DSPi. Buttons **Reset** / **Cancel**. Once the device accepts it, Console drops its token and Wi-Fi record for the device. |
+| Reset confirm | Alert | Title "Reset wireless settings?" Body names the network, Wi-Fi control, the Bluetooth input and pairings, then that this Mac cannot reach the device over Wi-Fi until control is on again and that each Bluetooth device must forget this DSPi. Buttons **Reset** / **Cancel**. Once the device accepts it, Console drops its token and Wi-Fi record for the device. |
 | Reached over Wi-Fi (state W) | Every control disabled, a banner row at the top | "Connect the device over USB to change wireless settings. Changes made over Wi-Fi could cut off the connection they travel on." |
 
 ### Inputs page, Bluetooth Input section
@@ -166,6 +222,21 @@ A DSPi owner with a Pico W or Pico 2 W build wants to put the board somewhere wi
 | Pairings forgotten | Green line in the section | "Pairings forgotten. On each device, forget this DSPi before pairing it again." |
 | Edits not yet applied | Apply row | "Unapplied changes", then "Saved to the device" or the refusal in orange |
 | Not on local USB | Caption at the top, every control disabled | "Connect over USB to change these settings." Tooltip "Available over USB only." |
+
+### Inputs page, Wi-Fi Inputs section
+
+*Added 2026-12-17.* See 2.7.
+
+| State | What shows | Copy |
+|---|---|---|
+| AirPlay on, advertised | Green dot beside the switch | **Advertised** |
+| AirPlay on, auto switch off | Grey dot, line under the description | **Standby**, "Advertised only while it is the input" |
+| AirPlay is the input | Green or yellow dot, switch disabled, lock line | **Playing** / **Waiting**, "In use as the input" (", switched here automatically") |
+| AirPlay off | Switch off, no status | |
+| Rows disagree on auto switch | Auto Switch off, extra line | "Set differently for each protocol. Changing it sets them all." |
+| Protocol not built | Full row greyed, switch off and inert, no dot | "Not in this firmware" under the description |
+| Write refused | Orange line under that row | The refusal text in 2.4 |
+| No protocol available | Section hidden | |
 
 ### Device picker and status row
 
@@ -207,7 +278,7 @@ The access messages are the strings in `WiFiAccessProblem.userMessage` (`WiFiWir
 ## 5. Scope and anti-goals
 
 - In: the Wireless page, the Bluetooth Input section of the Inputs page, the join sheet, the picker glyph and route, dot states, notices, wired-only disabling.
-- Out: AirPlay settings (the registry has `RADIO.AIRPLAY_CONFIG`; a third section later), Wi-Fi scan list, a per-device Wi-Fi diagnostics view (the bench counters in `RADIO.CTRL_STATUS`), multi-device hubs.
+- Out: Wi-Fi scan list, a per-device Wi-Fi diagnostics view (the bench counters in `RADIO.CTRL_STATUS`), multi-device hubs.
 - Never: show or copy the token, keep the password, offer firmware install over Wi-Fi, render light mode.
 
 ## 6. Open decisions for the owner

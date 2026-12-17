@@ -33,10 +33,13 @@ private final class FakeRadioDevice: DeviceTransport {
     var storedPort: UInt16 = 0
     /// Statuses to answer SETs of a command with, in order, before applying one.
     var setScript: [UInt16: [LinkStatus]] = [:]
-    /// Stored Bluetooth pairings (BT_AUDIO_STATUS byte 25) and BT_CONFIG.
+    /// Stored Bluetooth pairings (BT_AUDIO_STATUS byte 25) and the WL_SOURCES Bluetooth row.
     var bonds: UInt8 = 0
     var btConfig: UInt8 = 0
-    var country: [UInt8] = Array("XX".utf8)
+    /// RADIO.WIFI_COUNTRY GET: the code in use and the "refused, fell back to XX" flag.
+    var countryInUse: [UInt8] = Array("DE".utf8)
+    var countryRefused = false
+    var countryAnswers = true
     var wifiEnable = true
     /// A queued write never lands, as a stuck flash write.
     var writeNeverLands = false
@@ -123,11 +126,16 @@ private final class FakeRadioDevice: DeviceTransport {
                 | (ctrlBits & 5 == 5 ? 8 : 0)
             put16(&out, 2, storedPort)
             put16(&out, 4, storedPort == 0 ? WiFiTuning.defaultPort : storedPort)
-        case VC.RADIO.BT_CONFIG.id:
-            out[0] = btConfig
+        case VC.RADIO.WL_SOURCES.id:
+            let reply = [UInt8](WLSourcesFixture.reply(bluetooth: .init(inEffect: btConfig)))
+            for (i, b) in reply.prefix(out.count).enumerated() { out[i] = b }
         case VC.RADIO.BT_AUDIO_STATUS.id:
             out[0] = btConfig & 1
             out[25] = bonds
+        case VC.RADIO.WIFI_COUNTRY.id:
+            guard countryAnswers else { return .failure(.vcUnknown) }
+            // Bytes 0-1 are the ignored stored code: deliberately different from the one in use.
+            out[0..<2] = [0x47, 0x42]; out[2..<4] = countryInUse[0..<2]; out[4] = countryRefused ? 1 : 0
         default:
             break
         }
@@ -158,7 +166,6 @@ private final class FakeRadioDevice: DeviceTransport {
         let b = [UInt8](data)
         switch id {
         case VC.RADIO.WIFI_SSID.id: staged = b
-        case VC.RADIO.WIFI_COUNTRY.id: pendingReads = 2
         case VC.RADIO.WIFI_COMMIT.id:
             ssid = staged; committed = true; joinPollsLeft = 1; pendingReads = 2; netPolls = 0
         case VC.RADIO.WIFI_FORGET.id:
@@ -168,7 +175,7 @@ private final class FakeRadioDevice: DeviceTransport {
                 ssid = []; committed = false; state = 0; reason = 0; pendingReads = 2
             case 1:
                 ssid = []; committed = false; state = 0; reason = 0
-                country = Array("XX".utf8); wifiEnable = true
+                wifiEnable = true
                 deviceToken = nil; ctrlBits = 0; storedPort = 0
                 btConfig = 0; bonds = 0; pendingReads = 2
             case 2:
@@ -276,18 +283,17 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertNil(first.ipAddress)
 
         let pass = newPassphrase()
-        m.join(ssid: "ExampleNet", passphrase: pass, security: .wpa2, country: "gb"); finish(m)
+        m.join(ssid: "ExampleNet", passphrase: pass, security: .wpa2); finish(m)
         XCTAssertEqual(m.state, .joined)
-        XCTAssertTrue(states.contains(.joining(.settingCountry)))
         XCTAssertEqual(m.snapshot?.ipAddress, "192.0.2.10")
         XCTAssertEqual(m.snapshot?.ssid, "ExampleNet")
         XCTAssertEqual(m.snapshot?.rssi, -50)
         XCTAssertEqual(m.snapshot?.channel, 6)
 
         let order = fake.sets.map { $0.command }
-        XCTAssertEqual(order, [VC.RADIO.WIFI_COUNTRY.id, VC.RADIO.WIFI_SSID.id, VC.RADIO.WIFI_PASSPHRASE.id,
+        XCTAssertEqual(order, [VC.RADIO.WIFI_SSID.id, VC.RADIO.WIFI_PASSPHRASE.id,
                                VC.RADIO.WIFI_PASSPHRASE.id, VC.RADIO.WIFI_COMMIT.id])
-        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_COUNTRY).first?.data, Data("GB".utf8))
+        XCTAssertTrue(fake.sets(of: VC.RADIO.WIFI_COUNTRY).isEmpty)
         XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_SSID).first?.data, Data("ExampleNet".utf8))
         let halves = fake.sets(of: VC.RADIO.WIFI_PASSPHRASE)
         XCTAssertEqual(halves.map { $0.value }, [0, 1])
@@ -420,8 +426,6 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertEqual(m.state, .failed(.invalidPassphrase))
         m.join(ssid: "ExampleNet", passphrase: "", security: .wpa3); finish(m)
         XCTAssertEqual(m.state, .failed(.invalidPassphrase))
-        m.join(ssid: "ExampleNet", passphrase: newPassphrase(), country: "G1"); finish(m)
-        XCTAssertEqual(m.state, .failed(.invalidCountry))
         m.enableControl(port: 80); finish(m)
         XCTAssertEqual(m.state, .failed(.invalidPort))
         XCTAssertTrue(fake.sets.isEmpty)
@@ -706,10 +710,45 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertTrue(records.all.isEmpty)
     }
 
+    // MARK: Country (read-only)
+
+    func testCountryInUseIsReadAndNeverWritten() {
+        let m = makeModel()
+        m.refresh(); finish(m)
+        XCTAssertEqual(m.snapshot?.country, RadioReplies.WiFiCountry(inUse: "DE", refused: false))
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase(), security: .wpa2); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertTrue(fake.sets(of: VC.RADIO.WIFI_COUNTRY).isEmpty)
+    }
+
+    func testRefusedCountryIsReported() {
+        fake.countryInUse = Array("XX".utf8)
+        fake.countryRefused = true
+        let m = makeModel()
+        m.refresh(); finish(m)
+        XCTAssertEqual(m.snapshot?.country, RadioReplies.WiFiCountry(inUse: "XX", refused: true))
+        XCTAssertEqual(WirelessSettingsView.countryText(m.snapshot!.country!), "Worldwide (XX)")
+    }
+
+    func testCountryGetRefusalOnlyHidesTheLine() {
+        fake.countryAnswers = false
+        let m = makeModel()
+        m.refresh(); finish(m)
+        guard case .ready(let snap) = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertNil(snap.country)
+    }
+
+    func testCountryReplyDecode() {
+        XCTAssertNil(RadioReplies.wifiCountry(Data([0x47, 0x42, 0x44, 0x45, 0])))
+        XCTAssertNil(RadioReplies.wifiCountry(Data([0, 0, 0, 0, 0, 0])))
+        XCTAssertEqual(RadioReplies.wifiCountry(Data([0, 0, 0x44, 0x45, 0x02, 0])),
+                       RadioReplies.WiFiCountry(inUse: "DE", refused: false))
+    }
+
     func testErrorMessagesArePlain() {
         let all: [WiFiAdoptionError] = [.wrongPassphrase, .networkNotFound, .noAddress, .joinFailed(.ioctl),
                                         .radioAbsent, .tokenUnknownHere, .deviceRefused(.vcState), .timedOut,
-                                        .notOverUSB, .invalidSSID, .invalidPassphrase, .invalidCountry,
+                                        .notOverUSB, .invalidSSID, .invalidPassphrase,
                                         .invalidPort, .keychainUnavailable, .disconnected, .stillSaving]
         for e in all {
             XCTAssertFalse(e.userMessage.isEmpty)

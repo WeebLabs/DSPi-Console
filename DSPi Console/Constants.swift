@@ -107,6 +107,8 @@ let NOTIFY_INPUT_SOURCE_NAME_SIZE: Int = 40
 let NOTIFY_EVT_DEVICE_NAME: UInt8 = 0x10
 /// Pin map generation changed (pin_availability_query_spec.md 9.2); payload u32 at bytes 4-7.
 let NOTIFY_EVT_PIN_MAP_CHANGED: UInt8 = 0x11
+/// INPUT.SOURCES masks changed; bytes 4 to 7 are the GET reply.  Never sent at boot.
+let NOTIFY_EVT_INPUT_SOURCES: UInt8 = 0x16
 
 /// Levels ride the wire as one byte in 0.5 dB steps, with 243 meaning 0 dBFS -
 /// six decibels of headroom above it, because upmix-derived rows and hot EQ can
@@ -745,8 +747,11 @@ let INPUT_SOURCE_SPDIF3: Int = 5
 let INPUT_SOURCE_SPDIF4: Int = 6
 let INPUT_SOURCE_MAX: Int    = INPUT_SOURCE_SPDIF4   // highest wired source
 // The Bluetooth sink, radio builds only.  It sits past INPUT_SOURCE_MAX so the
-// S/PDIF sources stay contiguous; selectable only while RADIO.BT_CONFIG has it on.
+// S/PDIF sources stay contiguous; selectable only while RADIO.WL_SOURCES has it on.
 let INPUT_SOURCE_BLUETOOTH: Int = 7
+// AirPlay, RP2350 images built with it only; selectable only while its RADIO.WL_SOURCES
+// row is on.  Past INPUT_SOURCE_NAME_SLOTS, so the firmware has no name for it.
+let INPUT_SOURCE_AIRPLAY: Int = 8
 
 // S/PDIF input inventory: input 1 is always present; inputs 2/3/4 are optional
 // and disabled by default.  Default RX GPIOs are 5 / 20 / 21 / 22.  This is the

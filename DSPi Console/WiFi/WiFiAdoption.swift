@@ -100,6 +100,8 @@ struct RadioSnapshot: Equatable {
     var bleSupported = false
     var bleEnabled = false
     var bleLive = false
+    /// The regulatory country in use (fixed in the firmware); nil when the GET did not answer.
+    var country: RadioReplies.WiFiCountry?
 }
 
 /// Reply layouts of the RADIO page commands adoption reads.
@@ -115,6 +117,14 @@ enum RadioReplies {
         /// A radio settings flash write is queued (flag 4).
         var writePending: Bool { flags & 0x04 != 0 }
         var enabled: Bool { flags & 0x02 != 0 }
+    }
+
+    /// RADIO.WIFI_COUNTRY GET.  Bytes 0-1 (the stored code) mean nothing since the
+    /// country became fixed in the firmware, so only the code in use is kept.
+    struct WiFiCountry: Equatable {
+        var inUse: String
+        /// Flag 1: the radio refused the firmware's code and runs on worldwide channels (XX).
+        var refused: Bool
     }
 
     struct CtrlConfig {
@@ -141,6 +151,7 @@ enum RadioReplies {
     static let ssidLength: UInt16 = 33
     static let netStatusLength: UInt16 = 68
     static let ctrlConfigLength: UInt16 = 8
+    static let wifiCountryLength: UInt16 = 6
 
     static func mac(fromStatus d: Data) -> String? {
         let b = [UInt8](d)
@@ -174,6 +185,13 @@ enum RadioReplies {
         return b[4..<8].map(String.init).joined(separator: ".")
     }
 
+    static func wifiCountry(_ d: Data) -> WiFiCountry? {
+        let b = [UInt8](d)
+        guard b.count >= Int(wifiCountryLength),
+              b[2...3].allSatisfy({ (0x41...0x5A).contains($0) }) else { return nil }
+        return WiFiCountry(inUse: String(decoding: b[2...3], as: UTF8.self), refused: b[4] & 0x01 != 0)
+    }
+
     static func ctrlConfig(_ d: Data) -> CtrlConfig? {
         let b = [UInt8](d)
         guard b.count >= Int(ctrlConfigLength) else { return nil }
@@ -204,7 +222,6 @@ enum WiFiAdoptionError: Error, Equatable {
     case notOverUSB
     case invalidSSID
     case invalidPassphrase
-    case invalidCountry
     case invalidPort
     case keychainUnavailable
     /// The firmware has no BLE control (RADIO.BLE_STATUS unknown).
@@ -238,8 +255,6 @@ enum WiFiAdoptionError: Error, Equatable {
             return "A network name is 1 to 32 bytes long."
         case .invalidPassphrase:
             return "A passphrase is 8 to 63 characters, or 64 hexadecimal digits."
-        case .invalidCountry:
-            return "A country code is two letters."
         case .invalidPort:
             return "The port must be 1024 or above."
         case .keychainUnavailable:
@@ -255,7 +270,7 @@ enum WiFiAdoptionError: Error, Equatable {
 }
 
 enum WiFiJoinStage: Equatable {
-    case settingCountry, sendingNetwork, saving, connecting, waitingForAddress
+    case sendingNetwork, saving, connecting, waitingForAddress
 }
 
 enum WiFiAdoptionState: Equatable {
@@ -376,21 +391,14 @@ final class WiFiAdoption: ObservableObject {
 
     /// The passphrase goes to the device and is dropped; Console never keeps it.
     /// An empty one is only valid with `.auto` (open network) or `.open`.
-    func join(ssid: String, passphrase: String, security: WiFiSecurity = .auto, country: String? = nil) {
+    func join(ssid: String, passphrase: String, security: WiFiSecurity = .auto) {
         let ssidBytes = Array(ssid.utf8)
         var key = security == .open ? [] : Array(passphrase.utf8)
-        let cc = country.map { $0.trimmingCharacters(in: .whitespaces).uppercased() }.flatMap { $0.isEmpty ? nil : $0 }
-        let validation = Self.validate(ssid: ssidBytes, key: key, security: security, country: cc)
+        let validation = Self.validate(ssid: ssidBytes, key: key, security: security)
         run(.joining(.sendingNetwork)) { [self] in
             defer { Self.wipe(&key) }
             if let validation { throw validation }
             try ensureRadio()
-            if let cc {
-                post(.joining(.settingCountry))
-                try write(VC.RADIO.WIFI_COUNTRY, data: Data(cc.utf8))
-                try waitForWrite()
-            }
-            post(.joining(.sendingNetwork))
             try write(VC.RADIO.WIFI_SSID, data: Data(ssidBytes))
             if !key.isEmpty {
                 try write(VC.RADIO.WIFI_PASSPHRASE, value: 0, data: Data(key.prefix(32)))
@@ -764,6 +772,8 @@ final class WiFiAdoption: ObservableObject {
         snap.bleSupported = bleSupported
         snap.bleEnabled = ctrl.bleStored
         snap.bleLive = ctrl.bleLive
+        // Optional: a refusal or short reply only hides the country line.
+        snap.country = (try? read(VC.RADIO.WIFI_COUNTRY, RadioReplies.wifiCountryLength)).flatMap(RadioReplies.wifiCountry)
         return snap
     }
 
@@ -835,19 +845,13 @@ final class WiFiAdoption: ObservableObject {
         }
     }
 
-    private static func validate(ssid: [UInt8], key: [UInt8], security: WiFiSecurity,
-                                 country: String?) -> WiFiAdoptionError? {
+    private static func validate(ssid: [UInt8], key: [UInt8], security: WiFiSecurity) -> WiFiAdoptionError? {
         guard (1...32).contains(ssid.count) else { return .invalidSSID }
         if key.isEmpty {
             if security != .auto && security != .open { return .invalidPassphrase }
         } else if !(8...63).contains(key.count) {
             let hex = key.count == 64 && key.allSatisfy { isxdigit(Int32($0)) != 0 }
             if !hex { return .invalidPassphrase }
-        }
-        if let country {
-            guard country.utf8.count == 2, country.utf8.allSatisfy({ (0x41...0x5A).contains($0) }) else {
-                return .invalidCountry
-            }
         }
         return nil
     }

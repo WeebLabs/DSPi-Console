@@ -114,8 +114,8 @@ final class WiFiRadioPolicyTests: XCTestCase {
         let remote = rig.hub.openSession(role: .admin)
         let handle = rig.hub.currentHandle
         let sets = [VC.RADIO.CTRL_TOKEN, VC.RADIO.CTRL_CONFIG, VC.RADIO.WIFI_SSID, VC.RADIO.WIFI_PASSPHRASE,
-                    VC.RADIO.WIFI_COMMIT, VC.RADIO.WIFI_FORGET, VC.RADIO.WIFI_ENABLE, VC.RADIO.BT_CONFIG,
-                    VC.RADIO.AIRPLAY_CONFIG, VC.RADIO.RESTART]
+                    VC.RADIO.WIFI_COMMIT, VC.RADIO.WIFI_FORGET, VC.RADIO.WIFI_ENABLE, VC.RADIO.WL_SOURCES,
+                    VC.RADIO.RESTART]
         for cmd in sets {
             XCTAssertEqual(status(rig.hub, request(cmd, .set, handle: handle), from: remote.id), .denied,
                            "SET 0x\(String(cmd.id, radix: 16))")

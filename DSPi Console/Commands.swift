@@ -94,7 +94,7 @@ extension DSPViewModel {
         rta.fetchCaps()
         fetchAdatConfig()
         fetchAdatInputConfig()
-        fetchBluetoothInputConfig()
+        fetchWirelessInputConfig()
         fetchDecodeConfig()
         guard transport.generation == generation else { return }
 
@@ -738,6 +738,11 @@ extension DSPViewModel {
         var val: UInt8 = enabled ? 1 : 0
         let data = Data(bytes: &val, count: 1)
         transport.send(VC.DYN.LOUDNESS_ENABLE, data: data)
+    }
+
+    func setLoudnessTreble(_ on: Bool) {
+        self.loudness.trebleEnabled = on
+        transport.send(VC.DYN.LOUDNESS_TREBLE, data: Data([on ? 1 : 0]))
     }
 
     func setLoudnessRef(_ spl: Float) {
@@ -2105,15 +2110,19 @@ extension DSPViewModel {
         }
     }
 
-    /// RADIO.BT_CONFIG: answered only by radio builds, so a successful read is
-    /// the Bluetooth source's feature gate, and bit 0 is its block switch.
-    func fetchBluetoothInputConfig() {
+    /// RADIO.WL_SOURCES: a row built as an input on this platform is that
+    /// source's feature gate, and its enable bit (in effect) is its block switch.
+    func fetchWirelessInputConfig() {
         let generation = transport.generation
-        let raw = transport.getData(VC.RADIO.BT_CONFIG, length: 4).flatMap { $0.first }
+        let list = transport.getData(VC.RADIO.WL_SOURCES, length: WirelessSwitches.replyLength)
+            .flatMap(WirelessSources.init(reply:))
+        let bt = list?.row(WirelessSources.bluetooth), ap = list?.row(WirelessSources.airplay)
         DispatchQueue.main.async {
             guard self.transport.generation == generation else { return }
-            self.bluetoothInputSupported = raw != nil
-            self.bluetoothInputEnabled = (raw ?? 0) & 0x01 != 0
+            self.bluetoothInputSupported = bt?.isBuilt == true && bt?.caps.contains(.input) == true
+            self.bluetoothInputEnabled = bt?.enabled == true
+            self.airplayInputSupported = ap?.isBuilt == true && ap?.caps.contains(.input) == true
+            self.airplayInputEnabled = ap?.enabled == true
         }
     }
 
@@ -2214,6 +2223,8 @@ extension DSPViewModel {
             fetchSpdifInputConfig()
             fetchI2SInputConfig()
         }
+        // Unconditional, so a device switch never keeps the last device's masks.
+        fetchInputSources()
         // Unconditional, so a device switch never keeps the last device's names.
         fetchInputSourceNames()
         fetchDeviceName()
@@ -2226,7 +2237,7 @@ extension DSPViewModel {
         var names = Array(repeating: "", count: INPUT_SOURCE_NAME_SLOTS)
         var supported = false
         // Bluetooth's slot exists only on radio builds; a build without it skips the read.
-        let bluetooth = transport.implements(VC.RADIO.BT_CONFIG, set: false) != false
+        let bluetooth = transport.implements(VC.RADIO.BT_AUDIO_STATUS, set: false) != false
         for source in Array(0...INPUT_SOURCE_MAX) + (bluetooth ? [INPUT_SOURCE_BLUETOOTH] : []) {
             let d = transport.getData(VC.INPUT.SOURCE_NAME, value: UInt16(source), length: UInt16(INPUT_SOURCE_NAME_LEN))
             let ok = d?.count == INPUT_SOURCE_NAME_LEN
@@ -2336,16 +2347,17 @@ extension DSPViewModel {
         // block is off; the refusal notice resyncs the picker.  No follow-up
         // fetch: the firmware notifies input_config.input_source once the
         // deferred switch completes (applyNotifiedParamChange).
-        guard source == INPUT_SOURCE_BLUETOOTH else {
+        guard source == INPUT_SOURCE_BLUETOOTH || source == INPUT_SOURCE_AIRPLAY else {
             transport.send(VC.INPUT.SOURCE, data: byte)
             return
         }
         transport.set(VC.INPUT.SOURCE, data: byte) { [weak self] status in
             DeviceRefusal.notice.post(VendorRefusal(command: VC.INPUT.SOURCE, value: 0, status: status))
             guard status == .vcState else { return }
-            // Bluetooth was switched off since the picker offered it (another console, a reset).
-            DeviceRefusal.notice.show(DSPViewModel.bluetoothSourceOffMessage, lines: 2)
-            DispatchQueue.global(qos: .userInitiated).async { self?.fetchBluetoothInputConfig() }
+            // Switched off since the picker offered it (another console, a reset).
+            DeviceRefusal.notice.show(source == INPUT_SOURCE_AIRPLAY ? DSPViewModel.airplaySourceOffMessage
+                                        : DSPViewModel.bluetoothSourceOffMessage, lines: 2)
+            DispatchQueue.global(qos: .userInitiated).async { self?.fetchWirelessInputConfig() }
         }
     }
 
@@ -3531,7 +3543,13 @@ extension DSPViewModel {
         // --- Global (offset 16) ---
         let preamp: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_GLOBAL_OFFSET, as: Float.self) }
         let bypassVal = data[BULK_GLOBAL_OFFSET + 4] != 0
-        let loudnessEn = data[BULK_GLOBAL_OFFSET + 5] != 0
+        let loudnessByte = data[BULK_GLOBAL_OFFSET + 5]
+        let loudnessEn = loudnessByte != 0
+        // Bit 1 is the treble-off flag, carried only while loudness is on; otherwise ask the command.
+        let trebleSupported = transport.implements(VC.DYN.LOUDNESS_TREBLE, set: true) == true
+        let loudnessTreble: Bool? = !trebleSupported ? true
+            : loudnessEn ? (loudnessByte & 2) == 0
+            : transport.getData(VC.DYN.LOUDNESS_TREBLE, length: 1).flatMap { $0.first.map { $0 != 0 } }
         let loudnessMask = UInt16(data[BULK_GLOBAL_OFFSET + 6]) | (UInt16(data[BULK_GLOBAL_OFFSET + 7]) << 8)
         let loudnessRef: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_GLOBAL_OFFSET + 8, as: Float.self) }
         let loudnessInt: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_GLOBAL_OFFSET + 12, as: Float.self) }
@@ -3817,6 +3835,8 @@ extension DSPViewModel {
             self.loudness.outputMask = loudnessMask
             self.loudness.refSPL = loudnessRef
             self.loudness.intensity = loudnessInt
+            self.loudnessTrebleSupported = trebleSupported
+            if let t = loudnessTreble { self.loudness.trebleEnabled = t }
 
             self.crossfeedEnabled = cfEnabled
             self.crossfeed.preset = cfPreset

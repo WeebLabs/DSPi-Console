@@ -185,7 +185,7 @@ final class WiFiWireTests: XCTestCase {
         XCTAssertTrue(WiFiWire.isRefusedOverWiFi(VC.SYS.ENTER_BOOTLOADER, isSet: true))
         // Allowed over Wi-Fi since firmware 908d029.
         for cmd in [VC.STORE.FACTORY_RESET, VC.INPUT.SPDIF_RX_PIN, VC.CLOCK.MCK_PIN, VC.CS.BINDING,
-                    VC.RADIO.WIFI_ENABLE, VC.RADIO.WIFI_COUNTRY] {
+                    VC.RADIO.WIFI_ENABLE] {
             XCTAssertFalse(WiFiWire.isRefusedOverWiFi(cmd, isSet: true), "\(cmd)")
         }
         XCTAssertTrue(WiFiWire.isRefusedOverWiFi(VC.XPORT.UART_CONFIG, isSet: true))

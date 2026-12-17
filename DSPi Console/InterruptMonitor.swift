@@ -233,6 +233,12 @@ struct InterruptEvent: Identifiable {
             let dataType = bytes[5] == 0xFF ? "-" : "\(bytes[5])"
             return "\(seqStr) v2.SpdifFormat                \(format) type=\(dataType) muted=\(bytes[6]) flags=\(String(format: "0x%02X", bytes[7]))"
 
+        case NOTIFY_EVT_INPUT_SOURCES:
+            guard let m = InputSourceMasks(notification: Data(bytes)) else {
+                return "\(seqStr) v2.InputSources (short: \(bytes.count) bytes)"
+            }
+            return "\(seqStr) v2.InputSources               valid=\(String(format: "0x%04X", m.valid)) selectable=\(String(format: "0x%04X", m.selectable))"
+
         case NOTIFY_EVT_PIN_MAP_CHANGED:
             guard bytes.count >= 8 else { return "\(seqStr) v2.PinMapChanged (short: \(bytes.count) bytes)" }
             let gen = UInt32(bytes[4]) | UInt32(bytes[5]) << 8 | UInt32(bytes[6]) << 16 | UInt32(bytes[7]) << 24
@@ -775,6 +781,9 @@ class InterruptMonitor: ObservableObject {
     /// (NOTIFY_EVT_PIN_MAP_CHANGED).  Carries the new pin generation.
     var onPinMapChanged: ((_ generation: UInt32) -> Void)?
 
+    /// Fires on the main thread with each NOTIFY_EVT_INPUT_SOURCES packet.
+    var onInputSources: ((_ packet: Data) -> Void)?
+
     private let transport: any DeviceTransport
     private var subscription: AnyCancellable?
 
@@ -1002,6 +1011,11 @@ class InterruptMonitor: ObservableObject {
             DispatchQueue.main.async {
                 handler(gen)
             }
+        }
+
+        if let handler = onInputSources, InputSourceMasks(notification: notification.packet) != nil {
+            let packet = Data(bytes)
+            DispatchQueue.main.async { handler(packet) }
         }
 
         // Snapshot pause state on this thread — worst case we lose or add a

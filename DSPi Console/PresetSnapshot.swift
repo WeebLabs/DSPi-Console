@@ -49,6 +49,7 @@ struct PresetSnapshot: Equatable {
     let loudnessOutputMask: UInt16
     let loudnessRefSPL: Float
     let loudnessIntensity: Float
+    let loudnessTreble: Bool
     let crossfeedEnabled: Bool
     let crossfeedPreset: Int
     let crossfeedFreq: Float
@@ -217,6 +218,9 @@ extension PresetSnapshot {
         }
         if old.loudnessRefSPL != new.loudnessRefSPL {
             changes.append(.init(category: "Loudness", description: "Loudness ref SPL: \(formatVal(old.loudnessRefSPL)) → \(formatVal(new.loudnessRefSPL))"))
+        }
+        if old.loudnessTreble != new.loudnessTreble {
+            changes.append(.init(category: "Loudness", description: "Loudness treble: \(old.loudnessTreble ? "On" : "Off") → \(new.loudnessTreble ? "On" : "Off")"))
         }
         if old.loudnessIntensity != new.loudnessIntensity {
             changes.append(.init(category: "Loudness", description: "Loudness intensity: \(formatVal(old.loudnessIntensity))% → \(formatVal(new.loudnessIntensity))%"))

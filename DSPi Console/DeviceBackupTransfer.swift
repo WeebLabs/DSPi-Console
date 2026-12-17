@@ -113,8 +113,9 @@ enum DeviceBackupCapture {
             vm.fetchDacHwMuteConfig()
             vm.fetchControlInterfaces()
             vm.fetchControlSurfaces()
-            let bluetooth = transport.implements(VC.RADIO.BT_CONFIG, set: false) == true
-                ? transport.getData(VC.RADIO.BT_CONFIG, length: 4).flatMap(WirelessSwitches.Bluetooth.init(reply:))
+            let sources = transport.implements(VC.RADIO.WL_SOURCES, set: false) == true
+                ? transport.getData(VC.RADIO.WL_SOURCES, length: WirelessSwitches.replyLength)
+                    .flatMap(WirelessSources.init(reply:))
                 : nil
             let savedMaster = transport.getData(VC.ROUTE.MASTER_VOLUME_SAVED, length: 4)
                 .flatMap { $0.count >= 4 ? $0.withUnsafeBytes { $0.loadUnaligned(as: Float.self) } : nil }
@@ -125,7 +126,7 @@ enum DeviceBackupCapture {
                 return
             }
 
-            var backup = DeviceStateCapture.onMain(vm: vm, bluetooth: bluetooth, savedMasterVolume: savedMaster)
+            var backup = DeviceStateCapture.onMain(vm: vm, sources: sources, savedMasterVolume: savedMaster)
             let active = backup.device.activeSlot ?? 0
             let slots = (0..<DeviceRestorePlanner.presetSlotCount).filter { occupied & UInt16(1 << $0) != 0 }
 
@@ -198,12 +199,23 @@ private enum DeviceStepsCapture {
 enum DeviceStateCapture {
     /// Everything outside the preset slots, from the view model.  Blocks on
     /// the main thread; call from a background queue after the fetches.
-    static func onMain(vm: DSPViewModel, bluetooth: WirelessSwitches.Bluetooth?,
+    static func onMain(vm: DSPViewModel, sources: WirelessSources?,
                        savedMasterVolume: Float?) -> DeviceBackup {
-        DeviceSteps.onMain { capture(vm: vm, bluetooth: bluetooth, savedMasterVolume: savedMasterVolume) }
+        DeviceSteps.onMain { capture(vm: vm, sources: sources, savedMasterVolume: savedMasterVolume) }
     }
 
-    private static func capture(vm: DSPViewModel, bluetooth: WirelessSwitches.Bluetooth?,
+    /// The settings in effect of every built source; the Bluetooth row also as
+    /// `bluetoothConfig`, which builds from before the source list restore.
+    static func wirelessBlock(_ sources: WirelessSources?) -> DeviceBackup.WirelessBlock? {
+        let rows = sources?.rows.filter(\.isBuilt) ?? []
+        guard !rows.isEmpty else { return nil }
+        var w = DeviceBackup.WirelessBlock()
+        w.sources = rows.map { .init(source: $0.index, settings: Int($0.inEffect)) }
+        w.bluetoothConfig = rows.first { $0.index == WirelessSources.bluetooth }.map { Int($0.inEffect) }
+        return w
+    }
+
+    private static func capture(vm: DSPViewModel, sources: WirelessSources?,
                                 savedMasterVolume: Float?) -> DeviceBackup {
         var b = DeviceBackup()
         let live = PresetDocument.capture(from: vm)
@@ -218,7 +230,7 @@ enum DeviceStateCapture {
         var d = DeviceBackup.DeviceBlock()
         if vm.deviceNameSupported { d.name = vm.deviceName }
         if vm.inputSourceNamesSupported {
-            let bluetoothSlot = vm.transport.implements(VC.RADIO.BT_CONFIG, set: false) != false
+            let bluetoothSlot = vm.transport.implements(VC.RADIO.BT_AUDIO_STATUS, set: false) != false
             let sources = Array(0...INPUT_SOURCE_MAX) + (bluetoothSlot ? [INPUT_SOURCE_BLUETOOTH] : [])
             d.inputSourceNames = sources.filter { vm.inputSourceNames.indices.contains($0) }
                 .map { DeviceBackup.SourceName(source: $0, name: vm.inputSourceNames[$0]) }
@@ -266,11 +278,7 @@ enum DeviceStateCapture {
             ci.i2c = vm.i2cCtrlConfig.toData().hexString
             b.controlInterfaces = ci
         }
-        if let bluetooth {
-            var w = DeviceBackup.WirelessBlock()
-            w.bluetoothConfig = Int(bluetooth.raw)
-            b.wireless = w
-        }
+        b.wireless = wirelessBlock(sources)
         return b
     }
 }
@@ -342,7 +350,9 @@ final class DeviceRestoreEngine {
     /// Bindings were cleared live and not yet saved, so an early stop reverts
     /// control surfaces to what flash holds.
     private var csTouched = false
-    private var bluetoothRetry: UInt8?
+    /// Source settings refused with VC_ERR_STATE (turning off the current
+    /// input), tried again after the presets, which may change the input.
+    private var wirelessRetry: [DeviceBackup.WirelessBlock.SourceSettings] = []
     /// Context for refusals the device reports asynchronously.  Set on `work`,
     /// read by the refusal sink on main.
     private let phaseLock = NSLock()
@@ -439,7 +449,7 @@ final class DeviceRestoreEngine {
         switch step {
         case .releasePinHolders:       return "Releasing pins"
         case .deviceSettings:          return "Device settings"
-        case .wireless:                return "Bluetooth input"
+        case .wireless:                return "Wireless inputs"
         case .independentOutputConfig: return "Output configuration"
         case .independentMasterVolume: return "Master volume"
         case .preset(let slot):        return "Preset \(presetLabel(slot))"
@@ -461,9 +471,14 @@ final class DeviceRestoreEngine {
     /// Runs on `work` after the last step, or after an early stop.
     private func wrapUp() {
         let sameDevice = transport.generation == generation
-        if sameDevice, let raw = bluetoothRetry, report.aborted == nil {
-            phase = "Bluetooth input"
-            applyBluetooth(raw, final: true)
+        if sameDevice, !wirelessRetry.isEmpty, report.aborted == nil {
+            phase = "Wireless inputs"
+            let retry = wirelessRetry
+            wirelessRetry = []
+            if let list = readSources() {
+                for entry in retry { applySource(entry, list: list, final: true) }
+            }
+            vm.fetchWirelessInputConfig()
         }
         if sameDevice, csTouched, report.aborted != nil {
             // Stopped between clearing the bindings and saving them: put back
@@ -566,7 +581,7 @@ final class DeviceRestoreEngine {
             }
         }
         if let names = d.inputSourceNames {
-            let bluetooth = transport.implements(VC.RADIO.BT_CONFIG, set: false) == true
+            let bluetooth = transport.implements(VC.RADIO.BT_AUDIO_STATUS, set: false) == true
             if cur.namesOK {
                 for entry in names {
                     let valid = (0...INPUT_SOURCE_MAX).contains(entry.source)
@@ -606,44 +621,54 @@ final class DeviceRestoreEngine {
     }
 
     private func wireless(final: Bool) {
-        guard let value = backup.wireless?.bluetoothConfig else { return }
-        let raw = UInt8(truncatingIfNeeded: value)
-        guard transport.implements(VC.RADIO.BT_CONFIG, set: true) == true else {
-            if raw & 0x01 != 0 { report.skip("Bluetooth input (this device has no Bluetooth)") }
+        guard let entries = backup.wireless?.restoreSettings, !entries.isEmpty else { return }
+        guard transport.implements(VC.RADIO.WL_SOURCES, set: true) == true, let list = readSources() else {
+            let why = transport.implements(VC.RADIO.BT_AUDIO_STATUS, set: false) == true
+                ? "update the firmware to restore it" : "this device has no wireless inputs"
+            for entry in entries where UInt8(truncatingIfNeeded: entry.settings) & WirelessSources.Bit.enabled != 0 {
+                report.skip("\(WirelessSources.name(entry.source)) input (\(why))")
+            }
             return
         }
         guard isLocalUSB else {
-            report.skip("Bluetooth input settings (can only be changed over USB)")
+            report.skip("Wireless input settings (can only be changed over USB)")
             return
         }
-        applyBluetooth(raw, final: final)
+        for entry in entries { applySource(entry, list: list, final: final) }
+        // The source picker (and a preset's Bluetooth source) follows this.
+        vm.fetchWirelessInputConfig()
+        _ = DeviceSteps.onMain { () }
     }
 
-    private func applyBluetooth(_ stored: UInt8, final: Bool) {
-        var config = WirelessSwitches.Bluetooth(raw: stored)
-        if config.otherBits != 0 {
-            config.otherBits = 0
-            report.skip("Bluetooth settings this version does not know were left out")
+    private func readSources() -> WirelessSources? {
+        transport.getData(VC.RADIO.WL_SOURCES, length: WirelessSwitches.replyLength).flatMap(WirelessSources.init(reply:))
+    }
+
+    /// One row SET, after dropping the bits this device's row does not take.
+    private func applySource(_ entry: DeviceBackup.WirelessBlock.SourceSettings, list: WirelessSources, final: Bool) {
+        let name = WirelessSources.name(entry.source)
+        let wanted = UInt8(truncatingIfNeeded: entry.settings)
+        guard let row = list.row(entry.source), row.isBuilt else {
+            if wanted & WirelessSources.Bit.enabled != 0 { report.skip("\(name) input (not in this firmware)") }
+            return
         }
-        let autoSwitchOK = DeviceSteps.onMain { vm.csCaps.capsVersion >= 23 }
-        if config.autoSwitch && !autoSwitchOK {
-            config.autoSwitch = false
-            report.skip("Bluetooth auto switch (not supported by this firmware)")
+        let settings = wanted & row.writableBits
+        if wanted & WirelessSources.Bit.autoSwitch != 0, settings & WirelessSources.Bit.autoSwitch == 0 {
+            report.skip("\(name) auto switch (not supported by this firmware)")
         }
-        let status = transport.setAndWait(VC.RADIO.BT_CONFIG, data: Data([config.raw]))
+        if wanted & ~row.writableBits & ~WirelessSources.Bit.autoSwitch != 0 {
+            report.skip("\(name) settings this firmware does not know were left out")
+        }
+        let status = transport.setAndWait(VC.RADIO.WL_SOURCES,
+                                          data: WirelessSources.setPayload(source: entry.source, settings: settings))
         if status == .vcState && !final {
-            // Turning the input off is refused while Bluetooth is the source;
-            // the presets may change that, so try again at the end.
-            bluetoothRetry = stored
+            // Turning the current input off is refused; the presets may change the input.
+            wirelessRetry.append(.init(source: entry.source, settings: Int(settings)))
         } else if status != .ok {
-            report.skip("Bluetooth input settings (\(VendorRefusal(command: VC.RADIO.BT_CONFIG, value: 0, status: status).reason))")
+            report.skip("\(name) input settings (\(VendorRefusal(command: VC.RADIO.WL_SOURCES, value: 0, status: status).reason))")
         } else {
-            bluetoothRetry = nil
-            report.restored("Bluetooth input")
+            report.restored("\(name) input")
         }
-        // The source picker (and a preset's Bluetooth source) follows this.
-        vm.fetchBluetoothInputConfig()
-        _ = DeviceSteps.onMain { () }
     }
 
     private func independentOutputConfig(then next: @escaping () -> Void) {

@@ -57,7 +57,7 @@ enum DeviceRestorePlanner {
             steps.append(.releasePinHolders)
         }
         steps.append(.deviceSettings)
-        if backup.wireless?.bluetoothConfig != nil { steps.append(.wireless) }
+        if backup.wireless?.restoreSettings.isEmpty == false { steps.append(.wireless) }
         if d.outputConfigMode == OUTPUT_CONFIG_MODE_INDEPENDENT, d.outputConfig != nil {
             steps.append(.independentOutputConfig)
         }

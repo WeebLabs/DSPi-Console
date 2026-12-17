@@ -3,8 +3,8 @@
 //  DSPi Console
 //
 //  Settings > Wireless: the device's Wi-Fi network, Wi-Fi and Bluetooth
-//  control, and the wireless reset.  Bluetooth audio is an input, on the Inputs page
-//  (BluetoothInputSection.swift).  Shape and copy: Documentation/wifi_device_ux_shape.md.
+//  control, and the wireless reset.  Wireless audio sources are inputs, on the
+//  Inputs page (BluetoothInputSection.swift, WiFiInputsSection.swift).  Shape and copy: Documentation/wifi_device_ux_shape.md.
 //
 
 import SwiftUI
@@ -12,42 +12,35 @@ import Combine
 
 // MARK: - Radio switches
 
-/// The two stored radio switches adoption does not cover: joining the stored
-/// network (RADIO.WIFI_ENABLE) and the Bluetooth sink config (RADIO.BT_CONFIG).
+/// The stored radio switches adoption does not cover: joining the stored
+/// network (RADIO.WIFI_ENABLE) and the wireless audio sources (RADIO.WL_SOURCES).
 final class WirelessSwitches: ObservableObject {
+    /// The Bluetooth row's settings bits, as edited on the Inputs page.
     struct Bluetooth: Equatable {
-        static let autoSwitchBit: UInt8 = 0x08   // BT_CFG_AUTO_SWITCH
         static let knownBits: UInt8 = 0x0F
 
         var sink = false
         var discoverable = false
         var connectable = false
         var autoSwitch = false
-        /// Bits this Console does not know, written back as read: the device stored
-        /// them, so it accepts them, and dropping them would undo another host's setting.
+        /// Bits this Console does not know, written back as read: the device
+        /// reported them, so it accepts them.
         var otherBits: UInt8 = 0
 
         init(raw: UInt8) {
-            sink = raw & 0x01 != 0
-            discoverable = raw & 0x02 != 0
-            connectable = raw & 0x04 != 0
-            autoSwitch = raw & Self.autoSwitchBit != 0
+            sink = raw & WirelessSources.Bit.enabled != 0
+            discoverable = raw & WirelessSources.Bit.discoverable != 0
+            connectable = raw & WirelessSources.Bit.connectable != 0
+            autoSwitch = raw & WirelessSources.Bit.autoSwitch != 0
             otherBits = raw & ~Self.knownBits
-        }
-
-        /// The GET reply: stored config, flags, queued config.  While a write is
-        /// queued (flags bit 0) the queued byte is what the device will hold.
-        init?(reply d: Data) {
-            let b = [UInt8](d)
-            guard let stored = b.first else { return nil }
-            self.init(raw: b.count >= 3 && b[1] & 0x01 != 0 ? b[2] : stored)
         }
 
         init() {}
 
         var raw: UInt8 {
-            (sink ? 1 : 0) | (discoverable ? 2 : 0) | (connectable ? 4 : 0)
-                | (autoSwitch ? Self.autoSwitchBit : 0) | otherBits
+            (sink ? WirelessSources.Bit.enabled : 0) | (discoverable ? WirelessSources.Bit.discoverable : 0)
+                | (connectable ? WirelessSources.Bit.connectable : 0)
+                | (autoSwitch ? WirelessSources.Bit.autoSwitch : 0) | otherBits
         }
     }
 
@@ -88,34 +81,49 @@ final class WirelessSwitches: ObservableObject {
         }
     }
 
+    /// Room for eight rows: the device answers only the rows it has, so a firmware adding one needs no app change.
+    static let replyLength: UInt16 = 4 + 4 * 8
+
+    /// The whole source list as last read; nil before a read or when it failed.
+    @Published private(set) var sources: WirelessSources?
+    /// The device lacks RADIO.WL_SOURCES (1.1.7 beta 3 and earlier), so its
+    /// wireless source settings cannot be read or changed by this Console.
+    @Published private(set) var needsFirmwareUpdate = false
+    /// The Bluetooth row's settings in effect, nil when that row is not built.
     @Published private(set) var bluetooth: Bluetooth?
     @Published private(set) var bluetoothLive = BluetoothLive()
     /// Unapplied Bluetooth edits.  A refresh keeps them; only a confirmed
     /// pairing or wireless reset, or another device, replaces them.
     @Published private(set) var bluetoothEdits: Bluetooth?
+    /// Wi-Fi input row writes not yet seen in a read (WiFiInputs.swift).
+    @Published private(set) var wifiPending = WiFiInputsPending()
+    @Published private(set) var wifiInputsWriting = 0
+    private var wifiPendingGeneration: UInt64 = 0
     private var editsGeneration: UInt64 = 0
     @Published private(set) var busy = false
     /// Split by switch, so each page shows only its own write's failure.
     @Published private(set) var wifiError: String?
     @Published private(set) var bluetoothError: String?
+    /// The first refused Wi-Fi input write, shown under its own row.
+    @Published private(set) var wifiInputsError: WiFiInputsRefusal?
 
     private let transport: DeviceTransport
     private let canWrite: () -> Bool
     private let queue = DispatchQueue(label: "com.weeblabs.dspi-console.wireless-switches")
     private var resetWatch: AnyCancellable?
+    /// How long after a write the list is re-read while a row's write is still queued.
+    var queuedPollInterval: TimeInterval = 0.25
+    private let queuedPollLimit = 24
 
-    /// True when the firmware knows BT_CFG_AUTO_SWITCH; firmware that does not refuses the bit.
-    private let autoSwitchFirmware: () -> Bool
-
-    init(transport: DeviceTransport, canWrite: @escaping () -> Bool,
-         autoSwitchFirmware: @escaping () -> Bool = { false }) {
+    init(transport: DeviceTransport, canWrite: @escaping () -> Bool) {
         self.transport = transport
         self.canWrite = canWrite
-        self.autoSwitchFirmware = autoSwitchFirmware
     }
 
-    /// The firmware gate, or the device already holding the bit, which proves it knows it.
-    var autoSwitchSupported: Bool { autoSwitchFirmware() || bluetooth?.autoSwitch == true }
+    var bluetoothRow: WirelessSources.Row? { sources?.row(WirelessSources.bluetooth).flatMap { $0.isBuilt ? $0 : nil } }
+
+    /// The Bluetooth row reports an auto switch; firmware without it would refuse the bit.
+    var autoSwitchSupported: Bool { bluetoothRow?.caps.contains(.autoSwitch) == true }
 
     /// Re-reads after a pairing or wireless reset ends, whichever page started
     /// it.  Both run only once the user confirmed, so the device's new state
@@ -129,7 +137,7 @@ final class WirelessSwitches: ObservableObject {
         }
     }
 
-    /// What the Bluetooth controls show: the edits, else the stored config.
+    /// What the Bluetooth controls show: the edits, else the settings in effect.
     var bluetoothDraft: Bluetooth { bluetoothEdits ?? bluetooth ?? Bluetooth() }
     var bluetoothDirty: Bool { bluetooth != nil && bluetoothEdits != nil }
 
@@ -141,21 +149,50 @@ final class WirelessSwitches: ObservableObject {
 
     func revertBluetooth() { bluetoothEdits = nil }
 
-    func refresh(discardingEdits: Bool = false) {
+    /// The Wi-Fi Inputs section's rows, with this Console's unread writes over the device's values.
+    func wifiInputs(inputSource: Int?) -> WiFiInputs {
+        WiFiInputs(sources: sources, pending: wifiPending.settings, inputSource: inputSource)
+    }
+
+    func refresh(discardingEdits: Bool = false) { refresh(discardingEdits: discardingEdits, polls: 0) }
+
+    /// `polls` > 0 re-reads again while any row still has a write queued, so a
+    /// pending save clears on its own once the device has written it.
+    private func refresh(discardingEdits: Bool, polls: Int) {
+        let readAfter = wifiPending.seq
         queue.async { [self] in
             let generation = transport.generation
-            let config = transport.getData(VC.RADIO.BT_CONFIG, length: 4).flatMap(Bluetooth.init(reply:))
+            let missing = transport.implements(VC.RADIO.WL_SOURCES, set: false) == false
+            let list = missing ? nil
+                : transport.getData(VC.RADIO.WL_SOURCES, length: Self.replyLength).flatMap(WirelessSources.init(reply:))
             let live = transport.getData(VC.RADIO.BT_AUDIO_STATUS, length: 256).flatMap(BluetoothLive.init(status:))
             DispatchQueue.main.async {
-                self.bluetooth = config
-                self.bluetoothLive = live ?? BluetoothLive()
-                // Edits made for another connection, or now matching the device, are no edits.
-                if discardingEdits || config == nil || self.editsGeneration != generation
-                    || self.bluetoothEdits == config {
-                    self.bluetoothEdits = nil
+                self.needsFirmwareUpdate = missing
+                self.apply(list, live: live, generation: generation, discardingEdits: discardingEdits)
+                if self.wifiPendingGeneration == generation {
+                    self.wifiPending.reconcile(readAfter: readAfter)
+                } else if !self.wifiPending.entries.isEmpty {
+                    self.wifiPending.clear()
+                }
+                if polls > 0, list?.rows.contains(where: \.writeQueued) == true {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + self.queuedPollInterval) {
+                        guard self.transport.generation == generation else { return }
+                        self.refresh(discardingEdits: false, polls: polls - 1)
+                    }
                 }
             }
         }
+    }
+
+    private func apply(_ list: WirelessSources?, live: BluetoothLive?, generation: UInt64, discardingEdits: Bool) {
+        sources = list
+        let bt = bluetoothRow.map { Bluetooth(raw: $0.inEffect) }
+        bluetooth = bt
+        bluetoothLive = live ?? BluetoothLive()
+        // Edits made for another connection, or now matching the device, are no edits.
+        let stale = discardingEdits || editsGeneration != generation
+        if stale || bt == nil || bluetoothEdits == bt { bluetoothEdits = nil }
+        if wifiPendingGeneration != generation { wifiInputsError = nil }
     }
 
     func setWiFiEnabled(_ on: Bool, then done: @escaping () -> Void) {
@@ -165,9 +202,53 @@ final class WirelessSwitches: ObservableObject {
     func setBluetooth(_ config: Bluetooth, then done: @escaping () -> Void) {
         var config = config
         if !autoSwitchSupported { config.autoSwitch = false }
-        write(VC.RADIO.BT_CONFIG, Data([config.raw]), error: \.bluetoothError,
-              refusal: { config.sink ? nil : ($0 == .vcState ? BluetoothInputSection.inputSourceHoldsMessage : nil) },
-              then: { [self] in refresh(); done() })
+        write(VC.RADIO.WL_SOURCES, WirelessSources.setPayload(source: WirelessSources.bluetooth, settings: config.raw),
+              error: \.bluetoothError,
+              refusal: { Self.refusalMessage($0, source: WirelessSources.bluetooth, turningOff: !config.sink) },
+              then: { [self] in refresh(discardingEdits: false, polls: queuedPollLimit); done() })
+    }
+
+    /// Sends Wi-Fi input row SETs in order on the radio queue; each shows at once and stays until a read sees it.
+    /// A refusal drops only its own row's value and words the first one.
+    func writeWiFiInputs(_ writes: [(index: Int, settings: UInt8)], then done: @escaping () -> Void = {}) {
+        guard !writes.isEmpty, canWrite() else { return }
+        wifiInputsError = nil
+        wifiPendingGeneration = transport.generation
+        let tickets = writes.map { (index: $0.index, settings: $0.settings, seq: wifiPending.begin($0.index, settings: $0.settings)) }
+        wifiInputsWriting += 1
+        queue.async { [self] in
+            var refused: [(index: Int, seq: UInt64, message: String)] = []
+            for t in tickets {
+                let status = transport.setAndWait(VC.RADIO.WL_SOURCES,
+                                                  data: WirelessSources.setPayload(source: t.index, settings: t.settings))
+                guard status != .ok else { continue }
+                let off = t.settings & WirelessSources.Bit.enabled == 0
+                refused.append((t.index, t.seq, Self.refusalMessage(status, source: t.index, turningOff: off)
+                                ?? WiFiAdoptionError.deviceRefused(status).userMessage))
+            }
+            DispatchQueue.main.async {
+                self.wifiInputsWriting -= 1
+                for r in refused { self.wifiPending.failed(r.index, seq: r.seq) }
+                if let first = refused.first { self.wifiInputsError = WiFiInputsRefusal(index: first.index, message: first.message) }
+                self.refresh(discardingEdits: false, polls: self.queuedPollLimit)
+                done()
+            }
+        }
+    }
+
+    /// The refusals RADIO.WL_SOURCES documents, in words; nil falls back to the generic text.
+    static func refusalMessage(_ status: LinkStatus, source: Int, turningOff: Bool) -> String? {
+        switch status {
+        case .vcState where turningOff:
+            guard source != WirelessSources.bluetooth else { return BluetoothInputSection.inputSourceHoldsMessage }
+            return WiFiInputs.inputHoldsMessage(WiFiInputs.protocolFor(source).name)
+        case .vcUnsupported:
+            return "This firmware does not include \(WirelessSources.name(source))."
+        case .vcValue:
+            return "This firmware does not accept that \(WirelessSources.name(source)) setting."
+        default:
+            return nil
+        }
     }
 
     /// `refusal` words a refusal this write expects; nil falls back to the generic text.
@@ -267,7 +348,7 @@ struct WirelessSettingsView: View {
         case .everything where bluetoothControl:
             return Confirmation(
                 title: "Reset wireless settings?",
-                message: "This removes the stored Wi-Fi network, the access token and every Bluetooth pairing, turns off Wi-Fi control, Bluetooth control and the Bluetooth input, and sets the country back to automatic.\n\nThis Mac can no longer reach this DSPi over Wi-Fi or Bluetooth until control is turned on again over USB. Once it is, any Console is allowed until the access token is required again. Each device that was paired must also forget this DSPi in its own Bluetooth settings before it can pair again.",
+                message: "This removes the stored Wi-Fi network, the access token and every Bluetooth pairing, and turns off Wi-Fi control, Bluetooth control and the Bluetooth input.\n\nThis Mac can no longer reach this DSPi over Wi-Fi or Bluetooth until control is turned on again over USB. Once it is, any Console is allowed until the access token is required again. Each device that was paired must also forget this DSPi in its own Bluetooth settings before it can pair again.",
                 action: "Reset")
         case .bluetoothPairings:
             return Confirmation(
@@ -277,7 +358,7 @@ struct WirelessSettingsView: View {
         case .everything:
             return Confirmation(
                 title: "Reset wireless settings?",
-                message: "This removes the stored Wi-Fi network, turns off Wi-Fi control and the Bluetooth input, forgets every Bluetooth pairing and sets the country back to automatic.\n\nThis Mac can no longer reach this DSPi over Wi-Fi until Wi-Fi control is turned on again over USB. Each Bluetooth device must also forget this DSPi in its own Bluetooth settings before it can pair again.",
+                message: "This removes the stored Wi-Fi network, turns off Wi-Fi control and the Bluetooth input, and forgets every Bluetooth pairing.\n\nThis Mac can no longer reach this DSPi over Wi-Fi until Wi-Fi control is turned on again over USB. Each Bluetooth device must also forget this DSPi in its own Bluetooth settings before it can pair again.",
                 action: "Reset")
         }
     }
@@ -473,6 +554,20 @@ struct WirelessSettingsView: View {
                 }
             }
 
+            if let country = snap?.country {
+                RadioRows.settingRow(title: "Country", icon: "flag") {
+                    if country.refused {
+                        Text(Self.countryRefusedNote).font(.caption2).foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        RadioRows.detailText(Self.countryCaption)
+                    }
+                } control: {
+                    Text(Self.countryText(country))
+                        .foregroundColor(.secondary)
+                }
+            }
+
             Toggle(isOn: Binding(get: { snap?.wifiEnabled ?? reachedOverWiFi },
                                  set: { on in switches.setWiFiEnabled(on) { adoption.refresh() } })) {
                 RadioRows.settingLabel(title: "Join This Network", icon: "power") {
@@ -655,9 +750,18 @@ struct WirelessSettingsView: View {
 
     // MARK: Copy
 
+    static let countryCaption = "Built into the firmware. Sets the channels the radio may use."
+    static let countryRefusedNote = "The radio refused the firmware's country, so it uses worldwide channels only. Networks on some channels may not be found."
+
+    /// The country in use, named in the Mac's language; XX is the radio's worldwide set.
+    static func countryText(_ c: RadioReplies.WiFiCountry) -> String {
+        if c.inUse == "XX" { return "Worldwide (XX)" }
+        guard let name = Locale.current.localizedString(forRegionCode: c.inUse) else { return c.inUse }
+        return "\(name) (\(c.inUse))"
+    }
+
     static func joiningText(_ stage: WiFiJoinStage, ssid: String?) -> String {
         switch stage {
-        case .settingCountry: return "Setting the country..."
         case .sendingNetwork: return "Sending the network..."
         case .saving: return "Saving to the device..."
         case .connecting, .waitingForAddress: return "Connecting to \(ssid ?? "the network")..."
@@ -705,7 +809,7 @@ struct WirelessSettingsView: View {
             owner = .network; line = ("Joined \(ssid) but the router gave no address. Check that DHCP is on.", nil)
         case .joinFailed(let reason):
             owner = .network; line = ("Could not join \(ssid).", reason.text)
-        case .invalidSSID, .invalidPassphrase, .invalidCountry:
+        case .invalidSSID, .invalidPassphrase:
             owner = .network; line = (error.userMessage, nil)
         case .tokenUnknownHere, .keychainUnavailable, .invalidPort, .bluetoothUnsupported:
             owner = .control; line = (error.userMessage, nil)
@@ -875,6 +979,26 @@ enum RadioRows {
             .help(line.1 ?? "")
     }
 
+    /// The text left of Revert and Apply: unapplied edits, a refusal, a write the
+    /// device has queued but not yet stored, or the last write's success.
+    @ViewBuilder
+    static func applyStatus(dirty: Bool, queued: Bool, status: (message: String, isError: Bool)?) -> some View {
+        if dirty {
+            Text("Unapplied changes").font(.caption).foregroundColor(.secondary)
+        } else if let status, status.isError {
+            statusLine(status.message, isError: true)
+        } else if queued {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text(BluetoothInputSection.savingText).foregroundColor(.secondary)
+            }
+            .font(.caption)
+            .accessibilityElement(children: .combine)
+        } else if let status {
+            statusLine(status.message, isError: false)
+        }
+    }
+
     static func statusLine(_ message: String, isError: Bool) -> some View {
         HStack(spacing: 6) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -901,7 +1025,6 @@ struct WirelessJoinSheet: View {
     @State private var passphrase = ""
     @State private var reveal = false
     @State private var security: WiFiSecurity = .auto
-    @State private var country = ""
     @State private var started = false
 
     var body: some View {
@@ -927,8 +1050,6 @@ struct WirelessJoinSheet: View {
                     Text("WPA3").tag(WiFiSecurity.wpa3)
                     Text("WPA2/WPA3").tag(WiFiSecurity.wpa2wpa3)
                 }
-                TextField("Country", text: $country, prompt: Text("Automatic"))
-                    .help("Two-letter country code, for the channels the radio may use.")
             }
             .formStyle(.columns)
             .disabled(adoption.isWorking)
@@ -971,8 +1092,6 @@ struct WirelessJoinSheet: View {
 
     private var isValid: Bool {
         guard (1...32).contains(ssid.utf8.count) else { return false }
-        let cc = country.trimmingCharacters(in: .whitespaces)
-        guard cc.isEmpty || (cc.count == 2 && cc.allSatisfy { $0.isLetter && $0.isASCII }) else { return false }
         if security == .open || passphrase.isEmpty { return security == .open || security == .auto }
         let n = passphrase.utf8.count
         return (8...63).contains(n) || (n == 64 && passphrase.allSatisfy(\.isHexDigit))
@@ -981,9 +1100,7 @@ struct WirelessJoinSheet: View {
     private func join() {
         started = true
         onJoin(ssid)
-        let cc = country.trimmingCharacters(in: .whitespaces)
-        adoption.join(ssid: ssid, passphrase: security == .open ? "" : passphrase,
-                      security: security, country: cc.isEmpty ? nil : cc)
+        adoption.join(ssid: ssid, passphrase: security == .open ? "" : passphrase, security: security)
     }
 
     private func close() {

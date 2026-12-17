@@ -47,6 +47,7 @@ extension PresetDocument {
         doc.loudness.refSpl = vm.loudness.refSPL
         doc.loudness.intensityPct = vm.loudness.intensity
         doc.loudness.outputMask = Int(vm.loudness.outputMask)
+        doc.loudness.trebleEnabled = vm.loudness.trebleEnabled
 
         doc.crossfeed.enabled = vm.crossfeedEnabled
         doc.crossfeed.preset = vm.crossfeed.preset
@@ -697,7 +698,7 @@ enum PresetDocumentApply {
             let src = doc.global.inputSource
             if vm.inputSource != src, vm.inputSourceSelectable(src) {
                 vm.setInputSource(src)
-            } else if vm.inputSource != src, let reason = bluetoothSourceSkip(src, vm: vm) {
+            } else if vm.inputSource != src, let reason = wirelessSourceSkip(src, vm: vm) {
                 report.skip(reason)
             } else if vm.inputSource != src {
                 report.skip("Input source \(vm.builtInInputSourceTitle(src)) (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)")
@@ -718,6 +719,11 @@ enum PresetDocumentApply {
         vm.setLoudnessIntensity(doc.loudness.intensityPct)
         if vm.firmwareSupportsLoudnessMask {
             vm.setLoudnessMask(UInt16(truncatingIfNeeded: doc.loudness.outputMask))
+        }
+        if vm.loudnessTrebleSupported {
+            vm.setLoudnessTreble(doc.loudness.trebleEnabled)
+        } else if !doc.loudness.trebleEnabled {
+            report.skip("Loudness bass only (not supported by this firmware)")
         }
         vm.setLoudness(doc.loudness.enabled)
 
@@ -897,8 +903,8 @@ enum PresetDocumentApply {
             }
             // The source belongs to the audio processing option; with it
             // ticked it is applied here, after the pins it needs.
-            // Bluetooth has no block in the pin routine, so its switch is checked here.
-            if applySource, let reason = bluetoothSourceSkip(doc.global.inputSource, vm: vm) {
+            // Bluetooth and AirPlay have no block in the pin routine, so their switches are checked here.
+            if applySource, let reason = wirelessSourceSkip(doc.global.inputSource, vm: vm) {
                 report.skip(reason)
             } else if applySource {
                 target.inputSource = doc.global.inputSource
@@ -943,12 +949,14 @@ enum PresetDocumentApply {
 
     /// The S/PDIF pin a document holds for an input index, or nil when the
     /// document predates that input.  Index 3 lives in the additive field.
-    /// Why a Bluetooth source in the document cannot be selected here, or nil.
-    static func bluetoothSourceSkip(_ source: Int, vm: DSPViewModel) -> String? {
-        guard source == INPUT_SOURCE_BLUETOOTH, !vm.inputSourceSelectable(source) else { return nil }
-        return vm.bluetoothInputSupported
-            ? "Input source Bluetooth (the Bluetooth input is off; turn it on in Settings > Inputs)"
-            : "Input source Bluetooth (this device has no Bluetooth input)"
+    /// Why a Bluetooth or AirPlay source in the document cannot be selected here, or nil.
+    static func wirelessSourceSkip(_ source: Int, vm: DSPViewModel) -> String? {
+        guard source == INPUT_SOURCE_BLUETOOTH || source == INPUT_SOURCE_AIRPLAY,
+              !vm.inputSourceSelectable(source) else { return nil }
+        let name = source == INPUT_SOURCE_AIRPLAY ? "AirPlay" : "Bluetooth"
+        return vm.inputSourceMasks.exists(source)
+            ? "Input source \(name) (the \(name) input is off; turn it on in Settings > Inputs)"
+            : "Input source \(name) (this device has no \(name) input)"
     }
 
     private static func documentSpdifPin(_ io: PresetDocument.IoBlock, index: Int) -> UInt8? {

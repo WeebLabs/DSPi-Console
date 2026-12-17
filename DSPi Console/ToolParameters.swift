@@ -139,6 +139,8 @@ final class LoudnessParameters: ObservableObject {
     /// Per-output loudness mask (V19+): bit k enables compensation on output
     /// channel k. Default 0xFFFF = every output compensated.
     @Published var outputMask: UInt16 = LOUDNESS_DEFAULT_OUTPUT_MASK
+    /// DYN.LOUDNESS_TREBLE: false leaves the bass shelf only.
+    @Published var trebleEnabled: Bool = true
 }
 
 /// Crossfeed parameters. `crossfeedEnabled` stays on the view model.

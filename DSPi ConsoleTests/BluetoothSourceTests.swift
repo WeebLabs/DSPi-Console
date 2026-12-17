@@ -11,13 +11,18 @@ import SwiftUI
 import Combine
 @testable import DSPi_Console
 
-/// INPUT and RADIO.BT_CONFIG from fixed state, answering as firmware cd89c0c does.
+/// INPUT and RADIO.WL_SOURCES from fixed state, answering as firmware 81a5825 does.
 private final class SourceFakeBoard: DeviceTransport {
     /// A radio build; without it RADIO commands are absent and source 7 is out of range.
     var radio = true
     var btConfig: UInt8 = 0x07
+    /// The AirPlay row: nil on an image without AirPlay (the row reads zero), else its settings.
+    var airplay: UInt8?
+    /// 0x0B on RP2350 (built, auto switch, an input); RP2040 AirPlay images omit 0x08.
+    var airplayCaps: UInt8 = 0x0B
     var names: [Int: String] = [:]
     private(set) var sourceSets: [UInt8] = []
+    private(set) var nameReads: [Int] = []
     private let lock = NSLock()
 
     var session: LinkSessionID = 1
@@ -40,18 +45,24 @@ private final class SourceFakeBoard: DeviceTransport {
     func addNotificationObserver(_ handler: @escaping (LinkNotification) -> Void) -> AnyCancellable { AnyCancellable {} }
 
     func implements(_ command: VendorCommand, set: Bool) -> Bool? {
-        command.page == VC.RADIO.BT_CONFIG.page ? radio : nil
+        command.page == VC.RADIO.WL_SOURCES.page ? radio : nil
     }
 
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
         let id = (index & 0xFF00) | UInt16(request)
         lock.lock(); defer { lock.unlock() }
         switch id {
-        case VC.RADIO.BT_CONFIG.id:
+        case VC.RADIO.WL_SOURCES.id:
             guard radio else { return .failure(.vcUnknown) }
-            return .success(Data([btConfig, 0, 0, 0]))
+            return .success(WLSourcesFixture.reply(bluetooth: .init(inEffect: btConfig),
+                                                   airplay: airplay.map { .init(inEffect: $0, caps: airplayCaps) }))
+        case VC.RADIO.BT_AUDIO_STATUS.id:
+            guard radio else { return .failure(.vcUnknown) }
+            return .success(Data(count: Int(length)))
         case VC.INPUT.SOURCE_NAME.id:
+            // AirPlay (8) has no name slot: the firmware answers VC_ERR_ADDRESS.
             guard Int(value) <= (radio ? INPUT_SOURCE_BLUETOOTH : INPUT_SOURCE_MAX) else { return .failure(.vcAddress) }
+            nameReads.append(Int(value))
             var out = [UInt8](repeating: 0, count: Int(length))
             for (i, b) in (names[Int(value)] ?? "").utf8.prefix(out.count).enumerated() { out[i] = b }
             return .success(Data(out))
@@ -68,8 +79,11 @@ private final class SourceFakeBoard: DeviceTransport {
         if id == VC.INPUT.SOURCE.id, let src = data.first {
             sourceSets.append(src)
             // vc_page_input.c input_source_set: invalid -> VALUE, not selectable -> STATE.
-            if Int(src) > (radio ? INPUT_SOURCE_BLUETOOTH : INPUT_SOURCE_MAX) { status = .vcValue }
+            let last = airplay != nil && airplayCaps & 0x08 != 0 ? INPUT_SOURCE_AIRPLAY
+                : radio ? INPUT_SOURCE_BLUETOOTH : INPUT_SOURCE_MAX
+            if Int(src) > last { status = .vcValue }
             else if Int(src) == INPUT_SOURCE_BLUETOOTH, btConfig & 0x01 == 0 { status = .vcState }
+            else if Int(src) == INPUT_SOURCE_AIRPLAY, (airplay ?? 0) & 0x01 == 0 { status = .vcState }
         }
         lock.unlock()
         completion(status)
@@ -96,7 +110,7 @@ final class BluetoothSourceTests: XCTestCase {
     }
 
     private func fetch() {
-        vm.fetchBluetoothInputConfig()
+        vm.fetchWirelessInputConfig()
         pump()
     }
 
@@ -196,17 +210,17 @@ final class BluetoothSourceTests: XCTestCase {
     func testPresetSkipReasons() {
         board.radio = false
         fetch()
-        XCTAssertEqual(PresetDocumentApply.bluetoothSourceSkip(INPUT_SOURCE_BLUETOOTH, vm: vm),
+        XCTAssertEqual(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_BLUETOOTH, vm: vm),
                        "Input source Bluetooth (this device has no Bluetooth input)")
         board.radio = true
         board.btConfig = 0
         fetch()
-        XCTAssertEqual(PresetDocumentApply.bluetoothSourceSkip(INPUT_SOURCE_BLUETOOTH, vm: vm),
+        XCTAssertEqual(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_BLUETOOTH, vm: vm),
                        "Input source Bluetooth (the Bluetooth input is off; turn it on in Settings > Inputs)")
         board.btConfig = 1
         fetch()
-        XCTAssertNil(PresetDocumentApply.bluetoothSourceSkip(INPUT_SOURCE_BLUETOOTH, vm: vm))
-        XCTAssertNil(PresetDocumentApply.bluetoothSourceSkip(INPUT_SOURCE_SPDIF, vm: vm))
+        XCTAssertNil(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_BLUETOOTH, vm: vm))
+        XCTAssertNil(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_SPDIF, vm: vm))
     }
 
     // MARK: Picker snapshots
@@ -246,5 +260,134 @@ final class BluetoothSourceTests: XCTestCase {
         XCTAssertEqual(shared.allInputSources.last, INPUT_SOURCE_BLUETOOTH)
         DarkSnapshot.write(HardwareSettingsTab(section: .spdif), name: "inputs_source_names_bluetooth",
                            size: CGSize(width: 450, height: 1900), settle: 1)
+    }
+
+    // MARK: AirPlay (source 8)
+
+    func testAirPlayNumberMatchesFirmware() {
+        XCTAssertEqual(INPUT_SOURCE_AIRPLAY, 8, "audio_input.h INPUT_SOURCE_AIRPLAY")
+        XCTAssertFalse(INPUT_SOURCE_AIRPLAY < INPUT_SOURCE_NAME_SLOTS, "input_source_names.h: AirPlay has no name slot")
+    }
+
+    func testAirPlayNotListedOnShippingImages() {
+        fetch()
+        XCTAssertFalse(vm.airplayInputSupported)
+        XCTAssertFalse(vm.allInputSources.contains(INPUT_SOURCE_AIRPLAY))
+        XCTAssertFalse(vm.inputSourceSelectable(INPUT_SOURCE_AIRPLAY))
+    }
+
+    /// Built but not an input on this platform (RP2040): never offered.
+    func testAirPlayNotListedWithoutTheInputCapability() {
+        board.airplay = 0x01
+        board.airplayCaps = 0x03
+        fetch()
+        XCTAssertFalse(vm.airplayInputSupported)
+        XCTAssertFalse(vm.inputSourceOptions.contains(INPUT_SOURCE_AIRPLAY))
+    }
+
+    func testAirPlayListedAfterBluetoothWhileOn() {
+        board.airplay = 0x01
+        fetch()
+        XCTAssertTrue(vm.airplayInputSupported)
+        XCTAssertTrue(vm.airplayInputEnabled)
+        XCTAssertEqual(Array(vm.inputSourceOptions.suffix(2)), [INPUT_SOURCE_BLUETOOTH, INPUT_SOURCE_AIRPLAY])
+        XCTAssertEqual(vm.inputSourceTitle(INPUT_SOURCE_AIRPLAY), "AirPlay")
+        XCTAssertFalse(vm.nameableInputSources.contains(INPUT_SOURCE_AIRPLAY), "no name slot, so no Source Names row")
+        XCTAssertTrue(vm.nameableInputSources.contains(INPUT_SOURCE_BLUETOOTH))
+    }
+
+    /// Off, it is presented as Bluetooth is with its sink off: named, not offered, still shown while live.
+    func testAirPlayOffHidesItFromThePicker() {
+        board.airplay = 0x08
+        fetch()
+        XCTAssertTrue(vm.airplayInputSupported)
+        XCTAssertFalse(vm.airplayInputEnabled)
+        XCTAssertFalse(vm.inputSourceOptions.contains(INPUT_SOURCE_AIRPLAY))
+        XCTAssertTrue(vm.allInputSources.contains(INPUT_SOURCE_AIRPLAY))
+        vm.inputSource = INPUT_SOURCE_AIRPLAY
+        XCTAssertEqual(vm.inputSourceOptions.last, INPUT_SOURCE_AIRPLAY)
+    }
+
+    func testAirPlayIsStereo() {
+        board.airplay = 0x01
+        fetch()
+        vm.hostConfiguredInputChannels = 8
+        vm.inputSource = INPUT_SOURCE_AIRPLAY
+        XCTAssertEqual(vm.effectiveInputChannels, BASE_MATRIX_INPUTS)
+        var s = SpdifRxStatus()
+        s.inputSource = UInt8(INPUT_SOURCE_AIRPLAY)
+        XCTAssertEqual(s.sourceString, "AirPlay")
+    }
+
+    func testNamesNeverReadSlotEight() {
+        board.airplay = 0x01
+        fetch()
+        vm.fetchInputSourceNames()
+        pump(until: { self.vm.inputSourceNamesSupported })
+        XCTAssertFalse(board.nameReads.contains(INPUT_SOURCE_AIRPLAY))
+        XCTAssertEqual(vm.inputSourceNames.count, INPUT_SOURCE_NAME_SLOTS)
+    }
+
+    func testSelectingAirPlaySendsEight() {
+        board.airplay = 0x01
+        fetch()
+        vm.setInputSource(INPUT_SOURCE_AIRPLAY)
+        pump(until: { !self.board.sourceSets.isEmpty })
+        XCTAssertEqual(board.sourceSets, [8])
+        XCTAssertEqual(vm.inputSource, INPUT_SOURCE_AIRPLAY)
+    }
+
+    func testPickingAirPlayWhileOffExplainsTheFix() {
+        board.airplay = 0x01
+        fetch()
+        board.airplay = 0x00   // another console turned it off since
+        vm.setInputSource(INPUT_SOURCE_AIRPLAY)
+        pump(until: { DeviceRefusal.notice.message == DSPViewModel.airplaySourceOffMessage && !self.vm.airplayInputEnabled })
+        XCTAssertEqual(DeviceRefusal.notice.message, "AirPlay input is off. Turn it on in Settings > Inputs.")
+        XCTAssertFalse(vm.airplayInputEnabled, "the refusal re-reads the switch")
+    }
+
+    /// An auto switch and its return arrive as the input_source PARAM_CHANGED; the picker follows.
+    func testPickerFollowsTheAutoSwitchAndReturn() {
+        board.airplay = 0x09
+        fetch()
+        vm.inputSource = INPUT_SOURCE_USB
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_INPUT_CONFIG_OFFSET), size: 1, payload: Data([UInt8(INPUT_SOURCE_AIRPLAY)]))
+        pump()
+        XCTAssertEqual(vm.inputSource, INPUT_SOURCE_AIRPLAY)
+        XCTAssertEqual(vm.inputSourceOptions.last, INPUT_SOURCE_AIRPLAY)
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_INPUT_CONFIG_OFFSET), size: 1, payload: Data([UInt8(INPUT_SOURCE_USB)]))
+        pump()
+        XCTAssertEqual(vm.inputSource, INPUT_SOURCE_USB)
+    }
+
+    func testAirPlayPresetSkipReasons() {
+        fetch()
+        XCTAssertEqual(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_AIRPLAY, vm: vm),
+                       "Input source AirPlay (this device has no AirPlay input)")
+        board.airplay = 0x08
+        fetch()
+        XCTAssertEqual(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_AIRPLAY, vm: vm),
+                       "Input source AirPlay (the AirPlay input is off; turn it on in Settings > Inputs)")
+        board.airplay = 0x01
+        fetch()
+        XCTAssertNil(PresetDocumentApply.wirelessSourceSkip(INPUT_SOURCE_AIRPLAY, vm: vm))
+    }
+
+    /// A preset that names AirPlay keeps source 8 through a file round trip.
+    func testPresetDocumentKeepsAirPlay() throws {
+        board.airplay = 0x01
+        fetch()
+        vm.inputSource = INPUT_SOURCE_AIRPLAY
+        let doc = PresetDocument.capture(from: vm)
+        let back = try JSONDecoder().decode(PresetDocument.self, from: JSONEncoder().encode(doc))
+        XCTAssertEqual(back.global.inputSource, INPUT_SOURCE_AIRPLAY)
+    }
+
+    func testPickerWithAirPlaySelected() {
+        board.airplay = 0x01
+        fetch()
+        vm.inputSource = INPUT_SOURCE_AIRPLAY
+        renderPicker("source_picker_airplay_selected")
     }
 }

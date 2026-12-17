@@ -144,7 +144,7 @@ final class WiFiCommandSetTests: XCTestCase {
         XCTAssertNil(transport.implements(VC.RADIO.STATUS, set: false), "unknown until read")
         transport.prepareCapabilities()
         XCTAssertEqual(transport.implements(VC.RADIO.STATUS, set: false), true)
-        XCTAssertEqual(transport.implements(VC.RADIO.BT_CONFIG, set: true), true)
+        XCTAssertEqual(transport.implements(VC.RADIO.WL_SOURCES, set: true), true)
         XCTAssertEqual(transport.implements(VC.SYS.SERIAL, set: true), false)
     }
 

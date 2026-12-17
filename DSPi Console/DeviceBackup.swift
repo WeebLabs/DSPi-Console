@@ -2,7 +2,7 @@ import Foundation
 
 /// Everything a device stores, in one `.dspibackup` file: every occupied preset
 /// slot as a full `PresetDocument`, plus the device-wide settings that no preset
-/// carries (names, modes, control surfaces, control interfaces, Bluetooth).
+/// carries (names, modes, control surfaces, control interfaces, wireless sources).
 ///
 /// The file is meant to survive a firmware downgrade, so the schema is
 /// additive-only and the reader is deliberately forgiving: unknown keys are
@@ -230,18 +230,35 @@ struct DeviceBackup: Codable {
         var decodedI2c: I2cCtrlConfig? { i2c.flatMap { Data(hex: $0) }.flatMap(I2cCtrlConfig.fromData) }
     }
 
-    /// Radio settings that can be read back.  The Wi-Fi network, its
-    /// passphrase, the country and the control token belong to joining and
-    /// pairing, and are deliberately not part of a backup.
+    /// Radio settings that can be read back.  The Wi-Fi network, its passphrase
+    /// and the control token belong to joining and pairing, and are not backed up.
+    /// The Wi-Fi country is fixed in the firmware; a country key in a file is ignored.
     struct WirelessBlock: Codable {
-        /// RADIO.BT_CONFIG stored byte.
+        /// The Bluetooth settings bits (the RADIO.WL_SOURCES Bluetooth row, the
+        /// same byte the retired RADIO.BT_CONFIG held).  Kept so older builds can restore it.
         var bluetoothConfig: Int?
+        /// Every built RADIO.WL_SOURCES row's settings; preferred over `bluetoothConfig` when present.
+        var sources: [SourceSettings]?
+
+        struct SourceSettings: Codable, Equatable {
+            var source: Int
+            var settings: Int
+        }
 
         init() {}
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             bluetoothConfig = c.lenient(.bluetoothConfig, nil)
+            let list = c.lenient(.sources, LossyArray<SourceSettings>()).elements
+            sources = list.isEmpty ? nil : list
+        }
+
+        /// What a restore writes, per source.  A file from before the source list
+        /// carries only the Bluetooth byte, which is the Bluetooth row.
+        var restoreSettings: [SourceSettings] {
+            if let sources, !sources.isEmpty { return sources }
+            return bluetoothConfig.map { [SourceSettings(source: WirelessSources.bluetooth, settings: $0)] } ?? []
         }
     }
 }
