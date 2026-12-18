@@ -100,7 +100,7 @@ final class WirelessSourcesTests: XCTestCase {
         XCTAssertEqual(list.rows.count, 5)
         XCTAssertEqual(list.row(0)?.inEffect, 0x0B)
         XCTAssertEqual(list.row(4)?.isBuilt, true, "a source this build has no name for still parses")
-        XCTAssertEqual(WirelessSources.name(3), "Opus over RTP")
+        XCTAssertEqual(WirelessSources.name(3), "Wireless source 3")
         XCTAssertEqual(WirelessSources.name(4), "Wireless source 4")
         XCTAssertTrue(list.row(0)!.writeQueued)
     }

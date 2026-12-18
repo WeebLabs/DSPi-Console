@@ -12,8 +12,6 @@ struct WirelessSources: Equatable {
     static let bluetooth = 0
     static let airplay = 1
     static let vban = 2
-    /// Not reported by firmware yet: the next row it adds.
-    static let opusRTP = 3
 
     /// Settings bits, the same in "in effect" and "stored" and in a SET.
     enum Bit {
@@ -98,7 +96,6 @@ struct WirelessSources: Equatable {
         case bluetooth: return "Bluetooth"
         case airplay: return "AirPlay"
         case vban: return "VBAN"
-        case opusRTP: return "Opus over RTP"
         default: return "Wireless source \(source)"
         }
     }

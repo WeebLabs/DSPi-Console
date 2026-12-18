@@ -24,18 +24,19 @@ final class WiFiInputsTests: XCTestCase {
 
     func testCatalogueOrderWithoutBluetooth() {
         let m = WiFiInputs(sources: list([airplayOn, notBuilt]))
-        XCTAssertEqual(m.items.map(\.proto.name), ["AirPlay", "VBAN", "Opus over RTP"])
-        XCTAssertEqual(m.items.map(\.availability), [.available, .notBuilt, .notBuilt],
-                       "row 3 is not reported by this firmware, so Opus reads as not built")
+        XCTAssertEqual(m.items.map(\.proto.name), ["AirPlay", "VBAN"])
+        XCTAssertEqual(m.items.map(\.availability), [.available, .notBuilt])
         XCTAssertTrue(m.isShown)
     }
 
-    func testRowThreeBuiltWorksWithNoAppChange() {
+    /// A row the catalogue cannot name is still switchable, so a new firmware row needs no app change.
+    func testUnknownBuiltRowWorksWithNoAppChange() {
         let m = WiFiInputs(sources: list([airplayOn, notBuilt, Row(inEffect: 0x08, caps: 0x0B)]))
-        let opus = m.item(WirelessSources.opusRTP)!
-        XCTAssertTrue(opus.isAvailable)
-        XCTAssertFalse(opus.enabled)
-        XCTAssertEqual(m.writes(enable: WirelessSources.opusRTP, true).map(\.settings), [0x09])
+        let extra = m.item(3)!
+        XCTAssertEqual(extra.proto.name, "Wireless source 3")
+        XCTAssertTrue(extra.isAvailable)
+        XCTAssertFalse(extra.enabled)
+        XCTAssertEqual(m.writes(enable: 3, true).map(\.settings), [0x09])
     }
 
     func testUnknownRowShowsWithAGenericName() {
@@ -66,8 +67,10 @@ final class WiFiInputsTests: XCTestCase {
     func testUnbuiltRowsNeverWrite() {
         let m = WiFiInputs(sources: list([airplayOn, notBuilt]))
         XCTAssertTrue(m.writes(enable: WirelessSources.vban, true).isEmpty)
-        XCTAssertTrue(m.writes(enable: WirelessSources.opusRTP, true).isEmpty)
         XCTAssertEqual(m.item(WirelessSources.vban)?.availability.note, "Not in this firmware")
+        let unreported = WiFiInputs(sources: list([airplayOn])).item(WirelessSources.vban)!
+        XCTAssertEqual(unreported.availability, .notBuilt, "a catalogue row the device does not report")
+        XCTAssertTrue(WiFiInputs(sources: list([airplayOn])).writes(enable: WirelessSources.vban, true).isEmpty)
     }
 
     // MARK: Enable
@@ -198,8 +201,8 @@ final class WiFiInputsTests: XCTestCase {
     func testRefusalWordingForEveryWiFiRow() {
         XCTAssertEqual(WirelessSwitches.refusalMessage(.vcState, source: WirelessSources.vban, turningOff: true),
                        "VBAN is the input source. Choose another source before turning VBAN off.")
-        XCTAssertEqual(WirelessSwitches.refusalMessage(.vcUnsupported, source: WirelessSources.opusRTP, turningOff: false),
-                       "This firmware does not include Opus over RTP.")
+        XCTAssertEqual(WirelessSwitches.refusalMessage(.vcUnsupported, source: WirelessSources.vban, turningOff: false),
+                       "This firmware does not include VBAN.")
         XCTAssertEqual(WirelessSwitches.refusalMessage(.vcValue, source: WirelessSources.airplay, turningOff: false),
                        "This firmware does not accept that AirPlay setting.")
     }

@@ -37,9 +37,9 @@ private final class SnapshotRadio: DeviceTransport {
     var airplayLive: UInt8 = 0
     var airplayIsSource = false
     var airplayCaps: UInt8 = 0x0B
-    /// VBAN and Opus over RTP rows; nil reads not built.  `opus` non-nil adds the fourth row.
+    /// The VBAN row; nil reads not built.  `extraRow` non-nil adds a fourth row the catalogue cannot name.
     var vban: UInt8?
-    var opus: UInt8?
+    var extraRow: UInt8?
     var vbanLive: UInt8 = 0
     var vbanIsSource = false
     /// RADIO.VBAN_NAME in effect; answered only while the VBAN row is built.
@@ -134,7 +134,7 @@ private final class SnapshotRadio: DeviceTransport {
                             queued: btQueued != nil),
                         airplay.map { Row(inEffect: $0, caps: airplayCaps, live: airplayLive) } ?? Row(caps: 0),
                         vban.map { Row(inEffect: $0, caps: 0x0B, live: vbanLive) } ?? Row(caps: 0)]
-            if let opus { rows.append(Row(inEffect: opus, caps: 0x0B)) }
+            if let extraRow { rows.append(Row(inEffect: extraRow, caps: 0x0B)) }
             let reply = WLSourcesFixture.reply(rows: rows)
             for (i, b) in reply.prefix(out.count).enumerated() { out[i] = b }
         case VC.RADIO.VBAN_NAME.id:
@@ -958,15 +958,17 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         XCTAssertEqual(radio.vban, 0x08, "VBAN stays off and already carries the setting")
     }
 
-    /// Firmware with a fourth row: Opus over RTP works with no app change.
-    func testOpusRowBuilt() {
+    /// Firmware with a fourth row this Console cannot name: it lists and works with no app change.
+    func testUnknownRowBuilt() {
         pairedRadio(bonds: 1)
         radio.airplay = 0x09
         radio.airplayLive = 0x02
-        radio.opus = 0x08
+        radio.extraRow = 0x08
         let s = wifiSwitches()
-        XCTAssertTrue(s.wifiInputs(inputSource: nil).item(WirelessSources.opusRTP)!.isAvailable)
-        renderWiFi(s, "opus_built")
+        let extra = s.wifiInputs(inputSource: nil).item(3)
+        XCTAssertEqual(extra?.proto.name, "Wireless source 3")
+        XCTAssertTrue(extra!.isAvailable)
+        renderWiFi(s, "unknown_row_built")
     }
 
     /// Every shipping image without AirPlay: no Wi-Fi protocol is built, so the section does not show.

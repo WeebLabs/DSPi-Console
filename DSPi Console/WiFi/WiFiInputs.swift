@@ -28,9 +28,6 @@ struct WiFiInputs: Equatable {
         WiFiProtocol(index: WirelessSources.vban, name: "VBAN",
                  detail: "Play from Voicemeeter and other VBAN senders.",
                  icon: "point.3.connected.trianglepath.dotted", reachableWord: "Listening", inputSource: INPUT_SOURCE_VBAN),
-        WiFiProtocol(index: WirelessSources.opusRTP, name: "Opus over RTP",
-                 detail: "Play Opus streams sent over RTP from a computer.",
-                 icon: "waveform", reachableWord: "Listening", inputSource: nil),
     ]
 
     static func protocolFor(_ index: Int) -> WiFiProtocol {
