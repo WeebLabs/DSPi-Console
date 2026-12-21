@@ -179,8 +179,8 @@ struct DeviceBackup: Codable {
     // MARK: Control surfaces
 
     /// Wire records as hex, indexed by slot.  Struct sizes are stable across
-    /// caps versions (newer fields were carved from reserved bytes), so a
-    /// record from any version parses here.
+    /// caps versions (newer fields were carved from reserved bytes), except
+    /// groups, which shrank from 40 to 36 bytes at caps v27.
     struct ControlSurfacesBlock: Codable {
         var capsVersion: Int = 0
         var bindings: [String] = []
@@ -208,7 +208,11 @@ struct DeviceBackup: Codable {
         // Decoded views.  A record that does not parse reads as empty.
         var decodedBindings: [CsBinding] { bindings.map { Data(hex: $0).flatMap(CsBinding.fromData) ?? CsBinding() } }
         var decodedIrCommands: [IrCommand] { irCommands.map { Data(hex: $0).flatMap(IrCommand.fromData) ?? IrCommand() } }
-        var decodedGroups: [CsGroup] { groups.map { Data(hex: $0).flatMap(CsGroup.fromData) ?? CsGroup() } }
+        /// Backups before caps v27 hold typed 40-byte groups; `inputCount` is the
+        /// target device's, which an old output-only mask is shifted past.
+        func decodedGroups(inputCount: Int) -> [CsGroup] {
+            groups.map { Data(hex: $0).flatMap { CsGroup.decodeStored($0, inputCount: inputCount) } ?? CsGroup() }
+        }
         var decodedMacros: [CsMacro] { macros.map { Data(hex: $0).flatMap(CsMacro.fromData) ?? CsMacro() } }
         var decodedDisplayConfig: CsDisplayCfg? { displayConfig.flatMap { Data(hex: $0) }.flatMap { CsDisplayCfg.fromData($0) } }
         var decodedDisplayPages: [CsDisplayPage] { displayPages.map { Data(hex: $0).flatMap(CsDisplayPage.fromData) ?? CsDisplayPage() } }

@@ -974,12 +974,14 @@ let CS_LAST_SLOT_DISPLAY_FLAG: UInt8 = 0x50
 let CS_MAX_GROUPS: Int      = 8
 let CS_MAX_MACROS: Int      = 8
 let CS_MAX_MACRO_STEPS: Int = 8
-let CS_GROUP_CONFIG_VERSION: UInt8 = 1   // CsGroupConfig.version
+let CS_GROUP_CONFIG_VERSION: UInt8 = 2   // CsGroupConfig.version
+/// First caps version whose groups are untyped 36-byte records.
+let CS_GROUP_UNTYPED_CAPS: UInt8 = 27
 let CS_MACRO_CONFIG_VERSION: UInt8 = 1   // CsMacroConfig.version
 /// `REQ_CS_MACRO_FIRE` wValue that cancels the running macro instead of firing.
 let CS_MACRO_FIRE_CANCEL: UInt16 = 0xFFFF
 /// Wire sizes for the v9 records, used for the GET lengths.
-let CS_GROUP_LEN: UInt16        = 40
+let CS_GROUP_LEN: UInt16        = 36
 let CS_MACRO_LEN: UInt16        = 132
 let CS_MACRO_HEADER_LEN: UInt16 = 36
 let CS_MACRO_STEP_LEN: UInt16   = 12

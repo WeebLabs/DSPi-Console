@@ -820,10 +820,10 @@ final class LiveCommandSweepTests: XCTestCase {
         if let g = emptySlot(VC.CS.GROUP, CS_MAX_MACROS) {
             let masks: [UInt32] = [0x03, 0x05]
             cases.append(AppCase(label: "setCsGroup", command: VC.CS.GROUP, address: g,
-                                 candidates: masks.map { Data([CS_TARGET_OUTPUT_CH, 0, 0, 0]) + u32($0) + name32("Sweep G") },
+                                 candidates: masks.map { u32($0) + name32("Sweep G") },
                                  blocking: true,
-                                 act: { vm, i in _ = vm.setCsGroup(Int(g), group: CsGroup(targetKind: CS_TARGET_OUTPUT_CH,
-                                                                                         memberMask: masks[i], name: "Sweep G")) }))
+                                 act: { vm, i in _ = vm.setCsGroup(Int(g), group: CsGroup(memberMask: masks[i],
+                                                                                         name: "Sweep G")) }))
         }
         if let p = emptySlot(VC.CS.DISPLAY_PAGE, CS_MAX_DISPLAY_PAGES) {
             let flags: [UInt8] = [CS_DPAGE_ACTIVE, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE]
@@ -1943,8 +1943,8 @@ final class LiveCommandSweepTests: XCTestCase {
         vm.fetchCsAuxValues()
         land()
         for i in 0..<CS_MAX_MACROS {
-            expect("CS.GROUP[\(i)] kind/mask", [UInt32(vm.csGroups[i].targetKind), vm.csGroups[i].memberMask],
-                   readData(VC.CS.GROUP, UInt16(i)).map { [UInt32($0[0]), u32le($0, 4) ?? 0] })
+            expect("CS.GROUP[\(i)] mask", vm.csGroups[i].memberMask,
+                   readData(VC.CS.GROUP, UInt16(i)).map { u32le($0, 0) ?? 0 })
             expect("CS.MACRO[\(i)] step count (@32)", Int(vm.csMacros[i].stepCount), readData(VC.CS.MACRO, UInt16(i)).map { Int($0[32]) })
         }
         let dcaps = readData(VC.CS.DISPLAY_CAPS), dcfg = readData(VC.CS.DISPLAY_CONFIG)

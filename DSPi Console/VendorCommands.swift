@@ -1618,7 +1618,7 @@ extension VendorCommandRegistry {
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.CS.GROUP, pageName: "CS", name: "GROUP",
                           hasGet: true, hasSet: true, address: .csGroup,
-                          getLength: .fixed(40), setMin: 40, setMax: 40,
+                          getLength: .fixed(36), setMin: 36, setMax: 36,
                           flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.MACRO, pageName: "CS", name: "MACRO",
                           hasGet: true, hasSet: false, address: .csMacro,

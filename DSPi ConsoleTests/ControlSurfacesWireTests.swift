@@ -777,38 +777,138 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(caps.maxMacroSteps, 0)
     }
 
-    /// A 40-byte group: kind, 32-bit member mask, 32-byte name.
+    /// A 36-byte group (caps v27): 32-bit member mask, then a 32-byte name.
     func testGroupRoundTrip() {
-        let g = CsGroup(targetKind: CS_TARGET_OUTPUT_CH,
-                        memberMask: 0b1010, name: "Front Pair")
+        let g = CsGroup(memberMask: 0b1010, name: "Front Pair")
         let d = g.toData()
-        XCTAssertEqual(d.count, 40)
-        XCTAssertEqual(d[0], CS_TARGET_OUTPUT_CH)
-        XCTAssertEqual(Array(d[1...3]), [0, 0, 0])              // reserved
-        XCTAssertEqual(Array(d[4...7]), [0x0A, 0x00, 0x00, 0x00])   // mask, little-endian
-        XCTAssertEqual(d[8], UInt8(ascii: "F"))
-        XCTAssertEqual(d[18], 0)                                 // NUL terminator
+        XCTAssertEqual(d.count, 36)
+        XCTAssertEqual(Array(d[0...3]), [0x0A, 0x00, 0x00, 0x00])   // mask, little-endian
+        XCTAssertEqual(d[4], UInt8(ascii: "F"))
+        XCTAssertEqual(d[14], 0)                                 // NUL terminator
         XCTAssertEqual(CsGroup.fromData(d), g)
         XCTAssertEqual(g.members, [1, 3])
         XCTAssertEqual(g.memberCount, 2)
+        XCTAssertEqual(Int(CS_GROUP_LEN), CsGroup.wireLength)
     }
 
     /// The mask is 32 bits wide because the RP2350 DSP channel space runs past
     /// 16; a 16-bit read would drop the top half of a large group.
     func testGroupMaskIsThirtyTwoBit() {
-        let g = CsGroup(targetKind: CS_TARGET_DSP_CH, memberMask: 0x8001_0001, name: "Wide")
+        let g = CsGroup(memberMask: 0x8001_0001, name: "Wide")
         let d = g.toData()
-        XCTAssertEqual(Array(d[4...7]), [0x01, 0x00, 0x01, 0x80])
+        XCTAssertEqual(Array(d[0...3]), [0x01, 0x00, 0x01, 0x80])
         XCTAssertEqual(CsGroup.fromData(d)?.memberMask, 0x8001_0001)
         XCTAssertEqual(CsGroup.fromData(d)?.members, [0, 16, 31])
     }
 
     /// An empty group slot is the strict all-zero record, like a cleared binding.
     func testEmptyGroupIsAllZero() {
-        XCTAssertEqual(CsGroup().toData(), Data(count: 40))
+        XCTAssertEqual(CsGroup().toData(), Data(count: 36))
         XCTAssertFalse(CsGroup().isConfigured)
-        // A kind with no members is not a usable group either.
-        XCTAssertFalse(CsGroup(targetKind: CS_TARGET_DSP_CH, memberMask: 0).isConfigured)
+        // A name with no members is not a group the device stores.
+        XCTAssertFalse(CsGroup(memberMask: 0, name: "Named").isConfigured)
+    }
+
+    // MARK: Old typed group records (caps v9-v26)
+
+    private func legacyGroup(_ kind: UInt8, _ mask: UInt32, _ name: String = "Old") -> Data {
+        var d = Data(count: 40)
+        d[0] = kind
+        for i in 0..<4 { d[4 + i] = UInt8((mask >> (8 * UInt32(i))) & 0xFF) }
+        for (i, c) in name.utf8.enumerated() { d[8 + i] = c }
+        return d
+    }
+
+    func testLegacyGroupConversion() {
+        // RP2350: 8 inputs, so output bit K becomes DSP bit 8 + K.
+        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_OUTPUT_CH, 0b11, "Fronts"), inputCount: 8),
+                       CsGroup(memberMask: 0x0300, name: "Fronts"))
+        // RP2040: 2 inputs.
+        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_OUTPUT_CH, 0b1001), inputCount: 2)?.memberMask,
+                       0b100100)
+        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_INPUT_CH, 0b11), inputCount: 8)?.memberMask, 0b11)
+        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_DSP_CH, 0x0101), inputCount: 8)?.memberMask, 0x0101)
+        // No kind, or a kind no group could have, is an empty slot.
+        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_NONE, 0b11), inputCount: 8), CsGroup())
+        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_DSP_BAND, 0b11), inputCount: 8), CsGroup())
+        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_INPUT_CH, 0b100), inputCount: 2), CsGroup())
+        XCTAssertNil(CsGroup.fromLegacyData(Data(count: 36), inputCount: 8))
+    }
+
+    func testStoredGroupDecodePicksLayoutByLength() {
+        let old = legacyGroup(CS_TARGET_OUTPUT_CH, 0b1, "Sub")
+        XCTAssertEqual(CsGroup.decodeStored(old, inputCount: 2), CsGroup(memberMask: 0b100, name: "Sub"))
+        let new = CsGroup(memberMask: 0b100, name: "Sub").toData()
+        XCTAssertEqual(CsGroup.decodeStored(new, inputCount: 2), CsGroup(memberMask: 0b100, name: "Sub"))
+    }
+
+    // MARK: Group member resolution per noun
+
+    private let rp2350 = CsGroupResolver(inputCount: 8, outputCount: 8)
+    private let rp2040 = CsGroupResolver(inputCount: 2, outputCount: 4)
+
+    private func noun(_ kind: UInt8, _ count: UInt8) -> CsNounDesc {
+        CsNounDesc(actions: 0x0FFF, targetKind: kind, targetCount: count)
+    }
+
+    /// IN 1 + IN 2 + OUT 1 + OUT 2 on RP2350.
+    private let mixed: UInt32 = 0b11 | (0b11 << 8)
+
+    func testMixedGroupAgainstInputNoun() {
+        let nd = noun(CS_TARGET_INPUT_CH, 8)
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: 0, band: nil), [0, 1])
+        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: 0, band: nil) { "C\($0)" },
+                       "Affects C0, C1. Outputs skipped.")
+    }
+
+    func testMixedGroupAgainstOutputNoun() {
+        let nd = noun(CS_TARGET_OUTPUT_CH, 8)
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: 0, band: nil), [8, 9])
+        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: 0, band: nil) { "C\($0)" },
+                       "Affects C8, C9. Inputs skipped.")
+        // The noun's own target count still limits it.
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: noun(CS_TARGET_OUTPUT_CH, 1), noun: 0, band: nil), [8])
+    }
+
+    func testDspChannelNounTakesEveryMember() {
+        let nd = noun(CS_TARGET_DSP_CH, 16)
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: 0, band: nil), [0, 1, 8, 9])
+        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: 0, band: nil) { "C\($0)" },
+                       "Affects C0, C1, C8, C9.")
+    }
+
+    func testMixedGroupAgainstFilterBandNoun() {
+        let nd = noun(CS_TARGET_DSP_BAND, 16)
+        // A PEQ band fits every member.
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS, band: 3), [0, 1, 8, 9])
+        // A crossover band only fits outputs, and only for frequency and bypass.
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS, band: 20), [8, 9])
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_FREQ, band: 23), [8, 9])
+        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_FREQ + 1, band: 20), [])
+        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS, band: 20) { "C\($0)" },
+                       "Affects C8, C9. Inputs skipped.")
+        // The band menu is the union over members: crossovers stay on offer.
+        XCTAssertEqual(rp2350.bandUnion(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS),
+                       Array(0..<10) + [20, 21, 22, 23])
+        // An input-only group never offers them.
+        XCTAssertEqual(rp2350.bandUnion(mask: 0b11, nd: nd, noun: CS_NOUN_FILTER_BYPASS), Array(0..<10))
+    }
+
+    func testNoApplicableMember() {
+        let inputsOnly: UInt32 = 0b11
+        XCTAssertEqual(rp2350.applicableMembers(mask: inputsOnly, nd: noun(CS_TARGET_OUTPUT_CH, 8), noun: 0, band: nil), [])
+        XCTAssertEqual(rp2350.applicableMembers(mask: inputsOnly, nd: noun(CS_TARGET_DSP_BAND, 16),
+                                                noun: CS_NOUN_FILTER_BYPASS, band: 21), [])
+        XCTAssertEqual(rp2350.applicableMembers(mask: inputsOnly, nd: noun(CS_TARGET_AUX, 16), noun: 0, band: nil), [])
+        XCTAssertEqual(rp2350.affectsText(mask: inputsOnly, nd: noun(CS_TARGET_OUTPUT_CH, 8), noun: 0, band: nil) { "C\($0)" },
+                       "No channel in this group fits this control.")
+    }
+
+    func testRp2040CombinedNumbering() {
+        // IN 2 + OUT 1 + OUT 4: bits 1, 2 and 5.
+        let mask: UInt32 = 0b100110
+        XCTAssertEqual(rp2040.applicableMembers(mask: mask, nd: noun(CS_TARGET_INPUT_CH, 2), noun: 0, band: nil), [1])
+        XCTAssertEqual(rp2040.applicableMembers(mask: mask, nd: noun(CS_TARGET_OUTPUT_CH, 4), noun: 0, band: nil), [2, 5])
     }
 
     /// A 12-byte macro step, grouped, with a delay before it runs.

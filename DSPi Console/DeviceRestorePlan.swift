@@ -88,6 +88,9 @@ struct CsRestoreCaps {
     var maxMacros: Int
     var maxMacroSteps: Int
     var displayPages: Int
+    /// The device's channel layout, which group masks are numbered in.
+    var inputCount: Int
+    var outputCount: Int
 
     var typeCount: Int { typeActions.count }
     var irSupported: Bool { maxIrCommands > 0 && typeCount > CS_TYPE_IR }
@@ -95,16 +98,19 @@ struct CsRestoreCaps {
     var auxSupported: Bool { capsVersion >= 18 && typeCount > CS_TYPE_AUX_PWM }
     var irGroupsSupported: Bool { displaySupported && maxGroups > 0 }
 
-    init(caps: CsCapsHeader, nouns: [CsNounDesc], displayMaxPages: UInt8) {
+    init(caps: CsCapsHeader, nouns: [CsNounDesc], displayMaxPages: UInt8, inputCount: Int, outputCount: Int) {
         capsVersion = Int(caps.capsVersion)
         maxBindings = min(Int(caps.maxBindings), CS_MAX_BINDINGS)
         typeActions = caps.types.map(\.actions)
         self.nouns = nouns
         maxIrCommands = min(Int(caps.maxIrCommands), CS_MAX_IR_COMMANDS)
-        maxGroups = min(Int(caps.maxGroups), CS_MAX_GROUPS)
+        // Groups before caps v27 use the typed record this build does not write.
+        maxGroups = caps.capsVersion >= CS_GROUP_UNTYPED_CAPS ? min(Int(caps.maxGroups), CS_MAX_GROUPS) : 0
         maxMacros = min(Int(caps.maxMacros), CS_MAX_MACROS)
         maxMacroSteps = min(Int(caps.maxMacroSteps), CS_MAX_MACRO_STEPS)
         displayPages = caps.typeCount > UInt8(CS_TYPE_DISPLAY) ? min(Int(displayMaxPages), CS_MAX_DISPLAY_PAGES) : 0
+        self.inputCount = inputCount
+        self.outputCount = outputCount
     }
 }
 
@@ -201,13 +207,22 @@ struct CsRestorePlan {
 
         // Groups
         plan.groups = Array(repeating: CsGroup(), count: caps.maxGroups)
-        for (i, g) in block.decodedGroups.enumerated() where g.isConfigured {
+        let channels = caps.inputCount + caps.outputCount
+        let layoutMask: UInt32 = channels >= 32 ? .max : (UInt32(1) << UInt32(channels)) - 1
+        for (i, raw) in block.decodedGroups(inputCount: caps.inputCount).enumerated() where raw.isConfigured {
             guard i < caps.maxGroups else {
                 plan.skip(caps.maxGroups == 0 ? "Control surface target groups (not supported by this firmware)"
                                                : "Target group \(i + 1) (this device has \(caps.maxGroups))")
                 continue
             }
-            plan.groups[i] = g
+            // The device refuses members past its own channels.
+            var g = raw
+            g.memberMask &= layoutMask
+            if g.memberMask != raw.memberMask {
+                plan.skip(g.isConfigured ? "Target group \(i + 1): channels this device does not have were dropped"
+                                         : "Target group \(i + 1) (none of its channels exist on this device)")
+            }
+            if g.isConfigured { plan.groups[i] = g }
         }
 
         // Macros

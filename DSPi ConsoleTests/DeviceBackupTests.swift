@@ -64,7 +64,8 @@ final class DeviceBackupTests: XCTestCase {
 
     private func caps(version: UInt8 = 24, typeCount: Int = 11, maxBindings: UInt8 = 16,
                       nounCount: Int = 60, ir: UInt8 = 16, groups: UInt8 = 8, macros: UInt8 = 8,
-                      steps: UInt8 = 8, pages: UInt8 = 16) -> CsRestoreCaps {
+                      steps: UInt8 = 8, pages: UInt8 = 16,
+                      inputs: Int = 8, outputs: Int = 8) -> CsRestoreCaps {
         var h = CsCapsHeader()
         h.capsVersion = version
         h.maxBindings = maxBindings
@@ -79,7 +80,8 @@ final class DeviceBackupTests: XCTestCase {
         noun.kind = 0
         noun.actions = 0x0FFF
         noun.dflags = CS_NDF_DISPLAY
-        return CsRestoreCaps(caps: h, nouns: Array(repeating: noun, count: nounCount), displayMaxPages: pages)
+        return CsRestoreCaps(caps: h, nouns: Array(repeating: noun, count: nounCount), displayMaxPages: pages,
+                             inputCount: inputs, outputCount: outputs)
     }
 
     private func binding(type: Int, noun: UInt8 = 1, action: Int = CS_ACT_TOGGLE) -> CsBinding {
@@ -283,7 +285,6 @@ final class DeviceBackupTests: XCTestCase {
         block.irCommands = Array(repeating: ir.toData().hexString, count: 16)
 
         var group = CsGroup()
-        group.targetKind = CS_TARGET_OUTPUT_CH
         group.memberMask = 0b11
         block.groups = Array(repeating: group.toData().hexString, count: 8)
 
@@ -301,6 +302,55 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertTrue(plan.skipped.contains { $0.contains("slot 2") && $0.contains("component type") })
         XCTAssertTrue(plan.skipped.contains { $0.contains("slot 13") })
         XCTAssertTrue(plan.skipped.contains { $0.contains("IR remote command 9") })
+        XCTAssertTrue(plan.skipped.contains { $0.contains("target groups") })
+    }
+
+    /// A pre-v27 backup holds typed 40-byte groups: inputs and all-channel
+    /// masks carry over, outputs move past the device's inputs.
+    func testLegacyGroupsConvertOnRestore() {
+        func legacy(_ kind: UInt8, _ mask: UInt32, _ name: String) -> String {
+            var d = Data(count: 40)
+            d[0] = kind
+            for i in 0..<4 { d[4 + i] = UInt8((mask >> (8 * UInt32(i))) & 0xFF) }
+            for (i, c) in name.utf8.enumerated() { d[8 + i] = c }
+            return d.hexString
+        }
+        var block = DeviceBackup.ControlSurfacesBlock()
+        block.capsVersion = 26
+        block.groups = [legacy(CS_TARGET_OUTPUT_CH, 0b11, "Fronts"),
+                        legacy(CS_TARGET_INPUT_CH, 0b11, "USB"),
+                        legacy(CS_TARGET_DSP_CH, 0x0101, "Mixed"),
+                        legacy(0, 0b11, "Stale")]
+
+        let rp2040 = CsRestorePlan.make(block, for: caps(version: 27, inputs: 2, outputs: 4))
+        XCTAssertEqual(rp2040.groups[0], CsGroup(memberMask: 0b1100, name: "Fronts"))
+        XCTAssertEqual(rp2040.groups[1], CsGroup(memberMask: 0b11, name: "USB"))
+        XCTAssertEqual(rp2040.groups[2].memberMask, 0x01)   // bit 8 is past the 6 channels
+        XCTAssertTrue(rp2040.skipped.contains { $0.contains("Target group 3") && $0.contains("dropped") })
+        XCTAssertFalse(rp2040.groups[3].isConfigured)
+
+        let rp2350 = CsRestorePlan.make(block, for: caps(version: 27, inputs: 8, outputs: 8))
+        XCTAssertEqual(rp2350.groups[0].memberMask, 0x0300)
+        XCTAssertEqual(rp2350.groups[2], CsGroup(memberMask: 0x0101, name: "Mixed"))
+    }
+
+    /// A current backup stores the 36-byte record, restored as-is.
+    func testUntypedGroupsRestoreAsStored() {
+        var block = DeviceBackup.ControlSurfacesBlock()
+        block.capsVersion = 27
+        block.groups = [CsGroup(memberMask: 0x0301, name: "Zone").toData().hexString]
+        let plan = CsRestorePlan.make(block, for: caps(version: 27))
+        XCTAssertEqual(plan.groups.first, CsGroup(memberMask: 0x0301, name: "Zone"))
+        XCTAssertTrue(plan.skipped.isEmpty)
+    }
+
+    /// Before caps v27 the device wants the typed record, which this build no
+    /// longer writes, so groups are skipped rather than sent in the wrong form.
+    func testGroupsSkippedOnPreV27Firmware() {
+        var block = DeviceBackup.ControlSurfacesBlock()
+        block.groups = [CsGroup(memberMask: 0b11, name: "Pair").toData().hexString]
+        let plan = CsRestorePlan.make(block, for: caps(version: 26))
+        XCTAssertTrue(plan.groups.isEmpty)
         XCTAssertTrue(plan.skipped.contains { $0.contains("target groups") })
     }
 

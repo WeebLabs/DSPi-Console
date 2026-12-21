@@ -878,38 +878,136 @@ private func csWriteName(_ name: String, into d: inout Data, at offset: Int, len
     for (i, byte) in name.utf8.prefix(length - 1).enumerated() { d[offset + i] = byte }
 }
 
-/// One target group (40 bytes; groups+macros spec §2.1).  `targetKind` picks
-/// the channel space and `memberMask` bit N selects channel N of it, so the
-/// same group record means different channels under different kinds - which is
-/// why a kind change has to re-validate every binding that references it.
-/// An empty slot is the strict all-zero record, like a cleared binding.
+/// One target group (36 bytes, caps v27): a named set of channels in combined
+/// DSP numbering (inputs first, then outputs).  Each control acts on the members
+/// its noun can address (see `CsGroupResolver`).  All-zero is an empty slot.
 struct CsGroup: Equatable {
-    var targetKind: UInt8 = 0     // Byte 0: CS_TARGET_INPUT_CH / _OUTPUT_CH / _DSP_CH; 0 = empty
-    // Bytes 1-3: reserved (0)
-    var memberMask: UInt32 = 0    // Bytes 4-7: bit N = channel N of the kind's space
-    var name: String = ""         // Bytes 8-39: NUL-terminated
+    var memberMask: UInt32 = 0    // Bytes 0-3: bit N = DSP channel N
+    var name: String = ""         // Bytes 4-35: NUL-terminated
 
-    /// True when the slot holds a group (a kind and at least one member).
-    var isConfigured: Bool { targetKind != CS_TARGET_NONE && memberMask != 0 }
-    /// Member channel indices, ascending.  The lowest is the anchor the
-    /// firmware computes bool and enum actions against (spec §1.2).
+    /// True when the slot holds a group the device will store (any member).
+    var isConfigured: Bool { memberMask != 0 }
+    /// Member DSP channels, ascending.
     var members: [Int] { (0..<32).filter { memberMask & (UInt32(1) << UInt32($0)) != 0 } }
     var memberCount: Int { memberMask.nonzeroBitCount }
 
+    static let wireLength = 36
+    /// The caps v9-v26 record: a kind byte, 3 reserved, the mask, then the name.
+    static let legacyWireLength = 40
+
     func toData() -> Data {
-        var d = Data(count: 40)
-        d[0] = targetKind
-        // 1-3 reserved (0)
-        for i in 0..<4 { d[4 + i] = UInt8((memberMask >> (8 * UInt32(i))) & 0xFF) }
-        csWriteName(name, into: &d, at: 8)
+        var d = Data(count: CsGroup.wireLength)
+        for i in 0..<4 { d[i] = UInt8((memberMask >> (8 * UInt32(i))) & 0xFF) }
+        csWriteName(name, into: &d, at: 4)
         return d
     }
 
     static func fromData(_ data: Data) -> CsGroup? {
-        guard data.count >= 40 else { return nil }
+        guard data.count >= wireLength else { return nil }
+        let b = data.startIndex
+        let mask = (0..<4).reduce(UInt32(0)) { $0 | (UInt32(data[b + $1]) << (8 * UInt32($1))) }
+        return CsGroup(memberMask: mask, name: csReadName(data, at: 4))
+    }
+
+    /// Converts a pre-v27 typed record, the way the firmware migrates flash:
+    /// input and all-channel masks carry over, output masks move up past the
+    /// inputs, and any other kind becomes an empty slot.
+    static func fromLegacyData(_ data: Data, inputCount: Int) -> CsGroup? {
+        guard data.count >= legacyWireLength else { return nil }
         let b = data.startIndex
         let mask = (0..<4).reduce(UInt32(0)) { $0 | (UInt32(data[b + 4 + $1]) << (8 * UInt32($1))) }
-        return CsGroup(targetKind: data[b + 0], memberMask: mask, name: csReadName(data, at: 8))
+        guard data[b + 1] == 0, data[b + 2] == 0, data[b + 3] == 0 else { return CsGroup() }
+        let converted: UInt32
+        switch data[b] {
+        case CS_TARGET_DSP_CH: converted = mask
+        case CS_TARGET_INPUT_CH:
+            // Bits past the inputs would alias outputs; the old record was invalid anyway.
+            converted = inputCount < 32 && mask >> UInt32(inputCount) != 0 ? 0 : mask
+        case CS_TARGET_OUTPUT_CH:
+            guard inputCount > 0, inputCount < 32 else { converted = inputCount == 0 ? mask : 0; break }
+            converted = mask >> UInt32(32 - inputCount) != 0 ? 0 : mask << UInt32(inputCount)
+        default: return CsGroup()
+        }
+        guard converted != 0 else { return CsGroup() }
+        return CsGroup(memberMask: converted, name: csReadName(data, at: 8))
+    }
+
+    /// A stored record of either generation, told apart by its length.
+    static func decodeStored(_ data: Data, inputCount: Int) -> CsGroup? {
+        data.count >= legacyWireLength ? fromLegacyData(data, inputCount: inputCount) : fromData(data)
+    }
+}
+
+/// Which members of a group a given noun acts on, mirroring the firmware's
+/// per-noun resolution.  Results are DSP channel numbers.
+struct CsGroupResolver {
+    var inputCount: Int
+    var outputCount: Int
+
+    /// PEQ bands 0-9 on every channel; crossover bands 20-23 only on outputs,
+    /// and only for filter frequency and bypass.  Same rule as a single target.
+    func bandValid(noun: Int, band: Int, dspChannel ch: Int) -> Bool {
+        if band >= 0 && band < 10 { return true }
+        let xover = band >= 20 && band < 20 + WIRE_MAX_XOVER_BANDS && ch >= inputCount
+        return xover && (noun == CS_NOUN_FILTER_FREQ || noun == CS_NOUN_FILTER_BYPASS)
+    }
+
+    func bands(noun: Int, dspChannel ch: Int) -> [Int] {
+        (Array(0..<10) + Array(20..<(20 + WIRE_MAX_XOVER_BANDS)))
+            .filter { bandValid(noun: noun, band: $0, dspChannel: ch) }
+    }
+
+    /// `band` nil on a band noun means "any band", which is what a group picker
+    /// asks before the band is chosen.  Empty means the device would refuse it.
+    func applicableMembers(mask: UInt32, nd: CsNounDesc, noun: Int, band: Int?) -> [Int] {
+        func limited(_ m: UInt32, _ count: Int) -> [Int] {
+            (0..<min(count, 32)).filter { m & (UInt32(1) << UInt32($0)) != 0 }
+        }
+        let count = Int(nd.targetCount)
+        switch nd.targetKind {
+        case CS_TARGET_INPUT_CH:
+            return limited(mask, min(count, inputCount))
+        case CS_TARGET_OUTPUT_CH:
+            guard inputCount < 32 else { return [] }
+            return limited(mask >> UInt32(inputCount), count).map { $0 + inputCount }
+        case CS_TARGET_DSP_CH:
+            return limited(mask, count)
+        case CS_TARGET_DSP_BAND:
+            return limited(mask, count).filter { ch in
+                band.map { bandValid(noun: noun, band: $0, dspChannel: ch) }
+                    ?? !bands(noun: noun, dspChannel: ch).isEmpty
+            }
+        default:
+            return []   // aux and untargeted nouns never take a group
+        }
+    }
+
+    /// Bands a grouped band noun can offer: any band valid on at least one
+    /// applicable member, since the firmware skips members a band does not fit.
+    func bandUnion(mask: UInt32, nd: CsNounDesc, noun: Int) -> [Int] {
+        let members = applicableMembers(mask: mask, nd: nd, noun: noun, band: nil)
+        return Set(members.flatMap { bands(noun: noun, dspChannel: $0) }).sorted()
+    }
+
+    /// "Affects Out 1, Out 2. Inputs skipped." for the line under a group picker.
+    func affectsText(mask: UInt32, nd: CsNounDesc, noun: Int, band: Int?,
+                     name: (Int) -> String) -> String {
+        let all = (0..<32).filter { mask & (UInt32(1) << UInt32($0)) != 0 }
+        let applied = applicableMembers(mask: mask, nd: nd, noun: noun, band: band)
+        guard !applied.isEmpty else { return "No channel in this group fits this control." }
+        let skipped = all.filter { !applied.contains($0) }
+        var text = "Affects " + applied.map(name).joined(separator: ", ") + "."
+        guard !skipped.isEmpty else { return text }
+        let groupInputs = all.filter { $0 < inputCount }
+        let groupOutputs = all.filter { $0 >= inputCount }
+        if skipped == groupInputs {
+            text += " Inputs skipped."
+        } else if skipped == groupOutputs {
+            text += " Outputs skipped."
+        } else {
+            text += " Skips " + skipped.map(name).joined(separator: ", ") + "."
+        }
+        return text
     }
 }
 
@@ -1846,13 +1944,17 @@ class DSPViewModel: ObservableObject {
     @Published var csGroups: [CsGroup] = Array(repeating: CsGroup(), count: CS_MAX_GROUPS)
     @Published var csMacros: [CsMacro] = Array(repeating: CsMacro(), count: CS_MAX_MACROS)
     @Published var csExtStatus: CsExtStatusPacket = CsExtStatusPacket()
-    /// True when the firmware exposes groups and macros.  The counts live in
-    /// the caps header's formerly-reserved tail, so a pre-v9 device reports
-    /// zeros and the feature simply stays hidden - no version test needed.
-    var csGroupsSupported: Bool { csCaps.maxGroups > 0 }
+    /// True when the firmware exposes groups in the untyped 36-byte form
+    /// (caps v27).  Older typed records are not read live: Console and
+    /// firmware ship as a matched pair.
+    var csGroupsSupported: Bool { csCaps.maxGroups > 0 && csCaps.capsVersion >= CS_GROUP_UNTYPED_CAPS }
     var csMacrosSupported: Bool { csCaps.maxMacros > 0 && csCaps.maxMacroSteps > 0 }
     /// Group / macro slot counts to show, clamped to what the app allocates.
-    var csGroupCount: Int { min(Int(csCaps.maxGroups), CS_MAX_GROUPS) }
+    var csGroupCount: Int { csGroupsSupported ? min(Int(csCaps.maxGroups), CS_MAX_GROUPS) : 0 }
+    /// Resolves group members against this device's channel layout.
+    var csGroupResolver: CsGroupResolver {
+        CsGroupResolver(inputCount: chOut1, outputCount: numOutputChannels)
+    }
     var csMacroCount: Int { min(Int(csCaps.maxMacros), CS_MAX_MACROS) }
     var csMacroStepCount: Int { min(Int(csCaps.maxMacroSteps), CS_MAX_MACRO_STEPS) }
 

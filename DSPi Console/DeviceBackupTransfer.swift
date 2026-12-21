@@ -816,7 +816,8 @@ final class DeviceRestoreEngine {
         guard let block = backup.controlSurfaces else { return }
         let cur = DeviceSteps.onMain {
             (ok: vm.controlSurfacesSupported,
-             caps: CsRestoreCaps(caps: vm.csCaps, nouns: vm.csNounDescs, displayMaxPages: vm.csDisplayMaxPages),
+             caps: CsRestoreCaps(caps: vm.csCaps, nouns: vm.csNounDescs, displayMaxPages: vm.csDisplayMaxPages,
+                                 inputCount: vm.chOut1, outputCount: vm.numOutputChannels),
              names: vm.csNames, ir: vm.csIrCommands, groups: vm.csGroups, macros: vm.csMacros,
              cfg: vm.csDisplayCfg, pages: vm.csDisplayPages)
         }

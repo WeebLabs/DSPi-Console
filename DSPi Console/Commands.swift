@@ -2812,7 +2812,10 @@ extension DSPViewModel {
         // Target groups and macros (caps v9).  The counts sit in the caps
         // header's formerly-reserved tail, so a pre-v9 device reports 0 here
         // and these loops simply do not run.
-        for g in 0..<min(Int(caps.maxGroups), CS_MAX_GROUPS) { fetchCsGroup(g) }
+        // Groups before caps v27 are typed 40-byte records this build does not read.
+        if caps.capsVersion >= CS_GROUP_UNTYPED_CAPS {
+            for g in 0..<min(Int(caps.maxGroups), CS_MAX_GROUPS) { fetchCsGroup(g) }
+        }
         for m in 0..<min(Int(caps.maxMacros), CS_MAX_MACROS) { fetchCsMacro(m) }
         if caps.maxGroups > 0 || caps.maxMacros > 0 { fetchCsExtStatus() }
         // I2C display (caps v10).  The config GET carries the page limit, so it
@@ -3060,12 +3063,14 @@ extension DSPViewModel {
 
     // MARK: - Control Surfaces: target groups and macros (caps v9)
 
-    /// Read one live 40-byte group record into `csGroups[index]`.
+    /// Read one live 36-byte group record into `csGroups[index]`.
     func fetchCsGroup(_ index: Int) {
         guard index >= 0, index < CS_MAX_GROUPS,
               let d = transport.getData(VC.CS.GROUP, value: UInt16(index), length: CS_GROUP_LEN),
               let group = CsGroup.fromData(d) else { return }
         DispatchQueue.main.async {
+            // The revert path reads without the caps; a pre-v27 reply is the old layout.
+            guard self.csGroupsSupported else { return }
             if index < self.csGroups.count { self.csGroups[index] = group }
         }
     }
