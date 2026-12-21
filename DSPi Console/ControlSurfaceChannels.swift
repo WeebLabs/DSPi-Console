@@ -103,7 +103,7 @@ struct CsChannelLayout: Equatable {
     // MARK: Text
 
     /// Short text for a closed picker and for summaries: names while they fit,
-    /// "All Outputs" for a whole set, else a count.
+    /// "All Outputs" for a whole set, else a count (`collapsedNames` has the list).
     func summary(_ targets: UInt16, _ nd: CsNounDesc, name: (Int) -> String) -> String {
         let list = csTargetList(targets)
         if nd.targetKind == CS_TARGET_AUX {
@@ -124,7 +124,25 @@ struct CsChannelLayout: Equatable {
                 if targets == csTargetMask(channels.filter { $0 >= inputCount }) { return "All Outputs" }
             }
         }
-        return list.count <= 3 ? list.map(name).joined(separator: ", ") : "\(list.count) Channels"
+        let names = list.map(name).joined(separator: ", ")
+        return list.count == 1 || (list.count <= 3 && names.count <= Self.summaryLimit)
+            ? names : "\(list.count) Channels"
+    }
+
+    /// Longest list of names a closed picker shows whole; beyond it, a count.
+    static let summaryLimit = 28
+
+    /// The selected names when `summary` shows only a count, else nil.
+    func collapsedNames(_ targets: UInt16, _ nd: CsNounDesc, name: (Int) -> String) -> String? {
+        let list = csTargetList(targets)
+        guard nd.targetKind != CS_TARGET_AUX, summary(targets, nd, name: name) == "\(list.count) Channels" else { return nil }
+        return list.map(name).joined(separator: ", ")
+    }
+
+    /// True when a selected input is what keeps the crossover bands off the band list.
+    func inputsHideCrossover(_ targets: UInt16, _ nd: CsNounDesc, noun: Int) -> Bool {
+        nd.hasBand && bandValid(noun: noun, band: Self.crossoverBands[0], dspChannel: inputCount)
+            && csTargetList(targets).contains { $0 < inputCount }
     }
 }
 
@@ -138,7 +156,7 @@ func csTargetMask(_ targets: [Int]) -> UInt16 {
 // MARK: - Automatic page labels
 
 /// The title a display draws when a page has no custom label.  Mirrors the
-/// firmware's `disp_format_label_ex()`.
+/// firmware's `disp_format_label()`.
 enum CsPageLabel {
     /// The firmware's short noun names, indexed by CsNoun.
     static let nounLabels: [String] = [
@@ -173,13 +191,25 @@ enum CsPageLabel {
             let suffix = Int(page.noun) == CS_NOUN_AUX_LEVEL ? " Level" : ""
             return (name.isEmpty ? "\(base) \(first + 1)" : name) + suffix
         }
-        let prefix = nd.targetKind == CS_TARGET_INPUT_CH ? "In" : (nd.targetKind == CS_TARGET_OUTPUT_CH ? "Out" : "Ch")
-        let band = nd.hasBand ? "B\(Int(page.index) + 1) " : ""
-        var channels = prefix + list.map { "\($0 + 1)" }.joined(separator: ",")
-        if list.count > 1, list.count == layout.targetCount(nd) {
+        let index = Int(page.index), xover = CsChannelLayout.crossoverBands[0]
+        let band = !nd.hasBand ? "" : (index >= xover ? "X\(index - xover + 1) " : "B\(index + 1) ")
+        // DSP channels are named as the inputs or outputs they are; a mixed set is counted.
+        let dsp = nd.targetKind != CS_TARGET_INPUT_CH && nd.targetKind != CS_TARGET_OUTPUT_CH
+        let isOut = dsp ? first >= layout.inputCount : nd.targetKind == CS_TARGET_OUTPUT_CH
+        let offset = dsp && isOut ? layout.inputCount : 0
+        let total = layout.targetCount(nd)
+        let prefix = isOut ? "Out" : "In"
+        let sideCount = !dsp ? total : (isOut ? total - layout.inputCount : min(layout.inputCount, total))
+        let mixed = dsp && !isOut && list.contains { $0 >= layout.inputCount }
+        var channels = prefix + list.map { "\($0 - offset + 1)" }.joined(separator: ",")
+        if dsp, list.count > 1, list.count == total {
+            channels = "All Ch"
+        } else if mixed {
+            channels = "\(list.count) ch"
+        } else if list.count > 1, list.count == sideCount {
             channels = "All \(prefix)"
         } else if list.count > 2, let last = list.last, last - first == list.count - 1 {
-            channels = "\(prefix)\(first + 1)-\(last + 1)"
+            channels = "\(prefix)\(first - offset + 1)-\(last - offset + 1)"
         }
         let label = "\(channels) \(band)\(base)"
         guard list.count > 1, label.count > columns else { return label }

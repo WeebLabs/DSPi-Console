@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The channel selector shared by controls, remote buttons, macro steps and
@@ -48,8 +49,8 @@ struct CsChannelPicker: View {
     }
 }
 
-/// The popover's content: All / None, then the channels two to a row, each row
-/// a stereo pair with a button that takes both.
+/// The popover's content: whole-set buttons, then the channels two to a row, each
+/// row a stereo pair with a checkbox of its own.
 struct CsChannelChecklist: View {
     let nd: CsNounDesc
     let noun: Int
@@ -59,8 +60,15 @@ struct CsChannelChecklist: View {
     let targets: UInt16
     let onChange: (UInt16) -> Void
 
-    private static let columnWidth: CGFloat = 128
-    private static let pairWidth: CGFloat = 34
+    private static let pairWidth: CGFloat = 30
+    private static let checkboxWidth: CGFloat = 24
+
+    /// Fits the longest name offered, so a name is cut only past the upper bound.
+    private func columnWidth(_ channels: [Int]) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let widest = channels.map { (name($0) as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        return min(max(widest.rounded(.up) + Self.checkboxWidth, 100), 230)
+    }
 
     /// Channels grouped as the device numbers them, so a pair never spans the
     /// last input and the first output.
@@ -78,9 +86,19 @@ struct CsChannelChecklist: View {
     var body: some View {
         let sections = self.sections
         let all = csTargetMask(sections.flatMap(\.channels))
+        let column = columnWidth(sections.flatMap(\.channels))
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Button("All") { onChange(all) }.disabled(targets == all)
+                // With one section, All already says this.
+                if sections.count > 1 {
+                    ForEach(sections, id: \.title) { section in
+                        let mask = csTargetMask(section.channels)
+                        Button(section.title) { onChange(mask) }
+                            .disabled(targets == mask)
+                            .help("Select only the \(section.title.lowercased())")
+                    }
+                }
                 Button("None") { onChange(0) }.disabled(targets == 0)
             }
             .buttonStyle(.bordered)
@@ -90,31 +108,31 @@ struct CsChannelChecklist: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(section.title)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                         Spacer()
-                        // With one section, All already says this.
-                        if sections.count > 1 {
-                            let mask = csTargetMask(section.channels)
-                            Button("Only \(section.title)") { onChange(mask) }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
-                                .disabled(targets == mask)
-                        }
+                        Text("Pair").frame(width: Self.pairWidth)
                     }
-                    ForEach(pairs(section.channels), id: \.first) { pairRow($0) }
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    ForEach(pairs(section.channels), id: \.first) { pairRow($0, column: column) }
                 }
+            }
+
+            if nd.hasBand, CsChannelLayout.crossoverBands.contains(band) {
+                Text("Inputs have no crossover bands. Choose Band 1 to 10 to include them.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
-        .frame(width: 2 * Self.columnWidth + Self.pairWidth + 2 * 8 + 28)
+        .frame(width: 2 * column + Self.pairWidth + 2 * 8 + 28)
     }
 
     private func pairs(_ channels: [Int]) -> [[Int]] {
         stride(from: 0, to: channels.count, by: 2).map { Array(channels[$0..<min($0 + 2, channels.count)]) }
     }
 
-    private func pairRow(_ pair: [Int]) -> some View {
+    private func pairRow(_ pair: [Int], column: CGFloat) -> some View {
         let mask = csTargetMask(pair)
         let on = targets & mask == mask
         return HStack(spacing: 8) {
@@ -125,20 +143,49 @@ struct CsChannelChecklist: View {
                     Text(name(ch)).lineLimit(1).truncationMode(.middle)
                 }
                 .toggleStyle(.checkbox)
-                .frame(width: Self.columnWidth, alignment: .leading)
+                .frame(width: column, alignment: .leading)
                 .help(name(ch))
             }
             if pair.count == 2 {
-                Button { onChange(on ? targets & ~mask : targets | mask) } label: {
-                    Text("Both").font(.caption)
+                CsPairCheckbox(state: on ? .on : (targets & mask == 0 ? .off : .mixed),
+                               help: on ? "Clear both channels" : "Select both channels",
+                               label: "Pair \(name(pair[0])) and \(name(pair[1]))") {
+                    onChange(on ? targets & ~mask : targets | mask)
                 }
-                .buttonStyle(.borderless)
-                .foregroundColor(on ? .accentColor : .secondary)
+                .fixedSize()
                 .frame(width: Self.pairWidth)
-                .help(on ? "Clear this pair" : "Select this pair")
-                .accessibilityLabel("Pair \(name(pair[0])) and \(name(pair[1]))")
             }
         }
+    }
+}
+
+/// A native checkbox that can show a dash for a half-selected pair.  SwiftUI's
+/// mixed Toggle writes one channel at a time, so the second write would undo the first.
+private struct CsPairCheckbox: NSViewRepresentable {
+    let state: NSControl.StateValue
+    let help: String
+    let label: String
+    let action: () -> Void
+
+    final class Coordinator: NSObject {
+        var action: () -> Void = {}
+        @objc func clicked() { action() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(checkboxWithTitle: "", target: context.coordinator, action: #selector(Coordinator.clicked))
+        button.imagePosition = .imageOnly
+        button.allowsMixedState = true
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.action = action
+        button.state = state
+        button.toolTip = help
+        button.setAccessibilityLabel(label)
     }
 }
 

@@ -32,7 +32,7 @@ final class ControlSurfaceChannelsSnapshotTests: XCTestCase {
             checklist(CS_TARGET_DSP_CH, 16, noun: CS_NOUN_LEVEL, targets: 0x0301)
             checklist(CS_TARGET_DSP_BAND, 16, noun: CS_NOUN_FILTER_FREQ, band: 20, targets: 0x0300)
         }
-        DarkSnapshot.write(view, name: "cs-channel-checklist", size: CGSize(width: 1100, height: 420))
+        DarkSnapshot.write(view, name: "cs-channel-checklist", size: CGSize(width: 1340, height: 420))
     }
 
     func testPickerAndLabelField() {

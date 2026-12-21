@@ -111,6 +111,24 @@ final class ControlSurfaceChannelsTests: XCTestCase {
         XCTAssertEqual(rp2350.summary(0xFFFF, dsp, name: name), "All Channels")
     }
 
+    /// A count stands in for a list too long to read, and the names stay available.
+    func testLongNamesCollapseToACount() {
+        func long(_ i: Int) -> String { "Subwoofer Front \(i)" }
+        XCTAssertEqual(rp2350.summary(0b1, output, name: long), "Subwoofer Front 0")
+        XCTAssertEqual(rp2350.summary(0b11, output, name: long), "2 Channels")
+        XCTAssertEqual(rp2350.collapsedNames(0b11, output, name: long), "Subwoofer Front 0, Subwoofer Front 1")
+        XCTAssertNil(rp2350.collapsedNames(0b1, output, name: long))
+        XCTAssertNil(rp2350.collapsedNames(0xFF, output, name: long), "All Outputs says it already")
+        XCTAssertNil(rp2350.collapsedNames(0, output, name: long))
+    }
+
+    func testCrossoverNoteNeedsAnInputAndABandFunction() {
+        XCTAssertTrue(rp2350.inputsHideCrossover(0x0101, band, noun: CS_NOUN_FILTER_FREQ))
+        XCTAssertFalse(rp2350.inputsHideCrossover(0x0100, band, noun: CS_NOUN_FILTER_FREQ))
+        XCTAssertFalse(rp2350.inputsHideCrossover(0x0001, band, noun: CS_NOUN_FILTER_Q))
+        XCTAssertFalse(rp2350.inputsHideCrossover(0x0001, dsp, noun: CS_NOUN_LEVEL))
+    }
+
     /// An RP2040's six channels while the platform name is still unknown, which
     /// makes the app assume eight inputs.
     func testMoreInputsThanChannelsIsHarmless() {
@@ -133,7 +151,12 @@ final class ControlSurfaceChannelsTests: XCTestCase {
         XCTAssertEqual(title(CS_NOUN_PREAMP, 0b101, input), "In1,3 Preamp")
         XCTAssertEqual(title(CS_NOUN_OUTPUT_GAIN, 0xFF, output), "All Out Gain")
         XCTAssertEqual(title(CS_NOUN_LEVEL, 0xFFFF, dsp), "All Ch Level")
-        XCTAssertEqual(title(CS_NOUN_FILTER_FREQ, 0x0300, band, index: 3), "Ch9,10 B4 Freq")
+        XCTAssertEqual(title(CS_NOUN_FILTER_FREQ, 0x0300, band, index: 3), "Out1,2 B4 Freq")
+        XCTAssertEqual(title(CS_NOUN_FILTER_FREQ, 0x3F00, band, index: 20), "Out1-6 X1 Freq")
+        XCTAssertEqual(title(CS_NOUN_FILTER_FREQ, 0b100, band, index: 3), "In3 B4 Freq")
+        XCTAssertEqual(title(CS_NOUN_LEVEL, 0x00FF, dsp), "All In Level")
+        XCTAssertEqual(title(CS_NOUN_LEVEL, 0xFF00, dsp), "All Out Level")
+        XCTAssertEqual(title(CS_NOUN_LEVEL, 0x0101, dsp), "2 ch Level")
         XCTAssertEqual(title(CS_NOUN_MASTER_VOLUME, 0, plain), "Max Volume")
         XCTAssertEqual(title(CS_NOUN_OUTPUT_GAIN, 0, output), "Gain")
     }
@@ -142,7 +165,7 @@ final class ControlSurfaceChannelsTests: XCTestCase {
     func testAutomaticLabelFallsBackToACount() {
         XCTAssertEqual(title(CS_NOUN_OUTPUT_GAIN, 0b0101_0111, output), "Out1,2,3,5,7 Gain")
         XCTAssertEqual(title(CS_NOUN_OUTPUT_GAIN, 0b0101_0111, output, columns: 16), "5 ch Gain")
-        XCTAssertEqual(title(CS_NOUN_FILTER_FREQ, 0x5700, band, index: 3), "5 ch B4 Freq")
+        XCTAssertEqual(title(CS_NOUN_FILTER_FREQ, 0x5700, band, index: 3, columns: 16), "5 ch B4 Freq")
         XCTAssertEqual(csDisplayColumns(CS_DISP_MODEL_LCD1602), 16)
         XCTAssertEqual(csDisplayColumns(CS_DISP_MODEL_LCD2004), 20)
         XCTAssertEqual(csDisplayColumns(CS_DISP_MODEL_SSD1306_128X64), 21)

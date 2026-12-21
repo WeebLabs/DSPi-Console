@@ -3970,7 +3970,8 @@ struct ControlSurfacesSettingsTab: View {
             let aux = nd.targetKind == CS_TARGET_AUX
             settingRow(title: aux ? "Auxiliary Output" : "Channels",
                        detail: aux ? "Which auxiliary output \(subject) affects."
-                                   : "Which channels \(subject) affects.",
+                                   : vm.csChannelLayout.collapsedNames(targets, nd) { targetName(nd, $0) }
+                                       ?? "Which channels \(subject) affects.",
                        icon: "square.stack.3d.up") {
                 channelPicker(nd, noun: Int(noun), targets: targets, band: band) {
                     droppedChannels[row] = nil
@@ -3979,7 +3980,9 @@ struct ControlSurfacesSettingsTab: View {
             }
             if nd.hasBand {
                 settingRow(title: "Band",
-                           detail: targets.nonzeroBitCount > 1
+                           detail: vm.csChannelLayout.inputsHideCrossover(targets, nd, noun: Int(noun))
+                               ? Self.crossoverNeedsOutputs
+                               : targets.nonzeroBitCount > 1
                                ? "Which filter band \(subject) affects, on every selected channel."
                                : "Which filter band \(subject) affects.",
                            icon: "waveform.path.ecg") {
@@ -4008,6 +4011,9 @@ struct ControlSurfacesSettingsTab: View {
         }
         .foregroundColor(.orange)
     }
+
+    /// Why a band list with an input selected stops at the PEQ bands.
+    private static let crossoverNeedsOutputs = "Crossover bands appear when only outputs are selected."
 
     /// Shown for a record the device holds with no channels, which only a
     /// settings upgrade can leave behind.
@@ -6835,6 +6841,7 @@ struct ControlSurfacesSettingsTab: View {
                         HStack(spacing: 8) { displayPageTargetPickers(i) }.padding(.leading, 8)
                     }
                 }
+                displayPageChannelDetail(page)
                 channelNotes(noun: page.noun, targets: page.targets, band: page.index, row: .page(i),
                              unassigned: storedWithoutChannels(noun: vm.csDisplayPages[i].noun,
                                                                targets: vm.csDisplayPages[i].targets))
@@ -6926,6 +6933,24 @@ struct ControlSurfacesSettingsTab: View {
         }
         .menuStyle(.button)
         .fixedSize()
+    }
+
+    /// What the pickers above cannot say: the names behind a count, and why the
+    /// crossover bands are missing.
+    @ViewBuilder
+    private func displayPageChannelDetail(_ page: CsDisplayPage) -> some View {
+        if let nd = nounDesc(Int(page.noun)), nd.isTargeted {
+            let names = vm.csChannelLayout.collapsedNames(page.targets, nd) { targetName(nd, $0) }
+            let hidden = vm.csChannelLayout.inputsHideCrossover(page.targets, nd, noun: Int(page.noun))
+            let lines = [names, hidden ? Self.crossoverNeedsOutputs : nil].compactMap { $0 }
+            if !lines.isEmpty {
+                Text(lines.joined(separator: "\n"))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 8)
+            }
+        }
     }
 
     /// The channels, and the band for a filter parameter; nothing for a

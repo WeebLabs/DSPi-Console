@@ -1610,7 +1610,9 @@ The functions available on current firmware are:
 
 One control can drive several channels as a unit. For example, you could mute a zone, trim a stereo pair, or light an LED when any output clips.
 
-Click **Channels** and tick the ones you want. The list stays open while you choose, and shows only the channels the function can affect. **All** and **None** change the whole list, and **Both** beside a row selects or clears that pair. At least one channel is needed to apply.
+Click **Channels** and tick the ones you want. The list stays open while you choose, and shows only the channels the function can affect. **All** and **None** change the whole list, and the **Pair** checkbox beside a row selects or clears both of its channels. When the function takes inputs and outputs, **Inputs** and **Outputs** select only that kind. At least one channel is needed to apply.
+
+Inputs have no crossover bands, so the **Band** menu lists them only while every selected channel is an output.
 
 - Step controls (encoders and buttons) move every channel from its own value, so the balance between them is kept.
 - A knob moves the channels' average unless **Match Channels Exactly** is on (see [Options and Wiring Sense](#options-and-wiring-sense)).
