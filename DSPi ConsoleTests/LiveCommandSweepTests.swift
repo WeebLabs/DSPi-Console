@@ -155,7 +155,7 @@ final class LiveCommandSweepTests: XCTestCase {
                 (CS_TYPE_BUTTON...CS_TYPE_AUX_PWM).map { UInt16($0 << 8 | slot) }
             }
         case .csSub: return range(CS_MAX_IR_COMMANDS)
-        case .csGroup, .csMacro: return range(CS_MAX_MACROS)
+        case .csMacro: return range(CS_MAX_MACROS)
         case .csPage: return range(CS_MAX_DISPLAY_PAGES)
         case .inputOutput:
             return (0..<shape.inputs).flatMap { i in (0..<shape.outputs).map { UInt16(i << 8 | $0) } }
@@ -817,32 +817,27 @@ final class LiveCommandSweepTests: XCTestCase {
         func emptySlot(_ c: VendorCommand, _ n: Int) -> UInt16? {
             (0..<UInt16(n)).reversed().first { i in readData(c, i).map { $0.allSatisfy { $0 == 0 } } ?? false }
         }
-        if let g = emptySlot(VC.CS.GROUP, CS_MAX_MACROS) {
-            let masks: [UInt32] = [0x03, 0x05]
-            cases.append(AppCase(label: "setCsGroup", command: VC.CS.GROUP, address: g,
-                                 candidates: masks.map { u32($0) + name32("Sweep G") },
-                                 blocking: true,
-                                 act: { vm, i in _ = vm.setCsGroup(Int(g), group: CsGroup(memberMask: masks[i],
-                                                                                         name: "Sweep G")) }))
-        }
         if let p = emptySlot(VC.CS.DISPLAY_PAGE, CS_MAX_DISPLAY_PAGES) {
             let flags: [UInt8] = [CS_DPAGE_ACTIVE, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE]
             cases.append(AppCase(label: "setCsDisplayPage", command: VC.CS.DISPLAY_PAGE, address: p,
-                                 candidates: flags.map { Data([UInt8(CS_NOUN_MASTER_VOLUME), 0, 0, $0]) }, blocking: true,
+                                 candidates: flags.map {
+                                     Data([UInt8(CS_NOUN_MASTER_VOLUME), 0, 0, 0, $0]) + Data("Sweep".utf8) + Data(count: 14)
+                                 }, blocking: true,
                                  act: { vm, i in _ = vm.setCsDisplayPage(Int(p), page: CsDisplayPage(
-                                     noun: UInt8(CS_NOUN_MASTER_VOLUME), target: 0, index: 0, flags: flags[i])) }))
+                                     noun: UInt8(CS_NOUN_MASTER_VOLUME), flags: flags[i], label: "Sweep")) }))
         }
         if let sub = emptySlot(VC.CS.IR_CMD, CS_MAX_IR_COMMANDS) {
             let codes: [UInt32] = [0x00FF_12ED, 0x00FF_34CB]
             func record(_ code: UInt32) -> Data {
-                Data([UInt8(CS_NOUN_MASTER_VOLUME), UInt8(CS_ACT_SET), 0, 0, 0, CS_IR_PROTO_NEC])
-                    + withUnsafeBytes(of: Int16(-20).littleEndian) { Data($0) } + Data([0, 0, 0, 0]) + u32(code)
+                Data([UInt8(CS_NOUN_MASTER_VOLUME), UInt8(CS_ACT_SET), 0, 0, 0, 0])
+                    + withUnsafeBytes(of: Int16(-20).littleEndian) { Data($0) }
+                    + Data([0, 0, CS_IR_PROTO_NEC, 0]) + u32(code)
             }
             cases.append(AppCase(label: "setCsIrCommand", command: VC.CS.IR_CMD, address: sub,
                                  candidates: codes.map(record), blocking: true,
                                  act: { vm, i in _ = vm.setCsIrCommand(sub: Int(sub), command: IrCommand(
-                                     noun: UInt8(CS_NOUN_MASTER_VOLUME), action: UInt8(CS_ACT_SET), proto: CS_IR_PROTO_NEC,
-                                     value: -20, code: codes[i])) }))
+                                     noun: UInt8(CS_NOUN_MASTER_VOLUME), action: UInt8(CS_ACT_SET), value: -20,
+                                     proto: CS_IR_PROTO_NEC, code: codes[i])) }))
         }
         // A button only reads its GPIO, so a free pin is safe to bind.
         if let b = emptySlot(VC.CS.BINDING, CS_MAX_BINDINGS), let pin = gpios.last {
@@ -1052,7 +1047,7 @@ final class LiveCommandSweepTests: XCTestCase {
     /// Every live Control Surfaces record the app can write back.
     private func csRecords() -> [(VendorCommand, UInt16, Data?)] {
         var keys: [(VendorCommand, UInt16)] = [(VC.CS.DISPLAY_CONFIG, 0)]
-        for i in 0..<UInt16(CS_MAX_MACROS) { keys += [(VC.CS.GROUP, i), (VC.CS.MACRO, i)] }
+        for i in 0..<UInt16(CS_MAX_MACROS) { keys.append((VC.CS.MACRO, i)) }
         for i in 0..<UInt16(CS_MAX_BINDINGS) { keys += [(VC.CS.BINDING, i), (VC.CS.SLOT_NAME, i)] }
         for i in 0..<UInt16(CS_MAX_IR_COMMANDS) { keys.append((VC.CS.IR_CMD, i)) }
         for i in 0..<UInt16(CS_MAX_DISPLAY_PAGES) { keys.append((VC.CS.DISPLAY_PAGE, i)) }
@@ -1084,8 +1079,8 @@ final class LiveCommandSweepTests: XCTestCase {
         } else {
             XCTFail("csSave of the stored config: status \(status)")
         }
-        // Groups and macros first: bindings may refer to them.
-        let order: [VendorCommand] = [VC.CS.GROUP, VC.CS.MACRO, VC.CS.DISPLAY_CONFIG, VC.CS.DISPLAY_PAGE,
+        // Macros first: bindings may refer to them.
+        let order: [VendorCommand] = [VC.CS.MACRO, VC.CS.DISPLAY_CONFIG, VC.CS.DISPLAY_PAGE,
                                       VC.CS.BINDING, VC.CS.SLOT_NAME, VC.CS.IR_CMD]
         for cmd in order {
             for rec in differing where rec.0 == cmd {
@@ -1093,7 +1088,6 @@ final class LiveCommandSweepTests: XCTestCase {
                 let i = Int(rec.1)
                 offMain {
                     switch cmd {
-                    case VC.CS.GROUP: if let g = CsGroup.fromData(d) { _ = vm.setCsGroup(i, group: g) }
                     case VC.CS.MACRO: if let m = CsMacro.fromData(d) { _ = vm.setCsMacro(i, macro: m) }
                     case VC.CS.DISPLAY_CONFIG: if let c = CsDisplayCfg.fromData(d, offset: 0) { _ = vm.setCsDisplayCfg(c) }
                     case VC.CS.DISPLAY_PAGE: if let pg = CsDisplayPage.fromData(d) { _ = vm.setCsDisplayPage(i, page: pg) }
@@ -1183,7 +1177,7 @@ final class LiveCommandSweepTests: XCTestCase {
             (VC.OUTPUT.DAC_MUTE_CONFIG, 0), (VC.XPORT.UART_CONFIG, 0), (VC.XPORT.I2C_CONFIG, 0)]
         for i in 0..<UInt16(CS_MAX_BINDINGS) { watched += [(VC.CS.BINDING, i), (VC.CS.SLOT_NAME, i)] }
         for i in 0..<UInt16(CS_MAX_IR_COMMANDS) { watched.append((VC.CS.IR_CMD, i)) }
-        for i in 0..<UInt16(CS_MAX_MACROS) { watched += [(VC.CS.MACRO, i), (VC.CS.GROUP, i)] }
+        for i in 0..<UInt16(CS_MAX_MACROS) { watched.append((VC.CS.MACRO, i)) }
         for i in 0..<UInt16(16) { watched.append((VC.CS.DISPLAY_PAGE, i)) }
         for i in 0..<UInt16(shape.channels) { watched.append((VC.ROUTE.CHANNEL_NAME, i)) }
         for i in 0..<UInt16(10) { watched.append((VC.STORE.PRESET_NAME, i)) }
@@ -1935,16 +1929,14 @@ final class LiveCommandSweepTests: XCTestCase {
         }
         for sub in 0..<CS_MAX_IR_COMMANDS {
             expect("CS.IR_CMD[\(sub)] proto/code", [UInt32(vm.csIrCommands[sub].proto), vm.csIrCommands[sub].code],
-                   readData(VC.CS.IR_CMD, UInt16(sub)).map { [UInt32($0[5]), u32le($0, 12) ?? 0] })
+                   readData(VC.CS.IR_CMD, UInt16(sub)).map { [UInt32($0[10]), u32le($0, 12) ?? 0] })
         }
-        for i in 0..<CS_MAX_MACROS { vm.fetchCsGroup(i); vm.fetchCsMacro(i) }
+        for i in 0..<CS_MAX_MACROS { vm.fetchCsMacro(i) }
         let maxPages = vm.fetchCsDisplayCfg()
         for i in 0..<Int(maxPages) { vm.fetchCsDisplayPage(i) }
         vm.fetchCsAuxValues()
         land()
         for i in 0..<CS_MAX_MACROS {
-            expect("CS.GROUP[\(i)] mask", vm.csGroups[i].memberMask,
-                   readData(VC.CS.GROUP, UInt16(i)).map { u32le($0, 0) ?? 0 })
             expect("CS.MACRO[\(i)] step count (@32)", Int(vm.csMacros[i].stepCount), readData(VC.CS.MACRO, UInt16(i)).map { Int($0[32]) })
         }
         let dcaps = readData(VC.CS.DISPLAY_CAPS), dcfg = readData(VC.CS.DISPLAY_CONFIG)

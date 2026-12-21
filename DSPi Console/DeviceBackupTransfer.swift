@@ -270,7 +270,6 @@ enum DeviceStateCapture {
             cs.names = vm.csNames
             let irCount = vm.csIrSupported ? min(Int(vm.csCaps.maxIrCommands), CS_MAX_IR_COMMANDS) : 0
             cs.irCommands = vm.csIrCommands.prefix(irCount).map { $0.toData().hexString }
-            cs.groups = vm.csGroups.prefix(vm.csGroupCount).map { $0.toData().hexString }
             cs.macros = vm.csMacros.prefix(vm.csMacroCount).map { $0.fullData().hexString }
             if vm.csDisplaySupported {
                 cs.displayConfig = vm.csDisplayCfg.toData().hexString
@@ -518,7 +517,7 @@ final class DeviceRestoreEngine {
              ifaces: vm.controlInterfacesSupported, uart: vm.uartCtrlConfig, i2c: vm.i2cCtrlConfig,
              mute: vm.dacHwMuteSupported ? vm.dacHwMuteConfig : nil)
         }
-        if backup.controlSurfaces != nil {
+        if backup.controlSurfaces?.isReadable == true {
             for (slot, b) in state.cs.enumerated() where b.isConfigured {
                 csTouched = true
                 _ = vm.setCsBinding(slot: slot, binding: CsBinding())
@@ -818,16 +817,23 @@ final class DeviceRestoreEngine {
             (ok: vm.controlSurfacesSupported,
              caps: CsRestoreCaps(caps: vm.csCaps, nouns: vm.csNounDescs, displayMaxPages: vm.csDisplayMaxPages,
                                  inputCount: vm.chOut1, outputCount: vm.numOutputChannels),
-             names: vm.csNames, ir: vm.csIrCommands, groups: vm.csGroups, macros: vm.csMacros,
+             names: vm.csNames, ir: vm.csIrCommands, macros: vm.csMacros,
              cfg: vm.csDisplayCfg, pages: vm.csDisplayPages)
         }
-        let plan = CsRestorePlan.make(block, for: cur.caps)
+        guard block.isReadable else {
+            report.skip("Control surfaces (saved by a test build whose format was never released)")
+            return
+        }
         guard cur.ok else {
-            if plan.configuredCount > 0 || block.decodedBindings.contains(where: \.isConfigured) {
+            // Zero-filled hex is an empty record in either layout.
+            let records = block.bindings + block.irCommands + block.macros + block.displayPages
+            if records.contains(where: { $0.contains { $0 != "0" } }) {
                 report.skip("Control surfaces (not supported by this firmware)")
             }
             return
         }
+        let plan = CsRestorePlan.make(block, for: cur.caps,
+                                      savedInputCount: DeviceBackup.inputCount(platform: backup.meta.platform))
         plan.skipped.forEach(report.skip)
         DispatchQueue.main.async { SettingsSaveCoordinator.shared.beginCsOperation() }
         defer { DispatchQueue.main.async { SettingsSaveCoordinator.shared.endCsOperation() } }
@@ -836,23 +842,20 @@ final class DeviceRestoreEngine {
         func check(_ status: UInt8, _ what: String) {
             if status != PIN_CONFIG_SUCCESS { report.skip("\(what) was refused (\(Self.csStatusText(status)))") }
         }
-        // Groups and macros first, since bindings and steps refer to them;
-        // then the container bindings (IR, display, aux outputs) that other
-        // bindings and pages address.
-        for (i, g) in plan.groups.enumerated() where i >= cur.groups.count || cur.groups[i] != g {
-            check(vm.setCsGroup(i, group: g), "Target group \(i + 1)")
+        let containers: Set<Int> = [CS_TYPE_IR, CS_TYPE_DISPLAY, CS_TYPE_AUX_OUT, CS_TYPE_AUX_PWM]
+        func writeBindings(containers wanted: Bool) {
+            for (slot, b) in plan.bindings.enumerated()
+            where b.isConfigured && containers.contains(Int(b.type)) == wanted {
+                check(vm.setCsBinding(slot: slot, binding: b), "Control surface slot \(slot + 1)")
+            }
         }
+        // Containers (IR, display, aux outputs) first and macros next, since
+        // the other records refer to them.
+        writeBindings(containers: true)
         for (i, m) in plan.macros.enumerated() where i >= cur.macros.count || cur.macros[i] != m {
             check(vm.setCsMacro(i, macro: m), "Macro \(i + 1)")
         }
-        let containers: Set<Int> = [CS_TYPE_IR, CS_TYPE_DISPLAY, CS_TYPE_AUX_OUT, CS_TYPE_AUX_PWM]
-        let order = plan.bindings.indices.sorted {
-            (containers.contains(Int(plan.bindings[$0].type)) ? 0 : 1, $0)
-                < (containers.contains(Int(plan.bindings[$1].type)) ? 0 : 1, $1)
-        }
-        for slot in order where plan.bindings[slot].isConfigured {
-            check(vm.setCsBinding(slot: slot, binding: plan.bindings[slot]), "Control surface slot \(slot + 1)")
-        }
+        writeBindings(containers: false)
         for (slot, name) in plan.names.enumerated() where slot >= cur.names.count || cur.names[slot] != name {
             check(vm.setCsName(slot: slot, name: name), "Name of control surface slot \(slot + 1)")
         }
@@ -947,8 +950,7 @@ final class DeviceRestoreEngine {
         case CS_STATUS_INVALID_NOUN:   return "function not supported"
         case CS_STATUS_INVALID_ACTION: return "action not allowed"
         case CS_STATUS_INVALID_VALUE:  return "a value is out of range"
-        case CS_STATUS_INVALID_TARGET: return "target not valid here"
-        case CS_STATUS_INVALID_GROUP:  return "target group not valid"
+        case CS_STATUS_INVALID_TARGET: return "a channel is not valid here"
         case CS_STATUS_INVALID_MACRO:  return "macro not valid"
         case CS_STATUS_INVALID_STEP:   return "a macro step is not valid"
         case CS_STATUS_INVALID_PAGE:   return "display page not valid"

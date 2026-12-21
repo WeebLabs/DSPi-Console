@@ -224,7 +224,7 @@ still shows its card, centred and without a spotlight, rather than stalling.
 
 ### Explicitly out of scope for the base tour
 
-Control Surfaces, Control Interfaces, macros, channel groups,
+Control Surfaces, Control Interfaces, macros,
 ADAT in/out, I2S input and clocking, S/PDIF input selection, Linkwitz
 Transform, AutoEQ, room correction, test signals, stats, interrupt monitor.
 

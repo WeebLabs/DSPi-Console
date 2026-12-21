@@ -492,8 +492,9 @@ struct CtrlIfaceStatus: Equatable {
 // (CsNoun) through one operation (CsAction) on one or two GPIOs.  The config
 // is device-global (stored in the preset directory; survives factory reset).
 
-/// One user-wired control binding (24 bytes, capability format v2).  The same
-/// bytes appear on the wire (CS.BINDING) and in flash.  Numeric
+/// One user-wired control binding (24 bytes).  The same bytes appear on the
+/// wire (CS.BINDING) and in flash.  Backups below caps v27 hold another layout:
+/// read those through `ControlSurfacesBlock.records(nouns:)`, never `fromData`.  Numeric
 /// operands are unit-encoded per the noun's unit (spec §2.1): dB / Q / percent
 /// as signed 8.8 fixed point, Hz as a plain integer, enum/bool as plain ints.
 struct CsBinding: Equatable {
@@ -507,35 +508,34 @@ struct CsBinding: Equatable {
     // CsBinding() is the all-zero "cleared slot" blob the device stores
     // (spec §8.3) - a configured single-pin binding sets this to 0xFF explicitly.
     var gpio1: UInt8 = 0
-    var event: UInt8 = 0            // Byte 6: CsEvent (buttons: press/long/double); 0 for other types
-    var target: UInt8 = 0          // Byte 7: channel address for targeted nouns; 0 otherwise
-    var index: UInt8 = 0           // Byte 8: filter band for CS_TARGET_DSP_BAND nouns; 0 otherwise
-    // Byte 9: per-LED brightness ceiling (caps v12, spec §6.6), carved from the
-    // former reserved byte.  Percent 1-100 scaling the final PWM duty, so a
+    // Bytes 6-7: channel mask in the noun's own target space (bit 0 = Out 1 for
+    // an output noun, In 1 for a DSP noun, slot 0 for aux); 0 when untargeted.
+    var targets: UInt16 = 0
+    var event: UInt8 = 0            // Byte 8: CsEvent (buttons: press/long/double); 0 for other types
+    var index: UInt8 = 0           // Byte 9: filter band for CS_TARGET_DSP_BAND nouns; 0 otherwise
+    // Byte 10: per-LED brightness ceiling (caps v12, spec §6.6).  Percent 1-100 scaling the final PWM duty, so a
     // meter keeps its whole sweep and only its top end moves; 0 = unset = full.
     // CS_TYPE_LED_PWM only - any other type must write 0 or the device rejects
     // the binding, as a pre-v12 device does for any non-zero value at all.
     var baseBright: UInt8 = 0
-    var value: Int16 = 0           // Bytes 10-11: SET/MOMENTARY target, IND_EQUALS/IND_ABOVE comparand
-    var step: Int16 = 0            // Bytes 12-13: STEP/INC/DEC size; 0 = the unit default
-    var rangeMin: Int16 = 0       // Bytes 14-15: pot / IND_LEVEL span low; both 0 = the noun's full range
-    var rangeMax: Int16 = 0       // Bytes 16-17: pot / IND_LEVEL span high
-    // Indicator condition timing (caps v8, spec §6.5), carved from the former
-    // reserved2 tail: the raw IND_EQUALS/IND_ABOVE condition must hold this
+    // Byte 11: type-extras flags (caps v18).  CS_AUX_X_* on an aux output
+    // slot; every other type must write 0 or the device rejects the binding.
+    var extras: UInt8 = 0
+    var value: Int16 = 0           // Bytes 12-13: SET/MOMENTARY target, IND_EQUALS/IND_ABOVE comparand
+    var step: Int16 = 0            // Bytes 14-15: STEP/INC/DEC size; 0 = the unit default
+    var rangeMin: Int16 = 0       // Bytes 16-17: pot / IND_LEVEL span low; both 0 = the noun's full range
+    var rangeMax: Int16 = 0       // Bytes 18-19: pot / IND_LEVEL span high
+    // Indicator condition timing (caps v8, spec §6.5): the raw IND_EQUALS/IND_ABOVE condition must hold this
     // long before the LED follows it, like a PLC TON/TOF timer.  0.1 s units,
     // 0 = immediate.  Legal only on the LED types with those two actions;
     // anything else must write 0 or the device rejects the binding.
-    var onDelay: UInt16 = 0       // Bytes 18-19
-    var offDelay: UInt16 = 0      // Bytes 20-21
-    // Byte 22: type-extras flags (caps v18).  CS_AUX_X_* on an aux output
-    // slot; every other type must write 0 or the device rejects the binding.
-    var extras: UInt8 = 0
-    // Byte 23: reserved2 (0)
+    var onDelay: UInt16 = 0       // Bytes 20-21
+    var offDelay: UInt16 = 0      // Bytes 22-23
 
     /// True when the slot holds a component (not CS_TYPE_NONE).
     var isConfigured: Bool { type != UInt8(CS_TYPE_NONE) }
 
-    /// Serialize to the 24-byte wire layout.  Bytes 22-23 are reserved (0).
+    /// Serialize to the 24-byte wire layout.
     func toData() -> Data {
         var d = Data(count: 24)
         d[0] = type
@@ -544,27 +544,26 @@ struct CsBinding: Equatable {
         d[3] = flags
         d[4] = gpio0
         d[5] = gpio1
-        d[6] = event
-        d[7] = target
-        d[8] = index
-        d[9] = baseBright
+        d[8] = event
+        d[9] = index
+        d[10] = baseBright
+        d[11] = extras
         func put(_ v: Int16, _ off: Int) {
             let u = UInt16(bitPattern: v)
             d[off] = UInt8(u & 0xFF)
             d[off + 1] = UInt8((u >> 8) & 0xFF)
         }
-        put(value, 10)
-        put(step, 12)
-        put(rangeMin, 14)
-        put(rangeMax, 16)
+        put(value, 12)
+        put(step, 14)
+        put(rangeMin, 16)
+        put(rangeMax, 18)
         func putU16(_ v: UInt16, _ off: Int) {
             d[off] = UInt8(v & 0xFF)
             d[off + 1] = UInt8((v >> 8) & 0xFF)
         }
-        putU16(onDelay, 18)
-        putU16(offDelay, 20)
-        d[22] = extras
-        // 23 reserved2 (0)
+        putU16(targets, 6)
+        putU16(onDelay, 20)
+        putU16(offDelay, 22)
         return d
     }
 
@@ -581,10 +580,10 @@ struct CsBinding: Equatable {
         return CsBinding(
             type: data[b + 0], noun: data[b + 1], action: data[b + 2], flags: data[b + 3],
             gpio0: data[b + 4], gpio1: data[b + 5],
-            event: data[b + 6], target: data[b + 7], index: data[b + 8],
-            baseBright: data[b + 9],
-            value: i16(10), step: i16(12), rangeMin: i16(14), rangeMax: i16(16),
-            onDelay: u16(18), offDelay: u16(20), extras: data[b + 22])
+            targets: u16(6), event: data[b + 8], index: data[b + 9],
+            baseBright: data[b + 10], extras: data[b + 11],
+            value: i16(12), step: i16(14), rangeMin: i16(16), rangeMax: i16(18),
+            onDelay: u16(20), offDelay: u16(22))
     }
 }
 
@@ -609,10 +608,8 @@ struct CsCapsHeader: Equatable {
     var nounCount: UInt8 = 0
     var types: [CsTypeDesc] = []
     var maxIrCommands: UInt8 = 0   // v3 tail: IR command sub-slots (0 if pre-v3)
-    // v9 tail: the three bytes after max_ir_commands, formerly reserved and so
-    // read as zeros on a pre-v9 device - which is exactly "no groups, no
-    // macros" and needs no separate version test.
-    var maxGroups: UInt8 = 0
+    // The two bytes after max_ir_commands.  Older tails order them differently,
+    // so they mean this only from CS_CHANNEL_MASK_CAPS (see csMacrosSupported).
     var maxMacros: UInt8 = 0
     var maxMacroSteps: UInt8 = 0
 
@@ -631,7 +628,7 @@ struct CsCapsHeader: Equatable {
         }
         // The v3 tail (max_ir_commands) sits after the variable-length type
         // table; absent on a v2 header, in which case IR is unavailable.  The
-        // v9 counts follow it in the same tail, so read each only if present.
+        // macro counts follow it in the same tail, so read each only if present.
         let tailOffset = 4 + Int(typeCount) * 4
         func tailByte(_ i: Int) -> UInt8 {
             let o = tailOffset + i
@@ -640,8 +637,7 @@ struct CsCapsHeader: Equatable {
         return CsCapsHeader(capsVersion: data[b + 0], maxBindings: data[b + 1],
                             typeCount: typeCount, nounCount: data[b + 3], types: types,
                             maxIrCommands: tailByte(0),
-                            maxGroups: tailByte(1), maxMacros: tailByte(2),
-                            maxMacroSteps: tailByte(3))
+                            maxMacros: tailByte(1), maxMacroSteps: tailByte(2))
     }
 }
 
@@ -755,40 +751,40 @@ struct CsStatusPacket: Equatable {
 }
 
 /// One learned IR remote-button command (16 bytes; spec §2.7).  Semantically a
-/// button-shaped binding: the noun/action/target/value/step fields follow the
+/// button-shaped binding: the noun/action/targets/value/step fields follow the
 /// same CsBinding rules, fired by the learned `code` instead of a GPIO edge.
 /// The same bytes appear on the wire (CS.IR_CMD) and in flash.
 struct IrCommand: Equatable {
     var noun: UInt8 = 0            // Byte 0: CsNoun
     var action: UInt8 = 0         // Byte 1: CsAction (button subset)
     var flags: UInt8 = 0          // Byte 2: CS_FLAG_WRAP / CS_FLAG_REPEAT only
-    var target: UInt8 = 0         // Byte 3: channel address for targeted nouns
-    var index: UInt8 = 0          // Byte 4: filter band for CS_TARGET_DSP_BAND
-    var proto: UInt8 = 0          // Byte 5: CS_IR_PROTO_*; 0 (NONE) = empty sub-slot
+    var index: UInt8 = 0          // Byte 3: filter band for CS_TARGET_DSP_BAND
+    var targets: UInt16 = 0       // Bytes 4-5: channel mask, as CsBinding.targets
     var value: Int16 = 0          // Bytes 6-7: SET/MOMENTARY target, unit-encoded
     var step: Int16 = 0           // Bytes 8-9: INC/DEC size; 0 = the unit default
-    // Bytes 10-11: reserved (0)
+    var proto: UInt8 = 0          // Byte 10: CS_IR_PROTO_*; 0 (NONE) = empty sub-slot
+    // Byte 11: reserved (0)
     var code: UInt32 = 0          // Bytes 12-15 (LE): the learned code; 0 = never learned
 
     /// True when the sub-slot holds a learned command (not CS_IR_PROTO_NONE).
     var isConfigured: Bool { proto != CS_IR_PROTO_NONE }
 
-    /// Serialize to the 16-byte wire layout.  Bytes 10-11 are reserved (0).
+    /// Serialize to the 16-byte wire layout.  Byte 11 is reserved (0).
     func toData() -> Data {
         var d = Data(count: 16)
         d[0] = noun
         d[1] = action
         d[2] = flags
-        d[3] = target
-        d[4] = index
-        d[5] = proto
+        d[3] = index
+        d[4] = UInt8(targets & 0xFF)
+        d[5] = UInt8(targets >> 8)
         func put16(_ v: Int16, _ off: Int) {
             let u = UInt16(bitPattern: v)
             d[off] = UInt8(u & 0xFF); d[off + 1] = UInt8((u >> 8) & 0xFF)
         }
         put16(value, 6)
         put16(step, 8)
-        // 10-11 reserved (0)
+        d[10] = proto
         for i in 0..<4 { d[12 + i] = UInt8((code >> (8 * UInt32(i))) & 0xFF) }
         return d
     }
@@ -803,8 +799,8 @@ struct IrCommand: Equatable {
         let code = (0..<4).reduce(UInt32(0)) { $0 | (UInt32(data[b + 12 + $1]) << (8 * UInt32($1))) }
         return IrCommand(
             noun: data[b + 0], action: data[b + 1], flags: data[b + 2],
-            target: data[b + 3], index: data[b + 4], proto: data[b + 5],
-            value: i16(6), step: i16(8), code: code)
+            index: data[b + 3], targets: UInt16(data[b + 4]) | (UInt16(data[b + 5]) << 8),
+            value: i16(6), step: i16(8), proto: data[b + 10], code: code)
     }
 }
 
@@ -854,188 +850,60 @@ struct CsIrLearnResult: Equatable {
     }
 }
 
-// MARK: - Control Surfaces: target groups and macros (caps v9)
+// MARK: - Control Surfaces: macros (caps v9)
 //
-// Wire-format structs mirroring firmware `control_surfaces.h`
-// (control_surfaces_groups_macros_spec.md §2).  A group names a set of
-// channels a single control addresses as a unit; a macro is a short sequence
-// of parameter changes a button-shaped event fires.  Both are device-global,
-// live in the preset directory beside the bindings, and are covered by the
-// same Apply / Save / Revert preview model.
+// Wire-format structs mirroring firmware `control_surfaces.h`.  A macro is a
+// short sequence of parameter changes a button-shaped event fires.  Macros are
+// device-global, live in the preset directory beside the bindings, and are
+// covered by the same Apply / Save / Revert preview model.
 
 /// Reads a fixed-width NUL-terminated name field, the 32-byte convention
-/// shared by preset, channel, control-surface slot, group and macro names.
-private func csReadName(_ data: Data, at offset: Int, length: Int = CS_NAME_LEN) -> String {
+/// shared by preset, channel, control-surface slot and macro names.
+func csReadName(_ data: Data, at offset: Int, length: Int = CS_NAME_LEN) -> String {
     let b = data.startIndex + offset
     guard b + length <= data.endIndex else { return "" }
     return String(decoding: data[b..<(b + length)].prefix { $0 != 0 }, as: UTF8.self)
 }
 
-/// Writes a name into a fixed-width NUL-padded field.  Truncates to
-/// `length - 1` bytes so the terminator always survives, exactly as the
-/// firmware does on its side.
+/// Writes a name into a fixed-width NUL-padded field.  Truncates to at most
+/// `length - 1` bytes so the terminator always survives.
 private func csWriteName(_ name: String, into d: inout Data, at offset: Int, length: Int = CS_NAME_LEN) {
-    for (i, byte) in name.utf8.prefix(length - 1).enumerated() { d[offset + i] = byte }
+    for (i, byte) in csTruncated(name, bytes: length - 1).utf8.enumerated() { d[offset + i] = byte }
 }
 
-/// One target group (36 bytes, caps v27): a named set of channels in combined
-/// DSP numbering (inputs first, then outputs).  Each control acts on the members
-/// its noun can address (see `CsGroupResolver`).  All-zero is an empty slot.
-struct CsGroup: Equatable {
-    var memberMask: UInt32 = 0    // Bytes 0-3: bit N = DSP channel N
-    var name: String = ""         // Bytes 4-35: NUL-terminated
-
-    /// True when the slot holds a group the device will store (any member).
-    var isConfigured: Bool { memberMask != 0 }
-    /// Member DSP channels, ascending.
-    var members: [Int] { (0..<32).filter { memberMask & (UInt32(1) << UInt32($0)) != 0 } }
-    var memberCount: Int { memberMask.nonzeroBitCount }
-
-    static let wireLength = 36
-    /// The caps v9-v26 record: a kind byte, 3 reserved, the mask, then the name.
-    static let legacyWireLength = 40
-
-    func toData() -> Data {
-        var d = Data(count: CsGroup.wireLength)
-        for i in 0..<4 { d[i] = UInt8((memberMask >> (8 * UInt32(i))) & 0xFF) }
-        csWriteName(name, into: &d, at: 4)
-        return d
+/// `text` cut to at most `bytes` of UTF-8, on a character boundary.
+func csTruncated(_ text: String, bytes: Int) -> String {
+    var out = "", used = 0
+    for ch in text {
+        used += ch.utf8.count
+        guard used <= bytes else { break }
+        out.append(ch)
     }
-
-    static func fromData(_ data: Data) -> CsGroup? {
-        guard data.count >= wireLength else { return nil }
-        let b = data.startIndex
-        let mask = (0..<4).reduce(UInt32(0)) { $0 | (UInt32(data[b + $1]) << (8 * UInt32($1))) }
-        return CsGroup(memberMask: mask, name: csReadName(data, at: 4))
-    }
-
-    /// Converts a pre-v27 typed record, the way the firmware migrates flash:
-    /// input and all-channel masks carry over, output masks move up past the
-    /// inputs, and any other kind becomes an empty slot.
-    static func fromLegacyData(_ data: Data, inputCount: Int) -> CsGroup? {
-        guard data.count >= legacyWireLength else { return nil }
-        let b = data.startIndex
-        let mask = (0..<4).reduce(UInt32(0)) { $0 | (UInt32(data[b + 4 + $1]) << (8 * UInt32($1))) }
-        guard data[b + 1] == 0, data[b + 2] == 0, data[b + 3] == 0 else { return CsGroup() }
-        let converted: UInt32
-        switch data[b] {
-        case CS_TARGET_DSP_CH: converted = mask
-        case CS_TARGET_INPUT_CH:
-            // Bits past the inputs would alias outputs; the old record was invalid anyway.
-            converted = inputCount < 32 && mask >> UInt32(inputCount) != 0 ? 0 : mask
-        case CS_TARGET_OUTPUT_CH:
-            guard inputCount > 0, inputCount < 32 else { converted = inputCount == 0 ? mask : 0; break }
-            converted = mask >> UInt32(32 - inputCount) != 0 ? 0 : mask << UInt32(inputCount)
-        default: return CsGroup()
-        }
-        guard converted != 0 else { return CsGroup() }
-        return CsGroup(memberMask: converted, name: csReadName(data, at: 8))
-    }
-
-    /// A stored record of either generation, told apart by its length.
-    static func decodeStored(_ data: Data, inputCount: Int) -> CsGroup? {
-        data.count >= legacyWireLength ? fromLegacyData(data, inputCount: inputCount) : fromData(data)
-    }
+    return out
 }
 
-/// Which members of a group a given noun acts on, mirroring the firmware's
-/// per-noun resolution.  Results are DSP channel numbers.
-struct CsGroupResolver {
-    var inputCount: Int
-    var outputCount: Int
-
-    /// PEQ bands 0-9 on every channel; crossover bands 20-23 only on outputs,
-    /// and only for filter frequency and bypass.  Same rule as a single target.
-    func bandValid(noun: Int, band: Int, dspChannel ch: Int) -> Bool {
-        if band >= 0 && band < 10 { return true }
-        let xover = band >= 20 && band < 20 + WIRE_MAX_XOVER_BANDS && ch >= inputCount
-        return xover && (noun == CS_NOUN_FILTER_FREQ || noun == CS_NOUN_FILTER_BYPASS)
-    }
-
-    func bands(noun: Int, dspChannel ch: Int) -> [Int] {
-        (Array(0..<10) + Array(20..<(20 + WIRE_MAX_XOVER_BANDS)))
-            .filter { bandValid(noun: noun, band: $0, dspChannel: ch) }
-    }
-
-    /// `band` nil on a band noun means "any band", which is what a group picker
-    /// asks before the band is chosen.  Empty means the device would refuse it.
-    func applicableMembers(mask: UInt32, nd: CsNounDesc, noun: Int, band: Int?) -> [Int] {
-        func limited(_ m: UInt32, _ count: Int) -> [Int] {
-            (0..<min(count, 32)).filter { m & (UInt32(1) << UInt32($0)) != 0 }
-        }
-        let count = Int(nd.targetCount)
-        switch nd.targetKind {
-        case CS_TARGET_INPUT_CH:
-            return limited(mask, min(count, inputCount))
-        case CS_TARGET_OUTPUT_CH:
-            guard inputCount < 32 else { return [] }
-            return limited(mask >> UInt32(inputCount), count).map { $0 + inputCount }
-        case CS_TARGET_DSP_CH:
-            return limited(mask, count)
-        case CS_TARGET_DSP_BAND:
-            return limited(mask, count).filter { ch in
-                band.map { bandValid(noun: noun, band: $0, dspChannel: ch) }
-                    ?? !bands(noun: noun, dspChannel: ch).isEmpty
-            }
-        default:
-            return []   // aux and untargeted nouns never take a group
-        }
-    }
-
-    /// Bands a grouped band noun can offer: any band valid on at least one
-    /// applicable member, since the firmware skips members a band does not fit.
-    func bandUnion(mask: UInt32, nd: CsNounDesc, noun: Int) -> [Int] {
-        let members = applicableMembers(mask: mask, nd: nd, noun: noun, band: nil)
-        return Set(members.flatMap { bands(noun: noun, dspChannel: $0) }).sorted()
-    }
-
-    /// "Affects Out 1, Out 2. Inputs skipped." for the line under a group picker.
-    func affectsText(mask: UInt32, nd: CsNounDesc, noun: Int, band: Int?,
-                     name: (Int) -> String) -> String {
-        let all = (0..<32).filter { mask & (UInt32(1) << UInt32($0)) != 0 }
-        let applied = applicableMembers(mask: mask, nd: nd, noun: noun, band: band)
-        guard !applied.isEmpty else { return "No channel in this group fits this control." }
-        let skipped = all.filter { !applied.contains($0) }
-        var text = "Affects " + applied.map(name).joined(separator: ", ") + "."
-        guard !skipped.isEmpty else { return text }
-        let groupInputs = all.filter { $0 < inputCount }
-        let groupOutputs = all.filter { $0 >= inputCount }
-        if skipped == groupInputs {
-            text += " Inputs skipped."
-        } else if skipped == groupOutputs {
-            text += " Outputs skipped."
-        } else {
-            text += " Skips " + skipped.map(name).joined(separator: ", ") + "."
-        }
-        return text
-    }
-}
-
-/// One macro step (12 bytes; groups+macros spec §2.3): a stripped button-shaped
+/// One macro step (12 bytes; macros spec §2.3): a stripped button-shaped
 /// binding the sequencer fires after `preDelay`.  Actions are the SET / TOGGLE /
-/// INC / DEC / TRIGGER subset and the only legal flags are WRAP and GROUP - a
-/// step has no pin, no gesture and nothing to hold, so the rest are meaningless.
+/// INC / DEC / TRIGGER subset and the only legal flag is WRAP - a step has no
+/// pin, no gesture and nothing to hold, so the rest are meaningless.
 /// An all-zero record is an empty step, skipped at execution.
 struct CsMacroStep: Equatable {
     var noun: UInt8 = 0        // Byte 0: CsNoun; never CS_NOUN_MACRO (no nesting)
     var action: UInt8 = 0      // Byte 1: CsAction (step subset)
-    var flags: UInt8 = 0       // Byte 2: CS_FLAG_WRAP | CS_FLAG_GROUP
-    var target: UInt8 = 0      // Byte 3: channel, or group index when GROUP is set
-    var index: UInt8 = 0       // Byte 4: filter band for CS_TARGET_DSP_BAND nouns
-    // Byte 5: reserved (0)
+    var flags: UInt8 = 0       // Byte 2: CS_FLAG_WRAP only
+    var index: UInt8 = 0       // Byte 3: filter band for CS_TARGET_DSP_BAND nouns
+    var targets: UInt16 = 0    // Bytes 4-5: channel mask, as CsBinding.targets
     var value: Int16 = 0       // Bytes 6-7: as CsBinding.value
     var step: Int16 = 0        // Bytes 8-9: INC/DEC size; 0 = the unit default
     var preDelay: UInt16 = 0   // Bytes 10-11: wait before this step runs, 10 ms units
 
     /// True when the step does something (an all-zero record is a skipped hole).
     var isConfigured: Bool { self != CsMacroStep() }
-    /// True when `target` addresses a group rather than a channel.
-    var isGrouped: Bool { flags & CS_FLAG_GROUP != 0 }
 
     func toData() -> Data {
         var d = Data(count: 12)
-        d[0] = noun; d[1] = action; d[2] = flags; d[3] = target; d[4] = index
-        // 5 reserved (0)
+        d[0] = noun; d[1] = action; d[2] = flags; d[3] = index
+        d[4] = UInt8(targets & 0xFF); d[5] = UInt8(targets >> 8)
         func put16(_ v: Int16, _ off: Int) {
             let u = UInt16(bitPattern: v)
             d[off] = UInt8(u & 0xFF); d[off + 1] = UInt8((u >> 8) & 0xFF)
@@ -1054,7 +922,7 @@ struct CsMacroStep: Equatable {
         }
         return CsMacroStep(
             noun: data[b + 0], action: data[b + 1], flags: data[b + 2],
-            target: data[b + 3], index: data[b + 4],
+            index: data[b + 3], targets: UInt16(data[b + 4]) | (UInt16(data[b + 5]) << 8),
             value: i16(6), step: i16(8),
             preDelay: UInt16(data[b + 10]) | (UInt16(data[b + 11]) << 8))
     }
@@ -1103,30 +971,26 @@ struct CsMacro: Equatable {
     }
 }
 
-/// CS.EXT_STATUS response (24 bytes; spec §2.6).  Carries the device's
-/// group and macro limits again (the caps header has them too), what the
-/// sequencer is doing right now, and the stored-record validity of every group
-/// and macro - the group/macro counterpart of `CsStatusPacket.slotStatus`.
+/// CS.EXT_STATUS response (12 bytes).  Carries the device's macro limits again
+/// (the caps header has them too), what the sequencer is doing right now, and
+/// the stored-record validity of every macro.
 struct CsExtStatusPacket: Equatable {
-    var maxGroups: UInt8 = 0
     var maxMacros: UInt8 = 0
     var maxMacroSteps: UInt8 = 0
     var macroRunning: UInt8 = CS_MACRO_NONE   // running macro index; 0xFF = idle
     var macroStep: UInt8 = 0                  // current step index while running
-    var groupStatus: [UInt8] = Array(repeating: 0, count: CS_MAX_GROUPS)
     var macroStatus: [UInt8] = Array(repeating: 0, count: CS_MAX_MACROS)
 
     /// True while the sequencer is running a macro.
     var isRunning: Bool { macroRunning != CS_MACRO_NONE }
 
     static func fromData(_ data: Data) -> CsExtStatusPacket? {
-        guard data.count >= 24 else { return nil }
+        guard data.count >= 4 + CS_MAX_MACROS else { return nil }
         let b = data.startIndex
         return CsExtStatusPacket(
-            maxGroups: data[b + 0], maxMacros: data[b + 1], maxMacroSteps: data[b + 2],
-            macroRunning: data[b + 3], macroStep: data[b + 4],
-            groupStatus: (0..<CS_MAX_GROUPS).map { data[b + 8 + $0] },
-            macroStatus: (0..<CS_MAX_MACROS).map { data[b + 16 + $0] })
+            maxMacros: data[b + 0], maxMacroSteps: data[b + 1],
+            macroRunning: data[b + 2], macroStep: data[b + 3],
+            macroStatus: (0..<CS_MAX_MACROS).map { data[b + 4 + $0] })
     }
 }
 
@@ -1213,28 +1077,37 @@ struct CsDisplayCfg: Equatable {
     }
 }
 
-/// One display page (4 bytes; display spec §2.3): what to show and for which
-/// channel or group.  An all-zero record is an empty slot.
+/// One display page (24 bytes): what to show, for which channels, and an
+/// optional custom title.  An all-zero record is an empty slot.
 struct CsDisplayPage: Equatable {
-    var noun: UInt8 = 0     // Byte 0: CsNoun to show
-    var target: UInt8 = 0   // Byte 1: channel, or group index when GROUP is set
-    var index: UInt8 = 0    // Byte 2: filter band for CS_TARGET_DSP_BAND nouns
-    var flags: UInt8 = 0    // Byte 3: CS_DPAGE_*
+    var noun: UInt8 = 0      // Byte 0: CsNoun to show
+    var index: UInt8 = 0     // Byte 1: filter band for CS_TARGET_DSP_BAND nouns
+    var targets: UInt16 = 0  // Bytes 2-3: channel mask; the page reads the lowest channel
+    var flags: UInt8 = 0     // Byte 4: CS_DPAGE_*
+    var label: String = ""   // Bytes 5-23: NUL-terminated UTF-8; empty = automatic label
 
     /// True when the slot is in use.  ACTIVE is the firmware's own marker; an
     /// inactive record must be all-zero.
     var isActive: Bool { flags & CS_DPAGE_ACTIVE != 0 }
-    var isGrouped: Bool { flags & CS_DPAGE_GROUP != 0 }
     var isLarge: Bool { flags & CS_DPAGE_LARGE != 0 }
     var hasBar: Bool { flags & CS_DPAGE_BAR != 0 }
 
-    func toData() -> Data { Data([noun, target, index, flags]) }
+    func toData() -> Data {
+        var d = Data(count: Int(CS_DISPLAY_PAGE_LEN))
+        d[0] = noun; d[1] = index
+        d[2] = UInt8(targets & 0xFF); d[3] = UInt8(targets >> 8)
+        d[4] = flags
+        csWriteName(label, into: &d, at: 5, length: CS_PAGE_LABEL_MAX + 1)
+        return d
+    }
 
     static func fromData(_ data: Data) -> CsDisplayPage? {
-        guard data.count >= 4 else { return nil }
+        guard data.count >= Int(CS_DISPLAY_PAGE_LEN) else { return nil }
         let b = data.startIndex
-        return CsDisplayPage(noun: data[b], target: data[b + 1],
-                             index: data[b + 2], flags: data[b + 3])
+        return CsDisplayPage(noun: data[b], index: data[b + 1],
+                             targets: UInt16(data[b + 2]) | (UInt16(data[b + 3]) << 8),
+                             flags: data[b + 4],
+                             label: csReadName(data, at: 5, length: CS_PAGE_LABEL_MAX + 1))
     }
 }
 
@@ -1939,22 +1812,20 @@ class DSPViewModel: ObservableObject {
     /// the delays applies: the field stays hidden, and zero, below v12.
     var csLedBrightnessSupported: Bool { csCaps.capsVersion >= 12 }
 
-    // Target groups and macros (caps v9).  Device-global like the bindings, in
+    // Macros (caps v9).  Device-global like the bindings, in
     // the same directory and under the same Apply / Save / Revert preview.
-    @Published var csGroups: [CsGroup] = Array(repeating: CsGroup(), count: CS_MAX_GROUPS)
     @Published var csMacros: [CsMacro] = Array(repeating: CsMacro(), count: CS_MAX_MACROS)
     @Published var csExtStatus: CsExtStatusPacket = CsExtStatusPacket()
-    /// True when the firmware exposes groups in the untyped 36-byte form
-    /// (caps v27).  Older typed records are not read live: Console and
-    /// firmware ship as a matched pair.
-    var csGroupsSupported: Bool { csCaps.maxGroups > 0 && csCaps.capsVersion >= CS_GROUP_UNTYPED_CAPS }
-    var csMacrosSupported: Bool { csCaps.maxMacros > 0 && csCaps.maxMacroSteps > 0 }
-    /// Group / macro slot counts to show, clamped to what the app allocates.
-    var csGroupCount: Int { csGroupsSupported ? min(Int(csCaps.maxGroups), CS_MAX_GROUPS) : 0 }
-    /// Resolves group members against this device's channel layout.
-    var csGroupResolver: CsGroupResolver {
-        CsGroupResolver(inputCount: chOut1, outputCount: numOutputChannels)
+    /// True when this device's records carry a channel mask (caps v27).  Older
+    /// records have the same lengths but another layout, so the editors and the
+    /// record reads stay off: Console and firmware ship as a matched pair.
+    var csRecordsSupported: Bool { csCaps.capsVersion >= CS_CHANNEL_MASK_CAPS }
+    var csMacrosSupported: Bool { csRecordsSupported && csCaps.maxMacros > 0 && csCaps.maxMacroSteps > 0 }
+    /// Which channels each function can address on this device.
+    var csChannelLayout: CsChannelLayout {
+        CsChannelLayout(inputCount: chOut1, outputCount: numOutputChannels)
     }
+    /// Macro slot count to show, clamped to what the app allocates.
     var csMacroCount: Int { min(Int(csCaps.maxMacros), CS_MAX_MACROS) }
     var csMacroStepCount: Int { min(Int(csCaps.maxMacroSteps), CS_MAX_MACRO_STEPS) }
 
@@ -1975,10 +1846,6 @@ class DSPViewModel: ObservableObject {
     /// type table rather than the version, the same self-describing rule the
     /// rest of the page follows.
     var csDisplaySupported: Bool { csCaps.typeCount > UInt8(CS_TYPE_DISPLAY) }
-    /// True when IR commands may carry CS_FLAG_GROUP (caps v10).  Bundled with
-    /// the display component, so the type table answers for it as well - a
-    /// pre-v10 device rejects a grouped IR record at validation.
-    var csIrGroupsSupported: Bool { csDisplaySupported && csGroupsSupported }
     /// True when the display honours the per-line alignment fields (caps v11).
     /// Nothing about the record changes, so the version is the only signal: a
     /// v10 device rejects a config carrying either field set.
@@ -2005,9 +1872,9 @@ class DSPViewModel: ObservableObject {
     @Published var csAuxState: [Bool] = Array(repeating: false, count: CS_MAX_BINDINGS)
     @Published var csAuxLevel: [UInt16] = Array(repeating: 0, count: CS_MAX_BINDINGS)
     /// True when the firmware has the aux component types.  The type table is
-    /// the signal; a pre-v18 device STALLs 0x04-0x07 anyway (aux spec §2.3).
+    /// the signal, on a device whose records this build can edit.
     var csAuxSupported: Bool {
-        csCaps.capsVersion >= 18 && csCaps.typeCount > UInt8(CS_TYPE_AUX_PWM)
+        csRecordsSupported && csCaps.typeCount > UInt8(CS_TYPE_AUX_PWM)
     }
 
     /// Display name for an aux output: its slot name, else the "Aux N" the
@@ -2022,13 +1889,6 @@ class DSPViewModel: ObservableObject {
         (0..<min(csBindings.count, CS_MAX_BINDINGS)).first {
             Int(csBindings[$0].type) == CS_TYPE_DISPLAY
         }
-    }
-
-    /// Display name for a group slot, falling back to its index when unnamed.
-    func csGroupName(_ index: Int) -> String {
-        guard csGroups.indices.contains(index) else { return "Group \(index + 1)" }
-        let n = csGroups[index].name
-        return n.isEmpty ? "Group \(index + 1)" : n
     }
 
     /// Display name for a macro slot, falling back to its index when unnamed.
@@ -2048,7 +1908,6 @@ class DSPViewModel: ObservableObject {
     private var csCleanBindings: [CsBinding]? = nil
     private var csCleanIrCommands: [IrCommand]? = nil
     private var csCleanNames: [String]? = nil
-    private var csCleanGroups: [CsGroup]? = nil
     private var csCleanMacros: [CsMacro]? = nil
     private var csCleanDisplayCfg: CsDisplayCfg? = nil
     private var csCleanDisplayPages: [CsDisplayPage]? = nil
@@ -2061,16 +1920,16 @@ class DSPViewModel: ObservableObject {
     var csDirty: Bool {
         guard csStatus.dirty else { return false }
         guard let cleanBindings = csCleanBindings, let cleanIr = csCleanIrCommands,
-              let cleanNames = csCleanNames, let cleanGroups = csCleanGroups,
+              let cleanNames = csCleanNames,
               let cleanMacros = csCleanMacros,
               let cleanDisplayCfg = csCleanDisplayCfg,
               let cleanDisplayPages = csCleanDisplayPages else {
             return true   // no known-clean baseline: defer to the firmware flag
         }
-        // Groups and macros share the one dirty flag and the one Save, so an
-        // edit to either has to keep the banner up on its own.
+        // Macros share the one dirty flag and the one Save, so an edit to
+        // them has to keep the banner up on its own.
         return csBindings != cleanBindings || csIrCommands != cleanIr || csNames != cleanNames
-            || csGroups != cleanGroups || csMacros != cleanMacros
+            || csMacros != cleanMacros
             || csDisplayCfg != cleanDisplayCfg || csDisplayPages != cleanDisplayPages
     }
 
@@ -2081,7 +1940,6 @@ class DSPViewModel: ObservableObject {
         csCleanBindings = csBindings
         csCleanIrCommands = csIrCommands
         csCleanNames = csNames
-        csCleanGroups = csGroups
         csCleanMacros = csMacros
         csCleanDisplayCfg = csDisplayCfg
         csCleanDisplayPages = csDisplayPages
@@ -2603,6 +2461,8 @@ class DSPViewModel: ObservableObject {
     let displayPendingLock = NSLock()
     var pendingDisplayCfg: CsDisplayCfg?
     var pendingDisplayPages: [Int: CsDisplayPage] = [:]
+    /// Queued or in-flight writes per page; main thread only.
+    var displayPageEdits: [Int: Int] = [:]
 
     let transport: any DeviceTransport
     /// Every FILTER.BAND and FILTER.BAND_BYPASS write goes through this, so a

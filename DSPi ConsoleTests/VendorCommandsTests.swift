@@ -75,6 +75,27 @@ final class VendorCommandsTests: XCTestCase {
         XCTAssertEqual(VendorCommand(0x0001).description, "0x0001")
     }
 
+    /// Control Surfaces records at caps 27: the resized or reordered ones moved
+    /// to new numbers, so an old Console or device refuses them instead of
+    /// misreading them.  The old numbers must stay unknown.
+    func testControlSurfaceRecordRows() throws {
+        let rows: [(VendorCommand, UInt16, Int, Int)] = [
+            (VC.CS.BINDING, 0x0A23, 24, 24), (VC.CS.IR_CMD, 0x0A34, 16, 16), (VC.CS.MACRO_HEADER, 0x0A51, 36, 36),
+            (VC.CS.MACRO, 0x0A53, 132, 0), (VC.CS.MACRO_STEP, 0x0A54, 12, 12), (VC.CS.DISPLAY_PAGE, 0x0A74, 24, 24),
+            (VC.CS.CAPS, 0x0A10, 51, 0), (VC.CS.EXT_STATUS, 0x0A13, 12, 0),
+        ]
+        for (command, id, get, set) in rows {
+            let info = try XCTUnwrap(VendorCommandRegistry.info(for: command))
+            XCTAssertEqual(command.id, id, info.qualifiedName)
+            XCTAssertEqual(info.getLength, get == 0 ? VendorReplyLength.none : .fixed(get), info.qualifiedName)
+            XCTAssertEqual(info.setMin, set, info.qualifiedName)
+            XCTAssertEqual(info.setMax, set, info.qualifiedName)
+        }
+        for old: UInt16 in [0x0A20, 0x0A30, 0x0A40, 0x0A50, 0x0A52, 0x0A72] {
+            XCTAssertNil(VendorCommandRegistry.info(for: VendorCommand(old)), String(old, radix: 16))
+        }
+    }
+
     func testRegistryLookup() throws {
         let probe = try XCTUnwrap(VendorCommandRegistry.info(for: VC.SYS.PROTOCOL_INFO))
         XCTAssertEqual(probe.getLength, .fixed(16))

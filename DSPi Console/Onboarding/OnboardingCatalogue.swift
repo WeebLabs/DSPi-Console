@@ -244,7 +244,7 @@ enum OnboardingCatalogue {
         jit("matrix-mixer", "Matrix Mixer",
             "Every input has a row and every output has a column. Switch on the square where they meet and that input plays through that output. Each connection carries its own level, so you can blend several inputs into one output without overloading it, and its own polarity switch for a driver that is wired backwards. The controls above the grid set the level, delay and mute for each output as a whole."),
         jit("control-surfaces", "Control Surfaces",
-            "Wire real buttons, knobs, switches or an infrared remote to the Pico and bind them to anything the device can change. Each slot is one physical control, one pin and one thing it acts on.",
+            "Wire real buttons, knobs, switches or an infrared remote to the Pico and bind them to anything the device can change. Each slot is one physical control and one function, and a function that belongs to a channel can act on several channels at once.",
             { $0.controlSurfacesSupported }),
         jit("control-interfaces", "Control Interfaces",
             "Lets another device drive the DSPi over UART or I2C - a microcontroller, a home automation box, anything that can send bytes. Changes here are prepared and then applied together, so a half-typed setting never reaches the hardware."),
@@ -254,9 +254,6 @@ enum OnboardingCatalogue {
         jit("aux-outputs", "Auxiliary Outputs",
             "A GPIO the DSPi switches or dims for you and never reads itself: an amplifier trigger, a speaker relay, a panel lamp, a fan. Add one here on a spare pin, then point a button, knob, remote key or macro at it from the Control Surfaces page.",
             { $0.csAuxSupported }),
-        jit("channel-groups", "Channel Groups",
-            "Groups let one control move several channels at once, keeping their relative levels or setting them all to the same value. Useful when a pair of speakers should always track together.",
-            { $0.controlSurfacesSupported }),
         // Attached to the Outputs page, so the copy leads with the output and
         // names where the input half lives rather than describing a control
         // that is not on this page.

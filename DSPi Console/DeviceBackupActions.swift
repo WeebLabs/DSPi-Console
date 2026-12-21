@@ -65,6 +65,19 @@ extension FileMenuActions {
     }
 
     private static func chooseBackupFile(vm: DSPViewModel) {
+        // Firmware from before CS_CHANNEL_MASK_CAPS has controls this build cannot read.
+        if !vm.controlSurfacesSupported, vm.csCaps.capsVersion > 0 {
+            let alert = NSAlert()
+            alert.messageText = "Back Up Without Control Surfaces?"
+            alert.informativeText = """
+                This version of DSPi Console cannot read the control surfaces on the connected firmware, so \
+                they would be missing from the backup. Updating the firmware keeps them, and they can be \
+                backed up afterwards.
+                """
+            alert.addButton(withTitle: "Continue")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
         let slotCount = vm.presetOccupied.nonzeroBitCount
         if slotCount > 1 {
             let alert = NSAlert()

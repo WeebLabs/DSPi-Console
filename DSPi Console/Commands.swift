@@ -2771,12 +2771,18 @@ extension DSPViewModel {
         // Ask for more than the largest known header: the type table grows as
         // component types are added (40 bytes at caps v3-v9, 44 at v10 with
         // CS_TYPE_DISPLAY), and a request pinned to one version silently
-        // truncates the tail that carries the IR, group and macro counts - so
+        // truncates the tail that carries the IR and macro counts - so
         // those features would read as absent on newer firmware.  The parser
         // locates that tail from `type_count`, never a fixed offset.
         guard let h = transport.getData(VC.CS.CAPS, length: 64),
               let caps = CsCapsHeader.fromData(h) else {
-            DispatchQueue.main.async { self.controlSurfacesSupported = false }
+            DispatchQueue.main.async { self.csCaps = CsCapsHeader(); self.controlSurfacesSupported = false }
+            return
+        }
+        // Records before CS_CHANNEL_MASK_CAPS have another layout, on command
+        // numbers this build does not know, so nothing here could be read or edited.
+        guard caps.capsVersion >= CS_CHANNEL_MASK_CAPS else {
+            DispatchQueue.main.async { self.csCaps = caps; self.controlSurfacesSupported = false }
             return
         }
         // Per-noun descriptors (kind, enum count, unit-encoded range, unit,
@@ -2809,15 +2815,9 @@ extension DSPViewModel {
                 fetchCsIrCommand(sub: sub)
             }
         }
-        // Target groups and macros (caps v9).  The counts sit in the caps
-        // header's formerly-reserved tail, so a pre-v9 device reports 0 here
-        // and these loops simply do not run.
-        // Groups before caps v27 are typed 40-byte records this build does not read.
-        if caps.capsVersion >= CS_GROUP_UNTYPED_CAPS {
-            for g in 0..<min(Int(caps.maxGroups), CS_MAX_GROUPS) { fetchCsGroup(g) }
-        }
+        // Macros: both counts sit in the caps tail.
         for m in 0..<min(Int(caps.maxMacros), CS_MAX_MACROS) { fetchCsMacro(m) }
-        if caps.maxGroups > 0 || caps.maxMacros > 0 { fetchCsExtStatus() }
+        if caps.maxMacros > 0 { fetchCsExtStatus() }
         // I2C display (caps v10).  The config GET carries the page limit, so it
         // has to land before the page loop.
         if caps.typeCount > UInt8(CS_TYPE_DISPLAY) {
@@ -2932,8 +2932,8 @@ extension DSPViewModel {
     /// must be called off the main thread (blocks on the poll).
     @discardableResult
     func setCsName(slot: Int, name: String) -> UInt8 {
-        // Truncate to 31 characters + implicit NUL (the firmware truncates too).
-        var bytes = Array(name.utf8.prefix(CS_NAME_LEN - 1))
+        // Truncate to 31 bytes + implicit NUL (the firmware truncates too).
+        var bytes = Array(csTruncated(name, bytes: CS_NAME_LEN - 1).utf8)
         if bytes.isEmpty { bytes = [0] }   // empty payload is INVALID_VALUE; one NUL clears
         transport.send(VC.CS.SLOT_NAME, value: UInt16(slot), data: Data(bytes))
         let result = pollCsDeferred(expectedSlot: UInt8(slot))
@@ -2991,12 +2991,9 @@ extension DSPViewModel {
             fetchCsName(slot: slot)   // revert restores the stored names too (spec 3.4)
         }
         for sub in 0..<CS_MAX_IR_COMMANDS { fetchCsIrCommand(sub: sub) }
-        // Revert restores the stored groups and macros as well, and cancels a
-        // running macro, so re-read both tables and the sequencer state.  Loops
-        // run to the wire maximum rather than the caps count, like the two
-        // above: `csCaps` is main-thread state and this runs off it, and a
-        // pre-v9 device simply STALLs each GET and leaves the table alone.
-        for g in 0..<CS_MAX_GROUPS { fetchCsGroup(g) }
+        // Revert restores the stored macros as well, and cancels a running one.
+        // The loop runs to the wire maximum because `csCaps` is main-thread
+        // state; a device with fewer refuses the extra GETs.
         for m in 0..<CS_MAX_MACROS { fetchCsMacro(m) }
         fetchCsExtStatus()
         // The display config and pages are covered by the same revert.
@@ -3061,19 +3058,7 @@ extension DSPViewModel {
         transport.send(VC.CS.AUX_LEVEL, value: UInt16(slot), data: Data([UInt8(q8 & 0xFF), UInt8(q8 >> 8)]))
     }
 
-    // MARK: - Control Surfaces: target groups and macros (caps v9)
-
-    /// Read one live 36-byte group record into `csGroups[index]`.
-    func fetchCsGroup(_ index: Int) {
-        guard index >= 0, index < CS_MAX_GROUPS,
-              let d = transport.getData(VC.CS.GROUP, value: UInt16(index), length: CS_GROUP_LEN),
-              let group = CsGroup.fromData(d) else { return }
-        DispatchQueue.main.async {
-            // The revert path reads without the caps; a pre-v27 reply is the old layout.
-            guard self.csGroupsSupported else { return }
-            if index < self.csGroups.count { self.csGroups[index] = group }
-        }
-    }
+    // MARK: - Control Surfaces: macros (caps v9)
 
     /// Read one live 132-byte macro (name, step count and all 8 steps) into
     /// `csMacros[index]`.  The GET returns the whole record even though a SET
@@ -3087,8 +3072,8 @@ extension DSPViewModel {
         }
     }
 
-    /// Read the 24-byte extended status: group and macro record validity plus
-    /// what the sequencer is doing right now (groups+macros spec §2.6).
+    /// Read the 12-byte extended status: macro record validity plus what the
+    /// sequencer is doing right now.
     /// Returns the packet as well as publishing it, so a caller polling the
     /// sequencer can test the result directly instead of reading back the
     /// @Published copy it just scheduled onto the main thread.
@@ -3098,23 +3083,6 @@ extension DSPViewModel {
               let st = CsExtStatusPacket.fromData(d) else { return nil }
         DispatchQueue.main.async { self.csExtStatus = st }
         return st
-    }
-
-    /// Apply one target group (live-only preview).  Send an all-zero record to
-    /// clear the slot.  The outcome is reported with `lastSlot == 0x40 | group`.
-    /// Applying a group re-validates every binding that references one, so the
-    /// binding slot statuses are re-read too: emptying a group in use
-    /// deactivates its dependants rather than being refused (spec §4.4).
-    /// Returns the status code.  USB-only; must be called off the main thread.
-    @discardableResult
-    func setCsGroup(_ index: Int, group: CsGroup) -> UInt8 {
-        transport.send(VC.CS.GROUP, value: UInt16(index), data: group.toData())
-        let result = pollCsDeferred(expectedSlot: CS_LAST_SLOT_GROUP_FLAG | UInt8(index))
-        fetchCsGroup(index)
-        for slot in 0..<CS_MAX_BINDINGS { fetchCsBinding(slot: slot) }
-        fetchCsStatus()
-        fetchCsExtStatus()
-        return result
     }
 
     /// Apply one macro step (live-only preview).  All-zero clears the step.
@@ -3191,13 +3159,18 @@ extension DSPViewModel {
         return maxPages
     }
 
-    /// Read one 4-byte page record into `csDisplayPages[index]`.
-    func fetchCsDisplayPage(_ index: Int) {
-        guard index >= 0, index < CS_MAX_DISPLAY_PAGES,
-              let d = transport.getData(VC.CS.DISPLAY_PAGE, value: UInt16(index), length: CS_DISPLAY_PAGE_LEN),
-              let page = CsDisplayPage.fromData(d) else { return }
+    /// Read one 24-byte page record into `csDisplayPages[index]`.  While a newer
+    /// edit of the page is outstanding the read is dropped: publishing it would
+    /// put the older page back under the user's next click.
+    func fetchCsDisplayPage(_ index: Int, finishingEdit: Bool = false) {
+        guard index >= 0, index < CS_MAX_DISPLAY_PAGES else { return }
+        let page = transport.getData(VC.CS.DISPLAY_PAGE, value: UInt16(index), length: CS_DISPLAY_PAGE_LEN)
+            .flatMap(CsDisplayPage.fromData)
         DispatchQueue.main.async {
-            if index < self.csDisplayPages.count { self.csDisplayPages[index] = page }
+            if finishingEdit { self.displayPageEdits[index, default: 1] -= 1 }
+            guard let page, self.displayPageEdits[index, default: 0] == 0,
+                  index < self.csDisplayPages.count else { return }
+            self.csDisplayPages[index] = page
         }
     }
 
@@ -3258,16 +3231,20 @@ extension DSPViewModel {
         }
     }
 
-    /// Same for one page slot; edits to different pages do not displace each other.
+    /// Same for one page slot; edits to different pages do not displace each
+    /// other.  Main thread only.
     func queueDisplayPage(_ index: Int, _ page: CsDisplayPage) {
-        displayPendingLock.lock(); pendingDisplayPages[index] = page; displayPendingLock.unlock()
+        displayPendingLock.lock()
+        let replaced = pendingDisplayPages.updateValue(page, forKey: index)
+        displayPendingLock.unlock()
+        if replaced == nil { displayPageEdits[index, default: 0] += 1 }
         displaySetQueue.async { [weak self] in
             guard let self else { return }
             self.displayPendingLock.lock()
             let next = self.pendingDisplayPages.removeValue(forKey: index)
             self.displayPendingLock.unlock()
             guard let next else { return }
-            _ = self.performDisplayPageSet(index, page: next)
+            _ = self.performDisplayPageSet(index, page: next, finishingEdit: true)
         }
     }
 
@@ -3277,10 +3254,10 @@ extension DSPViewModel {
         displaySetQueue.sync { performDisplayPageSet(index, page: page) }
     }
 
-    private func performDisplayPageSet(_ index: Int, page: CsDisplayPage) -> UInt8 {
+    private func performDisplayPageSet(_ index: Int, page: CsDisplayPage, finishingEdit: Bool = false) -> UInt8 {
         transport.send(VC.CS.DISPLAY_PAGE, value: UInt16(index), data: page.toData())
         let result = pollCsDeferred(expectedSlot: CS_LAST_SLOT_DISPLAY_FLAG | UInt8(index))
-        fetchCsDisplayPage(index)
+        fetchCsDisplayPage(index, finishingEdit: finishingEdit)
         fetchCsStatus()
         DispatchQueue.main.async { self.csDisplayLastStatus = result }
         return result

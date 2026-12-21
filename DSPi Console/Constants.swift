@@ -886,10 +886,8 @@ let PARAM_SRC_GPIO: UInt8              = 5
 // on_delay/off_delay out of the binding's reserved2 tail (indicator condition
 // timing) and appends noun 51, INPUT_LEVEL_MAX.  v9 leaves CsBinding,
 // IrCommand and CsStatusPacket byte-identical and adds a whole second surface
-// alongside them: target groups and macros on commands 0x20-0x26, noun 52, the
-// three group flags, and the caps header's three former reserved bytes
-// (max_groups / max_macros / max_macro_steps).  See
-// control_surfaces_groups_macros_spec.md.  v10-v13 add the I2C display bundle
+// alongside them: macros, noun 52, and the caps header's former reserved bytes
+// (max_macros / max_macro_steps).  v10-v13 add the I2C display bundle
 // (see control_surfaces_display_spec.md), v14-v16 append the subharmonic
 // synthesizer nouns and widen three of their ranges.  v17 never shipped; v18
 // adds the auxiliary output component types (CS_TYPE_AUX_OUT / _PWM, commands
@@ -897,13 +895,13 @@ let PARAM_SRC_GPIO: UInt8              = 5
 // preamp nouns 70-73.  v20 adds the output limiter nouns 74-78 and the
 // CS_UNIT_MS_LOG unit, v21 the PRESET_SAVE trigger noun 79, and v22 the
 // OUTPUT_LATENCY enum noun 80.  v23-v26 add the radio nouns 81-106 and
-// CS_UNIT_KBPS.  No caps header
-// field is added after v9: the type table simply grows.
+// CS_UNIT_KBPS.  v27 puts a channel mask in every record and a label on every
+// display page, on new command numbers; see
+// control_surfaces_channel_selection_plan.md.
 
-// Target-group and macro commands (caps v9; groups+macros spec §3).  Same
-// conventions as the rest of the feature: SETs are deferred previews polled
-// back through REQ_GET_CS_STATUS, and REQ_CS_SAVE / REQ_CS_REVERT cover this
-// config too.  A whole 132-byte CsMacro exceeds the 64-byte vendor SET buffer,
+// Macro commands (caps v9).  Same conventions as the rest of the feature: SETs
+// are deferred previews polled back through REQ_GET_CS_STATUS, and REQ_CS_SAVE /
+// REQ_CS_REVERT cover this config too.  A whole 132-byte CsMacro exceeds the 64-byte vendor SET buffer,
 // so a macro is written as a header plus one SET per step.
 
 // I2C display commands (caps v10; display spec §2.4).  Same deferred-preview
@@ -935,7 +933,6 @@ let CS_STATUS_BUSY: UInt8            = 0x1B   // SET dropped; a previous SET (or
 let CS_STATUS_FLASH_ERROR: UInt8     = 0x1C   // the directory persist failed (name SET or REQ_CS_SAVE)
 let CS_STATUS_IR_IN_USE: UInt8       = 0x1D   // another slot already holds the IR component (one receiver per device)
 let CS_STATUS_NO_IR: UInt8           = 0x1E   // learn was armed with no live CS_TYPE_IR binding
-let CS_STATUS_INVALID_GROUP: UInt8   = 0x1F   // group reference empty, out of range, or the wrong kind for the noun
 let CS_STATUS_INVALID_MACRO: UInt8   = 0x20   // bad macro index or step_count
 let CS_STATUS_INVALID_STEP: UInt8    = 0x21   // macro step record invalid
 let CS_STATUS_DISPLAY_IN_USE: UInt8  = 0x22   // another slot already holds the display (one per device)
@@ -949,8 +946,8 @@ let CS_MAX_BINDINGS: Int       = 16
 let CS_MAX_IR_COMMANDS: Int    = 16   // IR command sub-slots per device, caps v6 (spec §2.4)
 let CS_NAME_LEN: Int           = 32   // per-slot name buffer, NUL-terminated (spec §3.4)
 let CS_GPIO_UNUSED: UInt8      = 0xFF
-let CS_CONFIG_VERSION: UInt8   = 2    // CsFlashConfig.version (binding table); caps format is v9
-let CS_IR_CONFIG_VERSION: UInt8 = 2   // CsIrConfig.version (IR command table; v2 = 16 sub-slots)
+let CS_CONFIG_VERSION: UInt8   = 3    // CsFlashConfig.version (binding table)
+let CS_IR_CONFIG_VERSION: UInt8 = 3   // CsIrConfig.version (IR command table)
 /// REQ_GET_CS_STATUS response length: 41 bytes since caps v6 (16 IR sub-slots).
 /// Older firmware short-reads it (32 bytes for caps v3-v5, 22 pre-v3) and
 /// CsStatusPacket parses whichever of the three layouts comes back.
@@ -959,39 +956,35 @@ let CS_STATUS_LEN: UInt16      = 41
 let CS_LAST_SLOT_SAVE: UInt8   = 0xFF
 /// `lastSlot` high bit marks an IR sub-slot outcome: 0x80 | sub-slot.
 let CS_LAST_SLOT_IR_FLAG: UInt8 = 0x80
-/// `lastSlot` tags for the caps v9 deferred SETs (groups+macros spec §3): a
-/// group outcome is 0x40 | group, a macro header or step outcome 0x60 | macro.
-/// Both stay clear of the 0x00-0x0F binding slots, 0x80 | sub IR range and the
-/// 0xFF save/revert sentinel, so one poll distinguishes all five kinds.
-let CS_LAST_SLOT_GROUP_FLAG: UInt8 = 0x40
+/// `lastSlot` tag for a macro header or step outcome: 0x60 | macro.
 let CS_LAST_SLOT_MACRO_FLAG: UInt8 = 0x60
 /// `lastSlot` for the display: 0x50 bare for the config, 0x50 | page for a page.
 let CS_LAST_SLOT_DISPLAY_FLAG: UInt8 = 0x50
 
-// Target group / macro limits (caps v9).  The device reports its own in the
-// caps header (`maxGroups` / `maxMacros` / `maxMacroSteps`); these are the wire
+// Macro limits (caps v9).  The device reports its own in the
+// caps header (`maxMacros` / `maxMacroSteps`); these are the wire
 // maxima the app allocates for, mirroring the firmware's frozen table sizes.
-let CS_MAX_GROUPS: Int      = 8
 let CS_MAX_MACROS: Int      = 8
 let CS_MAX_MACRO_STEPS: Int = 8
-let CS_GROUP_CONFIG_VERSION: UInt8 = 2   // CsGroupConfig.version
-/// First caps version whose groups are untyped 36-byte records.
-let CS_GROUP_UNTYPED_CAPS: UInt8 = 27
-let CS_MACRO_CONFIG_VERSION: UInt8 = 1   // CsMacroConfig.version
+/// First caps version whose records carry a channel mask.  Decides how every
+/// stored record is read, in a backup as well as on a device.
+let CS_CHANNEL_MASK_CAPS: UInt8 = 27
+let CS_MACRO_CONFIG_VERSION: UInt8 = 2   // CsMacroConfig.version
 /// `REQ_CS_MACRO_FIRE` wValue that cancels the running macro instead of firing.
 let CS_MACRO_FIRE_CANCEL: UInt16 = 0xFFFF
 /// Wire sizes for the v9 records, used for the GET lengths.
-let CS_GROUP_LEN: UInt16        = 36
 let CS_MACRO_LEN: UInt16        = 132
 let CS_MACRO_HEADER_LEN: UInt16 = 36
 let CS_MACRO_STEP_LEN: UInt16   = 12
-let CS_EXT_STATUS_LEN: UInt16   = 24
+let CS_EXT_STATUS_LEN: UInt16   = 12
 let CS_DISPLAY_CFG_LEN: UInt16      = 12   // the SET payload
-let CS_DISPLAY_PAGE_LEN: UInt16     = 4
+let CS_DISPLAY_PAGE_LEN: UInt16     = 24
 let CS_DISPLAY_STATUS_LEN: UInt16   = 8
 
 // I2C display (caps v10; display spec §1).
 let CS_MAX_DISPLAY_PAGES: Int = 16
+/// Longest custom page label in UTF-8 bytes; the wire field adds a NUL.
+let CS_PAGE_LABEL_MAX: Int = 18
 
 // Auxiliary outputs (caps v18; aux spec 2.2 / 3.3).  One output per binding
 // slot, so the wire maximum is CS_MAX_BINDINGS and needs no constant of its own.
@@ -1047,7 +1040,6 @@ let CS_DALIGN_RIGHT: UInt8  = 2
 
 /// `CsDisplayPage.flags`.
 let CS_DPAGE_ACTIVE: UInt8 = 0x01   // slot in use (an all-zero record is empty)
-let CS_DPAGE_GROUP: UInt8  = 0x02   // `target` is a group index
 let CS_DPAGE_LARGE: UInt8  = 0x04   // pixel-doubled value on graphic OLEDs
 /// Level bar for the value (caps v13; display spec 5.2).  Continuous nouns
 /// only: the bar plots the value inside the noun's own range, which a bool or
@@ -1104,7 +1096,7 @@ func csEncodeStepDelay(_ seconds: Float) -> UInt16 {
 }
 func csDecodeStepDelay(_ raw: UInt16) -> Float { Float(raw) / 100 }
 
-/// Actions a macro step may carry (groups+macros spec §2.3).  A step is a
+/// Actions a macro step may carry (macros spec §2.3).  A step is a
 /// stripped button press, so it gets the button repertoire minus MOMENTARY
 /// (nothing holds it) and minus the indicator actions.
 let CS_MACRO_STEP_ACTIONS: [Int] = [CS_ACT_SET, CS_ACT_TOGGLE, CS_ACT_INC, CS_ACT_DEC, CS_ACT_TRIGGER]
@@ -1186,7 +1178,7 @@ let CS_NOUN_LOUDNESS_INTENSITY: Int = 50
 // read-only over -60..0 dB.  Untargeted - it answers "is anything playing?"
 // for the whole source, which is what an amplifier trigger needs.
 let CS_NOUN_INPUT_LEVEL_MAX: Int    = 51
-// Caps v9 addition (groups+macros spec §1.4): an enum of `maxMacros` positions.
+// Caps v9 addition (macros spec §1.4): an enum of `maxMacros` positions.
 // SET fires macro `value`; IND_EQUALS lights while it runs.  The live read is
 // the running macro's index, or 255 when idle - which matches no comparand, so
 // an idle sequencer leaves every macro LED dark.
@@ -1302,13 +1294,10 @@ let CS_FLAG_REVERSE: UInt8 = 0x02   // pot / encoder: invert direction
 let CS_FLAG_WRAP: UInt8    = 0x04   // enum STEP/INC/DEC wraps around the ends
 let CS_FLAG_ACCEL: UInt8   = 0x08   // encoder only: fast rotation multiplies the step
 let CS_FLAG_REPEAT: UInt8  = 0x10   // button INC/DEC on the press event: auto-repeat while held
-// Group flags (caps v9, groups+macros spec §1.1-1.3).  GROUP re-reads `target`
-// as a group index instead of a channel; the other two modify what the group
-// does and are rejected without it.  All three must be 0 on an ungrouped
-// binding, and IrCommand still accepts only WRAP | REPEAT.
-let CS_FLAG_GROUP: UInt8     = 0x20   // target = group index; the op fans out to its members
-let CS_FLAG_LINK_ABS: UInt8  = 0x40   // pot ADJUST drives members identical (default preserves offsets)
-let CS_FLAG_GROUP_ALL: UInt8 = 0x80   // indicator needs every member, not any (invalid on IND_LEVEL)
+// Multi-channel flags: both need two or more bits in `targets`, and are
+// rejected on a single channel.
+let CS_FLAG_MATCH_ABS: UInt8   = 0x40   // pot ADJUST drives every channel identical (default preserves offsets)
+let CS_FLAG_REQUIRE_ALL: UInt8 = 0x80   // indicator needs every channel, not any (invalid on IND_LEVEL)
 
 // CsBinding.event (buttons only; MUST be 0 for other types).  Spec §6.1.
 let CS_EVENT_PRESS: UInt8  = 0   // short press

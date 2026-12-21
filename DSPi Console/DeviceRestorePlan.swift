@@ -84,19 +84,15 @@ struct CsRestoreCaps {
     var typeActions: [UInt16]
     var nouns: [CsNounDesc]
     var maxIrCommands: Int
-    var maxGroups: Int
     var maxMacros: Int
     var maxMacroSteps: Int
     var displayPages: Int
-    /// The device's channel layout, which group masks are numbered in.
-    var inputCount: Int
-    var outputCount: Int
+    var layout: CsChannelLayout
 
     var typeCount: Int { typeActions.count }
     var irSupported: Bool { maxIrCommands > 0 && typeCount > CS_TYPE_IR }
     var displaySupported: Bool { typeCount > CS_TYPE_DISPLAY }
-    var auxSupported: Bool { capsVersion >= 18 && typeCount > CS_TYPE_AUX_PWM }
-    var irGroupsSupported: Bool { displaySupported && maxGroups > 0 }
+    var auxSupported: Bool { typeCount > CS_TYPE_AUX_PWM }
 
     init(caps: CsCapsHeader, nouns: [CsNounDesc], displayMaxPages: UInt8, inputCount: Int, outputCount: Int) {
         capsVersion = Int(caps.capsVersion)
@@ -104,13 +100,10 @@ struct CsRestoreCaps {
         typeActions = caps.types.map(\.actions)
         self.nouns = nouns
         maxIrCommands = min(Int(caps.maxIrCommands), CS_MAX_IR_COMMANDS)
-        // Groups before caps v27 use the typed record this build does not write.
-        maxGroups = caps.capsVersion >= CS_GROUP_UNTYPED_CAPS ? min(Int(caps.maxGroups), CS_MAX_GROUPS) : 0
         maxMacros = min(Int(caps.maxMacros), CS_MAX_MACROS)
         maxMacroSteps = min(Int(caps.maxMacroSteps), CS_MAX_MACRO_STEPS)
         displayPages = caps.typeCount > UInt8(CS_TYPE_DISPLAY) ? min(Int(displayMaxPages), CS_MAX_DISPLAY_PAGES) : 0
-        self.inputCount = inputCount
-        self.outputCount = outputCount
+        layout = CsChannelLayout(inputCount: inputCount, outputCount: outputCount)
     }
 }
 
@@ -121,7 +114,6 @@ struct CsRestorePlan {
     var bindings: [CsBinding] = []
     var names: [String] = []
     var irCommands: [IrCommand] = []
-    var groups: [CsGroup] = []
     var macros: [CsMacro] = []
     var displayConfig: CsDisplayCfg?
     var displayPages: [CsDisplayPage] = []
@@ -129,7 +121,7 @@ struct CsRestorePlan {
 
     var configuredCount: Int {
         bindings.filter(\.isConfigured).count + irCommands.filter(\.isConfigured).count
-            + groups.filter(\.isConfigured).count + macros.filter(\.isConfigured).count
+            + macros.filter(\.isConfigured).count
             + displayPages.filter(\.isActive).count
     }
 
@@ -137,8 +129,17 @@ struct CsRestorePlan {
         if !skipped.contains(reason) { skipped.append(reason) }
     }
 
-    static func make(_ block: DeviceBackup.ControlSurfacesBlock, for caps: CsRestoreCaps) -> CsRestorePlan {
+    /// `savedInputCount` is the input count of the device that made the backup,
+    /// which its DSP channel numbers count from; nil means the same as this one.
+    static func make(_ block: DeviceBackup.ControlSurfacesBlock, for caps: CsRestoreCaps,
+                     savedInputCount: Int? = nil) -> CsRestorePlan {
         var plan = CsRestorePlan()
+        guard block.isReadable, caps.capsVersion >= Int(CS_CHANNEL_MASK_CAPS) else {
+            plan.skip("Control surfaces (not supported by this firmware)")
+            return plan
+        }
+        let saved = block.records(nouns: caps.nouns)
+        let savedInputs = savedInputCount ?? caps.layout.inputCount
         let names = block.names
 
         func label(_ slot: Int) -> String {
@@ -155,137 +156,129 @@ struct CsRestorePlan {
             return nil
         }
 
-        func groupProblem(flags: UInt8, target: UInt8, allowed: Bool) -> String? {
-            guard flags & CS_FLAG_GROUP != 0 else { return nil }
-            guard allowed, caps.maxGroups > 0 else { return "it addresses a target group, which this firmware does not support" }
-            return Int(target) < caps.maxGroups ? nil : "its target group is not available on this device"
+        // A saved record's channels in this device's numbering, or why none fit.
+        // Channels the device lacks, or that its band does not, are dropped and reported.
+        func fit<R>(_ s: CsSavedRecord<R>, noun: UInt8, band: UInt8, name: String) -> (targets: UInt16, problem: String?) {
+            let nd = caps.nouns[Int(noun)]
+            guard nd.isTargeted else { return (0, nil) }
+            guard !s.lostGroup else { return (0, "its channel group was empty or did not suit the function") }
+            guard s.targets != 0 else { return (0, "it has no channels selected") }
+            let allowed = caps.layout.choices(nd, noun: Int(noun), band: Int(band))
+            var kept: [Int] = []
+            var dropped: [String] = []
+            for t in 0..<32 where s.targets & (UInt32(1) << UInt32(t)) != 0 {
+                var here: Int? = t
+                var text = "Aux \(t + 1)"
+                switch nd.targetKind {
+                case CS_TARGET_AUX: break
+                case CS_TARGET_INPUT_CH:  text = "In \(t + 1)"
+                case CS_TARGET_OUTPUT_CH: text = "Out \(t + 1)"
+                default:
+                    let isInput = t < savedInputs
+                    text = isInput ? "In \(t + 1)" : "Out \(t - savedInputs + 1)"
+                    here = isInput ? (t < caps.layout.inputCount ? t : nil) : t - savedInputs + caps.layout.inputCount
+                }
+                if let here, allowed.contains(here) { kept.append(here) } else { dropped.append(text) }
+            }
+            guard !kept.isEmpty else { return (0, "\(dropped.joined(separator: ", ")) not available on this device") }
+            if !dropped.isEmpty { plan.skip("\(name): \(dropped.joined(separator: ", ")) (not available on this device)") }
+            return (csTargetMask(kept), nil)
+        }
+        func fitFlags(_ flags: UInt8, _ targets: UInt16) -> UInt8 {
+            targets.nonzeroBitCount > 1 ? flags : flags & ~(CS_FLAG_MATCH_ABS | CS_FLAG_REQUIRE_ALL)
         }
 
         // Bindings
         plan.bindings = Array(repeating: CsBinding(), count: caps.maxBindings)
-        for (slot, raw) in block.decodedBindings.enumerated() where raw.isConfigured {
+        for (slot, raw) in saved.bindings.enumerated() where raw.record.isConfigured {
             guard slot < caps.maxBindings else {
                 plan.skip("\(label(slot)) (this device has \(caps.maxBindings) slots)")
                 continue
             }
-            if let problem = bindingProblem(raw, caps: caps, nounProblem: nounProblem, groupProblem: groupProblem) {
+            var b = raw.record
+            if let problem = bindingProblem(b, caps: caps, nounProblem: nounProblem) {
                 plan.skip("\(label(slot)) (\(problem))")
                 continue
             }
-            var b = raw
             let isAux = b.type == UInt8(CS_TYPE_AUX_OUT) || b.type == UInt8(CS_TYPE_AUX_PWM)
-            // Fields carved from reserved bytes after a given caps version: an
-            // older device rejects the whole binding unless they are zero.
-            if caps.capsVersion < 8, !isAux, b.onDelay != 0 || b.offDelay != 0 {
-                b.onDelay = 0; b.offDelay = 0
-                plan.skip("\(label(slot)): indicator delays (not supported by this firmware) were cleared")
-            }
-            if caps.capsVersion < 12, b.baseBright != 0 {
-                b.baseBright = 0
-                plan.skip("\(label(slot)): LED brightness limit (not supported by this firmware) was cleared")
-            }
             if !isAux { b.extras = 0 }
+            if isAux || b.type == UInt8(CS_TYPE_IR) || b.type == UInt8(CS_TYPE_DISPLAY) {
+                b.targets = 0
+            } else {
+                let fitted = fit(raw, noun: b.noun, band: b.index, name: label(slot))
+                if let problem = fitted.problem { plan.skip("\(label(slot)) (\(problem))"); continue }
+                b.targets = fitted.targets
+                b.flags = fitFlags(b.flags, b.targets)
+            }
             plan.bindings[slot] = b
         }
         plan.names = (0..<caps.maxBindings).map { $0 < names.count ? names[$0] : "" }
 
         // IR commands
-        let ir = block.decodedIrCommands
         let irCount = caps.irSupported ? caps.maxIrCommands : 0
         plan.irCommands = Array(repeating: IrCommand(), count: irCount)
-        for (sub, cmd) in ir.enumerated() where cmd.isConfigured {
+        for (sub, raw) in saved.irCommands.enumerated() where raw.record.isConfigured {
+            var cmd = raw.record
             let name = "IR remote command \(sub + 1)"
             guard caps.irSupported else { plan.skip("IR remote commands (this firmware has no IR receiver support)"); break }
             guard sub < irCount else { plan.skip("\(name) (this device has \(irCount) IR commands)"); continue }
-            if let p = nounProblem(cmd.noun, cmd.action) ?? groupProblem(flags: cmd.flags, target: cmd.target,
-                                                                         allowed: caps.irGroupsSupported) {
-                plan.skip("\(name) (\(p))")
-                continue
-            }
+            if let p = nounProblem(cmd.noun, cmd.action) { plan.skip("\(name) (\(p))"); continue }
+            let fitted = fit(raw, noun: cmd.noun, band: cmd.index, name: name)
+            if let p = fitted.problem { plan.skip("\(name) (\(p))"); continue }
+            cmd.targets = fitted.targets
             plan.irCommands[sub] = cmd
-        }
-
-        // Groups
-        plan.groups = Array(repeating: CsGroup(), count: caps.maxGroups)
-        let channels = caps.inputCount + caps.outputCount
-        let layoutMask: UInt32 = channels >= 32 ? .max : (UInt32(1) << UInt32(channels)) - 1
-        for (i, raw) in block.decodedGroups(inputCount: caps.inputCount).enumerated() where raw.isConfigured {
-            guard i < caps.maxGroups else {
-                plan.skip(caps.maxGroups == 0 ? "Control surface target groups (not supported by this firmware)"
-                                               : "Target group \(i + 1) (this device has \(caps.maxGroups))")
-                continue
-            }
-            // The device refuses members past its own channels.
-            var g = raw
-            g.memberMask &= layoutMask
-            if g.memberMask != raw.memberMask {
-                plan.skip(g.isConfigured ? "Target group \(i + 1): channels this device does not have were dropped"
-                                         : "Target group \(i + 1) (none of its channels exist on this device)")
-            }
-            if g.isConfigured { plan.groups[i] = g }
         }
 
         // Macros
         plan.macros = Array(repeating: CsMacro(), count: caps.maxMacros)
-        for (i, m) in block.decodedMacros.enumerated() where m.isConfigured {
+        for (i, m) in saved.macros.enumerated() where m.isConfigured {
             let name = m.name.isEmpty ? "Macro \(i + 1)" : "Macro \(i + 1) \"\(m.name)\""
             guard i < caps.maxMacros, caps.maxMacroSteps > 0 else {
                 plan.skip(caps.maxMacros == 0 ? "Control surface macros (not supported by this firmware)"
                                                : "\(name) (this device has \(caps.maxMacros) macros)")
                 continue
             }
-            var macro = m
-            if Int(macro.stepCount) > caps.maxMacroSteps {
-                macro.stepCount = UInt8(caps.maxMacroSteps)
+            var macro = CsMacro(name: m.name, stepCount: UInt8(min(m.stepCount, caps.maxMacroSteps)))
+            if m.stepCount > caps.maxMacroSteps {
                 plan.skip("\(name): steps after \(caps.maxMacroSteps) (this device allows \(caps.maxMacroSteps))")
             }
-            for s in 0..<macro.steps.count {
-                guard s < Int(macro.stepCount) else { macro.steps[s] = CsMacroStep(); continue }
-                let step = macro.steps[s]
-                guard step.isConfigured else { continue }
-                let problem = Int(step.noun) == CS_NOUN_MACRO ? "a macro cannot run another macro"
+            for s in 0..<min(Int(macro.stepCount), m.steps.count) where m.steps[s].record.isConfigured {
+                var step = m.steps[s].record
+                var problem = Int(step.noun) == CS_NOUN_MACRO ? "a macro cannot run another macro"
                     : nounProblem(step.noun, step.action)
-                        ?? groupProblem(flags: step.flags, target: step.target, allowed: true)
+                if problem == nil {
+                    let fitted = fit(m.steps[s], noun: step.noun, band: step.index, name: "\(name) step \(s + 1)")
+                    problem = fitted.problem
+                    step.targets = fitted.targets
+                }
                 if let problem {
-                    macro.steps[s] = CsMacroStep()
                     plan.skip("\(name): step \(s + 1) was left empty (\(problem))")
+                } else {
+                    macro.steps[s] = step
                 }
             }
             plan.macros[i] = macro
         }
 
         // Display
-        let pages = block.decodedDisplayPages
-        let hasDisplayContent = pages.contains(where: \.isActive)
-            || block.decodedBindings.contains { Int($0.type) == CS_TYPE_DISPLAY }
+        let hasDisplayContent = saved.displayPages.contains(where: \.record.isActive)
+            || saved.bindings.contains { Int($0.record.type) == CS_TYPE_DISPLAY }
         if caps.displaySupported {
-            if var cfg = block.decodedDisplayConfig {
-                if caps.capsVersion < 11, cfg.flags & (CS_DCFG_LABEL_ALIGN | CS_DCFG_VALUE_ALIGN) != 0 {
-                    cfg.flags &= ~(CS_DCFG_LABEL_ALIGN | CS_DCFG_VALUE_ALIGN)
-                    plan.skip("Display line alignment (not supported by this firmware) was reset")
-                }
-                if caps.capsVersion < 24 { cfg.scrollStep = 0 }
-                plan.displayConfig = cfg
-            }
+            plan.displayConfig = block.decodedDisplayConfig
             plan.displayPages = Array(repeating: CsDisplayPage(), count: caps.displayPages)
-            for (i, raw) in pages.enumerated() where raw.isActive {
+            for (i, raw) in saved.displayPages.enumerated() where raw.record.isActive {
                 guard i < caps.displayPages else {
                     plan.skip("Display page \(i + 1) (this device has \(caps.displayPages) pages)")
                     continue
                 }
-                guard Int(raw.noun) < caps.nouns.count, caps.nouns[Int(raw.noun)].isDisplayable else {
+                var page = raw.record
+                guard Int(page.noun) < caps.nouns.count, caps.nouns[Int(page.noun)].isDisplayable else {
                     plan.skip("Display page \(i + 1) (its value is not available on this device)")
                     continue
                 }
-                if raw.isGrouped, Int(raw.target) >= caps.maxGroups {
-                    plan.skip("Display page \(i + 1) (its target group is not available on this device)")
-                    continue
-                }
-                var page = raw
-                if caps.capsVersion < 13, page.hasBar {
-                    page.flags &= ~CS_DPAGE_BAR
-                    plan.skip("Display level bars (not supported by this firmware) were removed")
-                }
+                let fitted = fit(raw, noun: page.noun, band: page.index, name: "Display page \(i + 1)")
+                if let p = fitted.problem { plan.skip("Display page \(i + 1) (\(p))"); continue }
+                page.targets = fitted.targets
                 plan.displayPages[i] = page
             }
         } else if hasDisplayContent {
@@ -296,8 +289,7 @@ struct CsRestorePlan {
 
     /// Why a whole binding cannot be written here, or nil.
     private static func bindingProblem(_ b: CsBinding, caps: CsRestoreCaps,
-                                       nounProblem: (UInt8, UInt8) -> String?,
-                                       groupProblem: (UInt8, UInt8, Bool) -> String?) -> String? {
+                                       nounProblem: (UInt8, UInt8) -> String?) -> String? {
         let type = Int(b.type)
         guard type < caps.typeCount else { return "its component type is not supported by this firmware" }
         switch type {
@@ -312,8 +304,7 @@ struct CsRestorePlan {
                 return "its action is not supported for that component"
             }
             if let p = nounProblem(b.noun, b.action) { return p }
-            if let p = groupProblem(b.flags, b.target, true) { return p }
-            if Int(b.noun) == CS_NOUN_MACRO, b.flags & CS_FLAG_GROUP == 0, Int(b.target) >= caps.maxMacros {
+            if Int(b.noun) == CS_NOUN_MACRO, Int(b.value) >= caps.maxMacros {
                 return "the macro it runs is not available on this device"
             }
             return nil

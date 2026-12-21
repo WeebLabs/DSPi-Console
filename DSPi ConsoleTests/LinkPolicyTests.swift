@@ -84,6 +84,18 @@ final class LinkPolicyTests: XCTestCase {
         }
     }
 
+    /// Writing a control surface record is config only at its new number, and the
+    /// old numbers fall back to config like any unlisted command.
+    func testControlSurfaceRecordsAreConfig() throws {
+        let policy = try loadPolicy()
+        for cmd in [VC.CS.BINDING, VC.CS.IR_CMD, VC.CS.MACRO_HEADER, VC.CS.MACRO_STEP, VC.CS.DISPLAY_PAGE] {
+            XCTAssertEqual(policy.classify(id: cmd.id, direction: .set), .config, "\(cmd)")
+        }
+        for old: UInt16 in [0x0A20, 0x0A30, 0x0A40, 0x0A50, 0x0A52, 0x0A72] {
+            XCTAssertEqual(policy.classify(id: old, direction: .get), .config, String(old, radix: 16))
+        }
+    }
+
     func testEverydayCommandsMatchTheirRoles() throws {
         let policy = try loadPolicy()
         XCTAssertTrue(policy.isAllowed(role: .viewer, id: VC.MEAS.LEVELS.id, direction: .get))

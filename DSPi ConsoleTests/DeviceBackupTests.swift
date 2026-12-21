@@ -42,7 +42,7 @@ final class DeviceBackupTests: XCTestCase {
         ]
 
         var cs = DeviceBackup.ControlSurfacesBlock()
-        cs.capsVersion = 24
+        cs.capsVersion = Int(CS_CHANNEL_MASK_CAPS)
         var binding = CsBinding()
         binding.type = UInt8(CS_TYPE_BUTTON)
         binding.noun = 1
@@ -62,8 +62,8 @@ final class DeviceBackupTests: XCTestCase {
         return b
     }
 
-    private func caps(version: UInt8 = 24, typeCount: Int = 11, maxBindings: UInt8 = 16,
-                      nounCount: Int = 60, ir: UInt8 = 16, groups: UInt8 = 8, macros: UInt8 = 8,
+    private func caps(version: UInt8 = CS_CHANNEL_MASK_CAPS, typeCount: Int = 11, maxBindings: UInt8 = 16,
+                      nounCount: Int = 60, ir: UInt8 = 16, macros: UInt8 = 8,
                       steps: UInt8 = 8, pages: UInt8 = 16,
                       inputs: Int = 8, outputs: Int = 8) -> CsRestoreCaps {
         var h = CsCapsHeader()
@@ -73,7 +73,6 @@ final class DeviceBackupTests: XCTestCase {
         h.nounCount = UInt8(nounCount)
         h.types = (0..<typeCount).map { _ in CsTypeDesc(actions: 0x0FFF, pinCount: 1, pinClass: 0) }
         h.maxIrCommands = ir
-        h.maxGroups = groups
         h.maxMacros = macros
         h.maxMacroSteps = steps
         var noun = CsNounDesc()
@@ -82,6 +81,13 @@ final class DeviceBackupTests: XCTestCase {
         noun.dflags = CS_NDF_DISPLAY
         return CsRestoreCaps(caps: h, nouns: Array(repeating: noun, count: nounCount), displayMaxPages: pages,
                              inputCount: inputs, outputCount: outputs)
+    }
+
+    /// A block as this build writes one.
+    private func newBlock() -> DeviceBackup.ControlSurfacesBlock {
+        var block = DeviceBackup.ControlSurfacesBlock()
+        block.capsVersion = Int(CS_CHANNEL_MASK_CAPS)
+        return block
     }
 
     private func binding(type: Int, noun: UInt8 = 1, action: Int = CS_ACT_TOGGLE) -> CsBinding {
@@ -108,7 +114,7 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertEqual(back.presets.map(\.slot), [3, 1, 0])
         XCTAssertEqual(back.presets[0].name, "Music")
         XCTAssertEqual(back.presets[0].document.channels.first?.eq.first?.freqHz, 1000)
-        XCTAssertEqual(back.controlSurfaces?.decodedBindings.first?.gpio0, 3)
+        XCTAssertEqual(back.controlSurfaces?.records(nouns: []).bindings.first?.record.gpio0, 3)
         XCTAssertEqual(back.controlSurfaces?.names, ["Mute"])
         XCTAssertEqual(back.controlInterfaces?.decodedUart, UartCtrlConfig())
         XCTAssertEqual(back.wireless?.bluetoothConfig, 0x07)
@@ -204,7 +210,7 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertNil(b.wireless)
         XCTAssertEqual(b.controlSurfaces?.capsVersion, 0)
         // Unparseable records read as cleared, not as a failure.
-        XCTAssertEqual(b.controlSurfaces?.decodedBindings.map(\.isConfigured), [false, false])
+        XCTAssertEqual(b.controlSurfaces?.records(nouns: []).bindings.map(\.record.isConfigured), [false, false])
     }
 
     func testNonBackupJSONIsRejected() {
@@ -260,7 +266,7 @@ final class DeviceBackupTests: XCTestCase {
     // MARK: Control-surface filtering
 
     func testEverythingFitsOnAnEqualDevice() {
-        var block = DeviceBackup.ControlSurfacesBlock()
+        var block = newBlock()
         block.bindings = [binding(type: CS_TYPE_BUTTON), binding(type: CS_TYPE_LED, action: CS_ACT_IND_EQUALS)]
             .map { $0.toData().hexString }
         let plan = CsRestorePlan.make(block, for: caps())
@@ -270,7 +276,7 @@ final class DeviceBackupTests: XCTestCase {
     }
 
     func testSmallerCapsDropWhatDoesNotFit() {
-        var block = DeviceBackup.ControlSurfacesBlock()
+        var block = newBlock()
         var slots = Array(repeating: CsBinding(), count: 16)
         slots[0] = binding(type: CS_TYPE_BUTTON, noun: 50)       // noun past a 40-noun table
         slots[1] = binding(type: CS_TYPE_AUX_OUT, noun: 0, action: 0) // type past 8 types
@@ -284,11 +290,7 @@ final class DeviceBackupTests: XCTestCase {
         ir.action = UInt8(CS_ACT_TOGGLE)
         block.irCommands = Array(repeating: ir.toData().hexString, count: 16)
 
-        var group = CsGroup()
-        group.memberMask = 0b11
-        block.groups = Array(repeating: group.toData().hexString, count: 8)
-
-        let small = caps(version: 6, typeCount: 8, maxBindings: 8, nounCount: 40, ir: 8, groups: 0, macros: 0)
+        let small = caps(typeCount: 8, maxBindings: 8, nounCount: 40, ir: 8, macros: 0)
         let plan = CsRestorePlan.make(block, for: small)
 
         XCTAssertEqual(plan.bindings.count, 8)
@@ -297,89 +299,233 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertTrue(plan.bindings[2].isConfigured)
         XCTAssertEqual(plan.irCommands.count, 8)
         XCTAssertTrue(plan.irCommands.allSatisfy(\.isConfigured))
-        XCTAssertTrue(plan.groups.isEmpty)
         XCTAssertTrue(plan.skipped.contains { $0.contains("slot 1") && $0.contains("function") })
         XCTAssertTrue(plan.skipped.contains { $0.contains("slot 2") && $0.contains("component type") })
         XCTAssertTrue(plan.skipped.contains { $0.contains("slot 13") })
         XCTAssertTrue(plan.skipped.contains { $0.contains("IR remote command 9") })
-        XCTAssertTrue(plan.skipped.contains { $0.contains("target groups") })
     }
 
-    /// A pre-v27 backup holds typed 40-byte groups: inputs and all-channel
-    /// masks carry over, outputs move past the device's inputs.
-    func testLegacyGroupsConvertOnRestore() {
-        func legacy(_ kind: UInt8, _ mask: UInt32, _ name: String) -> String {
-            var d = Data(count: 40)
-            d[0] = kind
-            for i in 0..<4 { d[4 + i] = UInt8((mask >> (8 * UInt32(i))) & 0xFF) }
-            for (i, c) in name.utf8.enumerated() { d[8 + i] = c }
-            return d.hexString
+    // MARK: Backups from before caps 27
+
+    /// One noun per target kind, at the same index as the device's own.
+    private func targetedCaps(inputs: Int = 8, outputs: Int = 8) -> CsRestoreCaps {
+        var c = caps(nounCount: 107, inputs: inputs, outputs: outputs)
+        func set(_ noun: Int, _ kind: UInt8, _ count: Int) {
+            c.nouns[noun].targetKind = kind
+            c.nouns[noun].targetCount = UInt8(count)
         }
-        var block = DeviceBackup.ControlSurfacesBlock()
+        set(CS_NOUN_PREAMP, CS_TARGET_INPUT_CH, inputs)
+        set(CS_NOUN_OUTPUT_GAIN, CS_TARGET_OUTPUT_CH, outputs)
+        set(CS_NOUN_OUTPUT_MUTE, CS_TARGET_OUTPUT_CH, outputs)
+        set(CS_NOUN_LEVEL, CS_TARGET_DSP_CH, inputs + outputs)
+        set(CS_NOUN_FILTER_FREQ, CS_TARGET_DSP_BAND, inputs + outputs)
+        set(CS_NOUN_AUX, CS_TARGET_AUX, 16)
+        return c
+    }
+
+    /// The 40-byte group: kind, three reserved, u32 mask, 32-byte name.
+    private func oldGroup(_ kind: UInt8, _ mask: UInt32, _ name: String = "") -> String {
+        var d = Data(count: 40)
+        d[0] = kind
+        for i in 0..<4 { d[4 + i] = UInt8((mask >> (8 * UInt32(i))) & 0xFF) }
+        for (i, c) in name.utf8.enumerated() { d[8 + i] = c }
+        return d.hexString
+    }
+
+    /// The old binding, byte for byte: event 6, target 7, index 8, bright 9,
+    /// value 10, step 12, range 14 and 16, delays 18 and 20, extras 22.
+    private func oldBinding(type: Int = CS_TYPE_BUTTON, noun: Int, flags: UInt8 = 0, target: UInt8,
+                            index: UInt8 = 0) -> String {
+        Data([UInt8(type), UInt8(noun), 1, flags, 5, 0xFF, 2, target, index, 0,
+              0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0, 0]).hexString
+    }
+
+    private func oldBlock(_ groups: [String] = []) -> DeviceBackup.ControlSurfacesBlock {
+        var block = newBlock()
         block.capsVersion = 26
-        block.groups = [legacy(CS_TARGET_OUTPUT_CH, 0b11, "Fronts"),
-                        legacy(CS_TARGET_INPUT_CH, 0b11, "USB"),
-                        legacy(CS_TARGET_DSP_CH, 0x0101, "Mixed"),
-                        legacy(0, 0b11, "Stale")]
-
-        let rp2040 = CsRestorePlan.make(block, for: caps(version: 27, inputs: 2, outputs: 4))
-        XCTAssertEqual(rp2040.groups[0], CsGroup(memberMask: 0b1100, name: "Fronts"))
-        XCTAssertEqual(rp2040.groups[1], CsGroup(memberMask: 0b11, name: "USB"))
-        XCTAssertEqual(rp2040.groups[2].memberMask, 0x01)   // bit 8 is past the 6 channels
-        XCTAssertTrue(rp2040.skipped.contains { $0.contains("Target group 3") && $0.contains("dropped") })
-        XCTAssertFalse(rp2040.groups[3].isConfigured)
-
-        let rp2350 = CsRestorePlan.make(block, for: caps(version: 27, inputs: 8, outputs: 8))
-        XCTAssertEqual(rp2350.groups[0].memberMask, 0x0300)
-        XCTAssertEqual(rp2350.groups[2], CsGroup(memberMask: 0x0101, name: "Mixed"))
+        block.groups = groups
+        return block
     }
 
-    /// A current backup stores the 36-byte record, restored as-is.
-    func testUntypedGroupsRestoreAsStored() {
-        var block = DeviceBackup.ControlSurfacesBlock()
-        block.capsVersion = 27
-        block.groups = [CsGroup(memberMask: 0x0301, name: "Zone").toData().hexString]
-        let plan = CsRestorePlan.make(block, for: caps(version: 27))
-        XCTAssertEqual(plan.groups.first, CsGroup(memberMask: 0x0301, name: "Zone"))
-        XCTAssertTrue(plan.skipped.isEmpty)
+    func testOldBindingFieldsMoveToTheirNewPlaces() {
+        var block = oldBlock()
+        block.bindings = [oldBinding(noun: CS_NOUN_OUTPUT_GAIN, flags: CS_FLAG_WRAP, target: 3)]
+        let plan = CsRestorePlan.make(block, for: targetedCaps())
+        XCTAssertEqual(plan.skipped, [])
+        XCTAssertEqual(plan.bindings[0], CsBinding(
+            type: UInt8(CS_TYPE_BUTTON), noun: UInt8(CS_NOUN_OUTPUT_GAIN), action: 1, flags: CS_FLAG_WRAP,
+            gpio0: 5, gpio1: 0xFF, targets: 1 << 3, event: 2,
+            value: 0x1211, step: 0x1413, rangeMin: 0x1615, rangeMax: 0x1817, onDelay: 0x1A19, offDelay: 0x1C1B))
     }
 
-    /// Before caps v27 the device wants the typed record, which this build no
-    /// longer writes, so groups are skipped rather than sent in the wrong form.
-    func testGroupsSkippedOnPreV27Firmware() {
-        var block = DeviceBackup.ControlSurfacesBlock()
-        block.groups = [CsGroup(memberMask: 0b11, name: "Pair").toData().hexString]
-        let plan = CsRestorePlan.make(block, for: caps(version: 26))
-        XCTAssertTrue(plan.groups.isEmpty)
-        XCTAssertTrue(plan.skipped.contains { $0.contains("target groups") })
+    /// Every row of the migration table, through a binding.
+    func testOldTargetsConvert() {
+        let groups = [oldGroup(CS_TARGET_OUTPUT_CH, 0b1010, "Subs"), oldGroup(CS_TARGET_INPUT_CH, 0b11, "USB"),
+                      oldGroup(CS_TARGET_DSP_CH, 0x0301, "Mixed"), oldGroup(CS_TARGET_OUTPUT_CH, 0), oldGroup(0, 0)]
+        let g: UInt8 = 0x20
+        let cases: [(String, Int, UInt8, UInt8, UInt8, UInt16?)] = [
+            ("untargeted", CS_NOUN_MASTER_VOLUME, 0, 0, 0, 0),
+            ("single input", CS_NOUN_PREAMP, 0, 7, 0, 1 << 7),
+            ("single output", CS_NOUN_OUTPUT_GAIN, 0, 1, 0, 1 << 1),
+            ("single DSP channel", CS_NOUN_LEVEL, 0, 15, 0, 1 << 15),
+            ("single band", CS_NOUN_FILTER_FREQ, 0, 9, 20, 1 << 9),
+            ("aux slot", CS_NOUN_AUX, 0, 4, 0, 1 << 4),
+            ("output group", CS_NOUN_OUTPUT_GAIN, g, 0, 0, 0b1010),
+            ("input group", CS_NOUN_PREAMP, g, 1, 0, 0b11),
+            ("DSP group", CS_NOUN_LEVEL, g, 2, 0, 0x0301),
+            ("DSP group on a band", CS_NOUN_FILTER_FREQ, g, 2, 3, 0x0301),
+            ("crossover band keeps its outputs", CS_NOUN_FILTER_FREQ, g, 2, 20, 0x0300),
+            ("wrong kind of group", CS_NOUN_OUTPUT_GAIN, g, 1, 0, nil),
+            ("empty group", CS_NOUN_OUTPUT_GAIN, g, 3, 0, nil),
+            ("unset group", CS_NOUN_OUTPUT_GAIN, g, 4, 0, nil),
+            ("missing group", CS_NOUN_OUTPUT_GAIN, g, 7, 0, nil),
+        ]
+        for (label, noun, flags, target, index, expected) in cases {
+            var block = oldBlock(groups)
+            block.bindings = [oldBinding(noun: noun, flags: flags, target: target, index: index)]
+            let plan = CsRestorePlan.make(block, for: targetedCaps())
+            XCTAssertEqual(plan.bindings[0].isConfigured, expected != nil, label)
+            XCTAssertEqual(plan.bindings[0].targets, expected ?? 0, label)
+            XCTAssertEqual(plan.bindings[0].flags & g, 0, label)
+            XCTAssertEqual(plan.skipped.isEmpty, expected != nil && label != "crossover band keeps its outputs",
+                           "\(label): \(plan.skipped)")
+        }
     }
 
-    func testFieldsNewerThanTheCapsAreClearedNotRejected() {
-        var b = binding(type: CS_TYPE_LED, action: CS_ACT_IND_EQUALS)
-        b.onDelay = 20
-        b.offDelay = 5
-        var pwm = binding(type: CS_TYPE_LED_PWM, action: CS_ACT_IND_LEVEL)
-        pwm.baseBright = 128
-        var block = DeviceBackup.ControlSurfacesBlock()
-        block.bindings = [b, pwm].map { $0.toData().hexString }
-        var cfg = CsDisplayCfg()
-        cfg.flags = CS_DCFG_LABEL_ALIGN
-        cfg.scrollStep = 3
-        block.displayConfig = cfg.toData().hexString
-        var page = CsDisplayPage()
-        page.noun = 1
-        page.flags = CS_DPAGE_ACTIVE | CS_DPAGE_BAR
+    /// Containers have noun and target zero, which must not become channel 1.
+    func testOldContainerBindingsKeepNoTargets() {
+        for type in [CS_TYPE_IR, CS_TYPE_DISPLAY, CS_TYPE_AUX_OUT, CS_TYPE_AUX_PWM] {
+            var c = targetedCaps()
+            c.nouns[0].targetKind = CS_TARGET_OUTPUT_CH
+            c.nouns[0].targetCount = 8
+            var block = oldBlock()
+            block.bindings = [Data([UInt8(type), 0, 0, 0, 6, 0xFF, 0, 0, 3, 80, 0, 50, 0, 0, 0, 0, 0, 0, 5, 0, 20, 0, 2, 0]).hexString]
+            let b = CsRestorePlan.make(block, for: c).bindings[0]
+            XCTAssertEqual(Int(b.type), type)
+            XCTAssertEqual(b.targets, 0, "type \(type)")
+            XCTAssertEqual(b.index, 3)
+            XCTAssertEqual(b.baseBright, 80)
+            XCTAssertEqual(b.value, 12800)
+            XCTAssertEqual(b.onDelay, 5)
+            XCTAssertEqual(b.offDelay, 20)
+            XCTAssertEqual(b.extras, type == CS_TYPE_AUX_OUT || type == CS_TYPE_AUX_PWM ? 2 : 0)
+        }
+    }
+
+    func testOldIrCommandsMacrosAndPagesConvert() {
+        var block = oldBlock([oldGroup(CS_TARGET_OUTPUT_CH, 0b11, "Fronts"), oldGroup(CS_TARGET_OUTPUT_CH, 0b100)])
+        let gain = UInt8(CS_NOUN_OUTPUT_GAIN), freq = UInt8(CS_NOUN_FILTER_FREQ)
+        block.irCommands = [Data([gain, 2, 0x20 | CS_FLAG_REPEAT, 0, 0, 1, 7, 0, 0, 1, 0, 0, 0xD, 0xC, 0xB, 0xA]).hexString]
+        var macro = Data("Night".utf8) + Data(count: 132 - 5)
+        macro[32] = 2
+        macro.replaceSubrange(36..<48, with: [gain, 5, 0x20, 0, 0, 0, 1, 0, 2, 0, 150, 0])
+        macro.replaceSubrange(48..<60, with: [freq, 5, 0, 9, 21, 0, 80, 0, 0, 0, 0, 0])
+        block.macros = [macro.hexString]
+        block.displayPages = [Data([gain, 0, 0, 1 | 2 | 8]).hexString,          // named group
+                              Data([gain, 1, 0, 1 | 2]).hexString,              // unnamed group
+                              Data([freq, 9, 4, 1 | 4]).hexString,              // one channel, a band
+                              Data([UInt8(CS_NOUN_MASTER_VOLUME), 0, 0, 1]).hexString]
+
+        let plan = CsRestorePlan.make(block, for: targetedCaps())
+        XCTAssertEqual(plan.skipped, [])
+        XCTAssertEqual(plan.irCommands[0], IrCommand(noun: gain, action: 2, flags: CS_FLAG_REPEAT, targets: 0b11,
+                                                     value: 7, step: 256, proto: 1, code: 0x0A0B_0C0D))
+        XCTAssertEqual(plan.macros[0].name, "Night")
+        XCTAssertEqual(plan.macros[0].steps[0], CsMacroStep(noun: gain, action: 5, targets: 0b11, value: 1, step: 2, preDelay: 150))
+        XCTAssertEqual(plan.macros[0].steps[1], CsMacroStep(noun: freq, action: 5, index: 21, targets: 1 << 9, value: 80))
+        XCTAssertEqual(plan.displayPages[0], CsDisplayPage(noun: gain, targets: 0b11, flags: 1 | 8, label: "Fronts Gain"))
+        XCTAssertEqual(plan.displayPages[1], CsDisplayPage(noun: gain, targets: 0b100, flags: 1))
+        XCTAssertEqual(plan.displayPages[2], CsDisplayPage(noun: freq, index: 4, targets: 1 << 9, flags: 1 | 4))
+        XCTAssertEqual(plan.displayPages[3], CsDisplayPage(noun: UInt8(CS_NOUN_MASTER_VOLUME), flags: 1))
+    }
+
+    /// A long group name still leaves an 18-byte label.
+    func testSeededLabelIsCut() {
+        var block = oldBlock([oldGroup(CS_TARGET_OUTPUT_CH, 0b11, "Living Room Fronts")])
+        block.displayPages = [Data([UInt8(CS_NOUN_OUTPUT_GAIN), 0, 0, 3]).hexString]
+        XCTAssertEqual(CsRestorePlan.make(block, for: targetedCaps()).displayPages[0].label, "Living Room Fronts")
+    }
+
+    /// An RP2350 backup on an RP2040: missing channels go and are reported, and
+    /// DSP channel numbers move because outputs start after two inputs, not eight.
+    func testChannelsTheDeviceLacksAreDroppedAndReported() {
+        var block = oldBlock([oldGroup(CS_TARGET_OUTPUT_CH, 0b1001_0010)])
+        block.bindings = [oldBinding(noun: CS_NOUN_OUTPUT_GAIN, flags: 0x20, target: 0),
+                          oldBinding(noun: CS_NOUN_PREAMP, target: 5),
+                          oldBinding(noun: CS_NOUN_LEVEL, target: 9),
+                          oldBinding(noun: CS_NOUN_LEVEL, target: 3)]
+        let plan = CsRestorePlan.make(block, for: targetedCaps(inputs: 2, outputs: 4), savedInputCount: 8)
+        XCTAssertEqual(plan.bindings[0].targets, 0b10)
+        XCTAssertTrue(plan.skipped.contains { $0.contains("slot 1") && $0.contains("Out 5, Out 8") }, "\(plan.skipped)")
+        XCTAssertFalse(plan.bindings[1].isConfigured)
+        XCTAssertTrue(plan.skipped.contains { $0.contains("slot 2") && $0.contains("In 6") }, "\(plan.skipped)")
+        XCTAssertEqual(plan.bindings[2].targets, 1 << 3, "Out 2 follows the two inputs")
+        XCTAssertFalse(plan.bindings[3].isConfigured)
+        XCTAssertEqual(DeviceBackup.inputCount(platform: "RP2350"), 8)
+        XCTAssertEqual(DeviceBackup.inputCount(platform: "RP2040"), 2)
+        XCTAssertNil(DeviceBackup.inputCount(platform: nil))
+    }
+
+    // MARK: Backups at caps 27
+
+    func testNewRecordsRestoreLosslessly() {
+        var block = newBlock()
+        let gain = UInt8(CS_NOUN_OUTPUT_GAIN)
+        let pot = CsBinding(type: UInt8(CS_TYPE_POT), noun: gain, action: UInt8(CS_ACT_ADJUST), flags: CS_FLAG_MATCH_ABS,
+                            gpio0: 26, gpio1: 0xFF, targets: 0b1011, rangeMin: -5120, rangeMax: 0)
+        let ir = IrCommand(noun: gain, action: UInt8(CS_ACT_INC), flags: CS_FLAG_REPEAT, targets: 0b110, step: 256,
+                           proto: 1, code: 0xE718FF00)
+        var macro = CsMacro(name: "Night", stepCount: 1)
+        macro.steps[0] = CsMacroStep(noun: gain, action: UInt8(CS_ACT_SET), targets: 0xFF, value: -256, preDelay: 9)
+        let page = CsDisplayPage(noun: gain, targets: 0b11, flags: CS_DPAGE_ACTIVE | CS_DPAGE_BAR, label: "Fronts")
+        block.bindings = [pot.toData().hexString]
+        block.irCommands = [ir.toData().hexString]
+        block.macros = [macro.fullData().hexString]
         block.displayPages = [page.toData().hexString]
+        let plan = CsRestorePlan.make(block, for: targetedCaps())
+        XCTAssertEqual(plan.skipped, [])
+        XCTAssertEqual(plan.bindings[0], pot)
+        XCTAssertEqual(plan.irCommands[0], ir)
+        XCTAssertEqual(plan.macros[0], macro)
+        XCTAssertEqual(plan.displayPages[0], page)
+    }
 
-        let plan = CsRestorePlan.make(block, for: caps(version: 7, typeCount: 9))
-        XCTAssertTrue(plan.bindings[0].isConfigured)
-        XCTAssertEqual(plan.bindings[0].onDelay, 0)
-        XCTAssertEqual(plan.bindings[0].offDelay, 0)
-        XCTAssertEqual(plan.bindings[1].baseBright, 0)
-        XCTAssertEqual((plan.displayConfig?.flags ?? 0) & CS_DCFG_LABEL_ALIGN, 0)
-        XCTAssertEqual(plan.displayConfig?.scrollStep, 0)
-        XCTAssertTrue(plan.displayPages[0].isActive)
-        XCTAssertFalse(plan.displayPages[0].hasBar)
+    /// A flag that needs two channels goes when only one of them exists here.
+    func testMultiChannelFlagsClearedWithOneChannelLeft() {
+        var block = newBlock()
+        block.bindings = [CsBinding(type: UInt8(CS_TYPE_POT), noun: UInt8(CS_NOUN_OUTPUT_GAIN), flags: CS_FLAG_MATCH_ABS,
+                                    targets: 0b1000_0001).toData().hexString]
+        let plan = CsRestorePlan.make(block, for: targetedCaps(inputs: 2, outputs: 4))
+        XCTAssertEqual(plan.bindings[0].targets, 1)
+        XCTAssertEqual(plan.bindings[0].flags, 0)
+    }
+
+    func testRecordWithNoChannelsIsSkippedWithAReason() {
+        var block = newBlock()
+        block.bindings = [binding(type: CS_TYPE_BUTTON, noun: UInt8(CS_NOUN_OUTPUT_GAIN)).toData().hexString]
+        let plan = CsRestorePlan.make(block, for: targetedCaps())
+        XCTAssertFalse(plan.bindings[0].isConfigured)
+        XCTAssertTrue(plan.skipped.contains { $0.contains("no channels selected") }, "\(plan.skipped)")
+    }
+
+    /// Caps 27 with a group list is the discarded format: old record layouts
+    /// under the new version number.  It must be refused, never read.
+    func testDiscardedGroupFormatIsRefused() {
+        var block = newBlock()
+        block.groups = Array(repeating: Data(count: 36).hexString, count: 8)
+        block.bindings = [oldBinding(noun: CS_NOUN_OUTPUT_GAIN, target: 3)]
+        XCTAssertFalse(block.isReadable)
+        XCTAssertTrue(block.records(nouns: targetedCaps().nouns).bindings.isEmpty)
+        let plan = CsRestorePlan.make(block, for: targetedCaps())
+        XCTAssertTrue(plan.bindings.isEmpty)
+        XCTAssertFalse(plan.skipped.isEmpty)
+    }
+
+    func testOlderFirmwareGetsNoRecords() {
+        var block = newBlock()
+        block.bindings = [binding(type: CS_TYPE_BUTTON).toData().hexString]
+        let plan = CsRestorePlan.make(block, for: caps(version: 26))
+        XCTAssertTrue(plan.bindings.isEmpty)
         XCTAssertFalse(plan.skipped.isEmpty)
     }
 
@@ -388,7 +534,7 @@ final class DeviceBackupTests: XCTestCase {
         m.name = "Long"
         m.stepCount = 8
         for i in 0..<8 { m.steps[i].noun = 1; m.steps[i].action = UInt8(CS_ACT_TOGGLE); m.steps[i].value = Int16(i) }
-        var block = DeviceBackup.ControlSurfacesBlock()
+        var block = newBlock()
         block.macros = [m.fullData().hexString, m.fullData().hexString]
         let plan = CsRestorePlan.make(block, for: caps(macros: 1, steps: 4))
         XCTAssertEqual(plan.macros.count, 1)
@@ -400,7 +546,7 @@ final class DeviceBackupTests: XCTestCase {
     func testNoDisplaySupportSkipsTheDisplay() {
         var page = CsDisplayPage()
         page.flags = CS_DPAGE_ACTIVE
-        var block = DeviceBackup.ControlSurfacesBlock()
+        var block = newBlock()
         block.bindings = [binding(type: CS_TYPE_DISPLAY, noun: 0, action: 0).toData().hexString]
         block.displayPages = [page.toData().hexString]
         let plan = CsRestorePlan.make(block, for: caps(typeCount: 8))

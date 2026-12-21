@@ -103,12 +103,12 @@ This README is the user guide for Console. It explains every part of the app and
   - [Adding and Managing Controls](#adding-and-managing-controls)
   - [Component Types and Wiring](#component-types-and-wiring)
   - [Choosing What a Control Does](#choosing-what-a-control-does)
+  - [Choosing Channels](#choosing-channels)
   - [Actions and Values](#actions-and-values)
   - [Options and Wiring Sense](#options-and-wiring-sense)
   - [LED Delays and Brightness](#led-delays-and-brightness)
   - [IR Remote](#ir-remote)
   - [Display](#display)
-  - [Channel Groups](#channel-groups)
   - [Macros](#macros)
   - [Auxiliary Outputs](#auxiliary-outputs)
   - [Control Surface Messages](#control-surface-messages)
@@ -805,7 +805,7 @@ Changes you make in Console take effect immediately but are not stored until you
 | Hardware configuration: pins, output types, clocks, input configuration, ADAT, output limiters | The preset **or** the board, depending on the Hardware Configuration mode | Preset save, or the Settings **Save** bar, or **File > Save Output Configuration** |
 | Startup preset, volume and hardware modes, DAC mute | The board | Settings **Save** bar |
 | Control interfaces | The board | **Apply** on each interface |
-| Control surfaces, groups, macros, aux outputs | The board | Settings **Save** bar |
+| Control surfaces, macros, aux outputs | The board | Settings **Save** bar |
 | Graph, spectrum and display preferences | Your Mac | Automatic |
 
 Board-level settings survive a change of preset.
@@ -1321,7 +1321,7 @@ The sidebar groups the pages:
 | **Application** | [About](#about), [Advanced](#advanced), [Networking](#dspi-link) |
 | **Display** | [Graphing](#graphing), [Spectrum Analyser](#spectrum-analyser-settings) |
 | **System** | [Overview](#pin-overview), [Inputs](#inputs), [Outputs](#outputs), [I2S Configuration](#i2s-configuration), [Global Parameters](#global-parameters) |
-| **Control** | [Control Surfaces](#control-surfaces), [Control Interfaces](#control-interfaces), [Channel Groups](#channel-groups), [Macros](#macros), [Auxiliary Outputs](#auxiliary-outputs) |
+| **Control** | [Control Surfaces](#control-surfaces), [Control Interfaces](#control-interfaces), [Macros](#macros), [Auxiliary Outputs](#auxiliary-outputs) |
 
 A page appears only when the connected device supports it. The **Back** and **Forward** arrows in the title bar move through the pages you have visited, like a web browser. Settings reopens on the last page you used.
 
@@ -1518,10 +1518,9 @@ Edits are held until you click **Apply** on that interface. Apply checks the set
 
 Control Surfaces let you wire physical controls to spare GPIO pins on the board and bind each one to a device function. The controls can be buttons, switches, knobs, rotary encoders, LEDs, an IR remote receiver or a small display. For example, you can build a volume knob, a mute button with a status LED, an input selector, or a remote-controlled amplifier trigger. The controls work on their own, without Console running.
 
-Control Surfaces live in the **Control** group of the [Settings](#settings) window, across four pages:
+Control Surfaces live in the **Control** group of the [Settings](#settings) window, across three pages:
 
 - **Control Surfaces** holds your controls, the IR remote and the display.
-- **[Channel Groups](#channel-groups)** holds named sets of channels that one control can drive together.
 - **[Macros](#macros)** holds sequences of changes fired by one press.
 - **[Auxiliary Outputs](#auxiliary-outputs)** holds pins that switch or dim external equipment.
 
@@ -1579,8 +1578,8 @@ A device can have one IR receiver and one display. A single button pin can carry
 Expand a card to set it up. The rows shown depend on the component and the function.
 
 - **Controls** chooses the device function the control drives. The menu is grouped into families, and only functions the component can drive are listed.
-- **Channel**, **Channel or Group**, or **Auxiliary Output** appears for functions that affect a particular channel, [group](#channel-groups) or [auxiliary output](#auxiliary-outputs).
-- **Band** chooses a filter band for filter functions. Bands 1 to 10 are always offered, plus Crossover 1 to 4 on outputs for some functions.
+- **Channels** appears for functions that belong to a channel. One control can affect several (see [Choosing Channels](#choosing-channels)). **Auxiliary Output** appears instead for functions that affect an [auxiliary output](#auxiliary-outputs).
+- **Band** chooses a filter band for filter functions. Bands 1 to 10 are always offered, plus Crossover 1 to 4 for some functions when only outputs are selected.
 - **On Press** (buttons), **Indicates** (LEDs) or **Behavior** (others) chooses the action. See [Actions and Values](#actions-and-values).
 - **Gesture** (buttons only): **Press**, **Long press** (held for half a second) or **Double press** (two taps within 0.35 s).
 - **GPIO** (or **GPIO A** and **GPIO B** for an encoder) chooses the pin. Only free pins are offered; potentiometers are limited to ADC pins.
@@ -1606,6 +1605,18 @@ The functions available on current firmware are:
 | **Display** | Show Page, Browse/Adjust, Allow Editing |
 | **Auxiliary Outputs** | On/off, Level |
 | **Status** (LEDs only) | CPU Load, Channel Clipping, Channel Level, Input Signal Level, S/PDIF Lock, Sample Rate, USB Streaming, ADAT Active, LG Source Present, LG Muted |
+
+### Choosing Channels
+
+One control can drive several channels as a unit. For example, you could mute a zone, trim a stereo pair, or light an LED when any output clips.
+
+Click **Channels** and tick the ones you want. The list stays open while you choose, and shows only the channels the function can affect. **All** and **None** change the whole list, and **Both** beside a row selects or clears that pair. At least one channel is needed to apply.
+
+- Step controls (encoders and buttons) move every channel from its own value, so the balance between them is kept.
+- A knob moves the channels' average unless **Match Channels Exactly** is on (see [Options and Wiring Sense](#options-and-wiring-sense)).
+- Changing the function keeps the channels that still fit, and the card names any it removed.
+
+Remote buttons, macro steps and display pages choose channels in the same way. An auxiliary output is always chosen singly.
 
 ### Actions and Values
 
@@ -1637,8 +1648,8 @@ Switches at the end of a card fine-tune its behaviour. Each appears only where i
 | **Acceleration** | Fast encoder spins take larger steps; slow spins stay fine. |
 | **Wrap Around** | Stepping past the last item of a list returns to the first. |
 | **Repeat While Held** | Holding a button repeats its step after about 0.4 s. |
-| **Match Members Exactly** | For a knob driving a group: sets every member to the same value. When off, the knob moves the group's average and keeps the differences between members. |
-| **Require Every Member** | For an LED watching a group: lights only when every member matches. When off, it lights when any one member does. |
+| **Match Channels Exactly** | For a knob driving several channels: sets them all to the same value. When off, the knob moves their average and keeps the differences between them. |
+| **Require Every Channel** | For an LED watching several channels: lights only when every channel matches. When off, it lights when any one does. |
 | **Active-Low LED** | The LED is wired to 3V3 through a resistor, so the pin goes low to light it. |
 | **Pull-Down Wiring** | For potentiometers and encoders: the common terminal goes to 3V3 instead of GND. |
 | **Active-High Wiring** | For buttons and switches: wired to 3V3 with the internal pull-down, instead of to GND. |
@@ -1699,7 +1710,8 @@ You can add one small I2C screen to show values such as the volume, input or pre
 - **Name Alignment** and **Value Alignment**: **Left**, **Centre** or **Right**.
 
 **DASHBOARD PAGES** (live)
-- Each row is a page showing one value. Choose the value, and a channel or group if it needs one. The eye icon marks the page on screen now.
+- Each row is a page showing one value. Choose the value, and its channels if it needs them. The eye icon marks the page on screen now. A page with several channels shows the value of the first one.
+- **Label** is the title the screen draws, up to 18 characters. Leave it empty for the automatic title shown in grey, such as "Out1-4 Gain". Pages that fill the title line themselves, such as **Bluetooth Now Playing**, have no label.
 - **Large value** (graphic OLEDs) draws the value at double size.
 - **Level bar** draws the value as a bar. It needs a value with a range.
 - **Add Page** adds a page, up to 16. The minus button removes one.
@@ -1709,24 +1721,6 @@ You can add one small I2C screen to show values such as the volume, input or pre
 - Bind one to **Browse/Adjust** to move through pages or adjust the value shown.
 - Bind one to **Allow Editing** to arm editing.
 - An LED can show which page is on screen or whether editing is armed.
-
-### Channel Groups
-
-A group is a named set of channels that one control can drive as a unit. For example, you could mute a zone, trim a stereo pair, or light an LED when any output clips.
-
-![Channel Groups](Images/channel-groups.png)
-
-1. Open **Control > Channel Groups** and click **Add Group**.
-2. Name the group and choose its **Channel Type**: **Inputs**, **Outputs** or **All Channels**. Changing the type clears the members.
-3. Tick the **Members**.
-4. Click **Apply**. A group needs at least one member.
-
-To use a group, choose it in a control's **Channel or Group** menu. Groups also work in macro steps, on remote buttons and on display pages. With a group:
-- Step controls (encoders and buttons) move every member from its own value, so the balance between them is kept.
-- A knob moves the group's average unless **Match Members Exactly** is on (see [Options and Wiring Sense](#options-and-wiring-sense)).
-- For filter functions, only bands every member has are offered.
-
-A group card shows how many controls use it. Emptying a group or changing its type deactivates those controls until it fits again. Groups can't be used with Trigger actions or auxiliary outputs.
 
 ### Macros
 
@@ -1738,7 +1732,7 @@ A macro runs a short sequence of changes from a single press. For example, it co
 2. Click **Add Step** for each change. A macro holds up to 8 steps. For each step, set:
    - **Change**: the function to change.
    - **How**: Set value, Toggle, Increase or Next, Decrease or Previous, or Trigger.
-   - the channel, group or band if needed, and the value (**Set To** or **Step Size**)
+   - the channels and band if needed, and the value (**Set To** or **Step Size**)
    - **Wait Before**: a pause after the previous step, up to 655 seconds.
    Use the arrows to reorder steps and the minus button to remove one.
 3. Click **Apply**, then **Save** in the save bar.
@@ -1783,7 +1777,7 @@ When the device can't apply a change, the card shows one of these messages:
 | This PWM pin conflicts with another dimmable LED or output | Choose another pin for one of them. |
 | Another slot already holds the IR receiver / the display (one per device) | Only one of each is allowed. |
 | Add an IR receiver before learning a remote button | Add and apply the receiver first. |
-| That group is empty, missing, or holds the wrong kind of channel | Fix the group's members or type. |
+| No channels are selected | Choose the channels it should affect, then apply. This can follow a firmware update, when a control used a channel group that was empty. |
 | Invalid macro or step count / A macro step isn't valid | Check the macro's steps. |
 | SDA and SCL must be an even/odd GPIO pair on the same I2C bus | Choose a listed pin pair. |
 | That I2C bus belongs to the I2C control interface | Move the display or the [control interface](#control-interfaces). |

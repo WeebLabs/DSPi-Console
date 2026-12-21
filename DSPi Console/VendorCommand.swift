@@ -44,7 +44,6 @@ enum VendorAddressKind: String, Sendable, CaseIterable {
     /// `(type << 8) | slot`: one Control Surfaces binding slot asked about one type.
     case csSlotType = "CS_SLOT_TYPE"
     case csSub = "CS_SUB"
-    case csGroup = "CS_GROUP"
     case csMacro = "CS_MACRO"
     case csMacroStep = "CS_MACRO_STEP"
     case csPage = "CS_PAGE"

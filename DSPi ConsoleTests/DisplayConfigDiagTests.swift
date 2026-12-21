@@ -46,11 +46,11 @@ final class DisplayConfigDiagTests: XCTestCase {
         for slot in 0..<min(Int(vm.csCaps.maxBindings), CS_MAX_BINDINGS) {
             let b = vm.csBindings[slot]
             guard b.isConfigured else { continue }
-            print("[diag] binding \(slot): type \(b.type) noun \(b.noun) action \(b.action) target \(b.target) gpio \(b.gpio0)/\(b.gpio1) active \(vm.csStatus.isSlotActive(slot))")
+            print("[diag] binding \(slot): type \(b.type) noun \(b.noun) action \(b.action) targets \(b.targets) gpio \(b.gpio0)/\(b.gpio1) active \(vm.csStatus.isSlotActive(slot))")
         }
         for i in 0..<min(Int(pages), CS_MAX_DISPLAY_PAGES) {
             let p = vm.csDisplayPages[i]
-            if p.isActive { print("[diag] page \(i): noun \(p.noun) target \(p.target) flags 0x\(String(p.flags, radix: 16))") }
+            if p.isActive { print("[diag] page \(i): noun \(p.noun) targets \(p.targets) flags 0x\(String(p.flags, radix: 16))") }
         }
         // Read the first few page slots straight off the wire, to tell "the
         // device has no pages" apart from "the app fails to read them".

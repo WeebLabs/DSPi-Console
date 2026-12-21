@@ -1,14 +1,8 @@
 import XCTest
 @testable import DSPi_Console
 
-/// Pure-logic tests for the Control Surfaces wire format, capability format v8
-/// (control_surfaces_spec.md §2 / §8.2).  Verifies `CsBinding` / `IrCommand`
-/// serialization matches the spec's byte-exact hex examples and that every wire
-/// struct round-trips at its current size (24-byte binding, 40-byte caps header,
-/// 12-byte noun descriptor, 41-byte status packet since v6, 16-byte IR command;
-/// v4, v5, v7 and v8 change no size, though v8 does carve the binding's
-/// indicator delays out of its reserved tail).  A wrong byte offset here would
-/// silently misconfigure real hardware, so these guard the encoding.  No device.
+/// Pure-logic tests for the Control Surfaces wire format at caps v27.  A wrong
+/// byte offset here would silently misconfigure real hardware.  No device.
 final class ControlSurfacesWireTests: XCTestCase {
 
     private func hex(_ data: Data) -> String {
@@ -25,8 +19,8 @@ final class ControlSurfacesWireTests: XCTestCase {
             action: UInt8(CS_ACT_STEP),         // 0x01
             flags: CS_FLAG_ACCEL,               // 0x08
             gpio0: 27, gpio1: 28,               // 0x1B 0x1C
-            step: 256)                          // 1.0 dB in 8.8, at offset 12
-        let expected = "04 01 01 08 1b 1c 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00"
+            step: 256)                          // 1.0 dB in 8.8, at offset 14
+        let expected = "04 01 01 08 1b 1c 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00"
         XCTAssertEqual(hex(b.toData()), expected)
         XCTAssertEqual(b.toData().count, 24)
         XCTAssertEqual(csDbToQ8(1.0), 256)
@@ -40,8 +34,8 @@ final class ControlSurfacesWireTests: XCTestCase {
             noun: UInt8(CS_NOUN_LOUDNESS),      // 0x03
             action: UInt8(CS_ACT_IND_EQUALS),   // 0x08
             gpio0: 20, gpio1: CS_GPIO_UNUSED,   // 0x14 0xFF
-            value: 1)                           // lit while loudness == 1, at offset 10
-        let expected = "05 03 08 00 14 ff 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00"
+            value: 1)                           // lit while loudness == 1, at offset 12
+        let expected = "05 03 08 00 14 ff 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00"
         XCTAssertEqual(hex(b.toData()), expected)
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
@@ -59,24 +53,22 @@ final class ControlSurfacesWireTests: XCTestCase {
                             action: UInt8(CS_ACT_INC), flags: CS_FLAG_WRAP,
                             gpio0: 16, gpio1: CS_GPIO_UNUSED, event: CS_EVENT_LONG)
         XCTAssertEqual(hex(bnd.toData()),
-            "01 06 02 04 10 ff 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+            "01 06 02 04 10 ff 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
         // Slot C: double press cycles the input source, wrap.
         let c = CsBinding(type: UInt8(CS_TYPE_BUTTON), noun: UInt8(CS_NOUN_INPUT_SOURCE),
                           action: UInt8(CS_ACT_INC), flags: CS_FLAG_WRAP,
                           gpio0: 16, gpio1: CS_GPIO_UNUSED, event: CS_EVENT_DOUBLE)
         XCTAssertEqual(hex(c.toData()),
-            "01 07 02 04 10 ff 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+            "01 07 02 04 10 ff 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
     }
 
     /// §8.2d: sub-crossover frequency pot on GPIO 26, 40..200 Hz, DSP channel 12,
     /// crossover band 20.  Exercises target + index + Hz (plain-int) range fields.
     func testSubCrossoverPotExampleBytes() {
-        let b = CsBinding(
-            type: UInt8(CS_TYPE_POT), noun: UInt8(CS_NOUN_FILTER_FREQ),
-            action: UInt8(CS_ACT_ADJUST), gpio0: 26, gpio1: CS_GPIO_UNUSED,
-            target: 12, index: 20,
-            rangeMin: 40, rangeMax: 200)        // Hz encodes as a plain integer
-        let expected = "03 14 00 00 1a ff 00 0c 14 00 00 00 00 00 28 00 c8 00 00 00 00 00 00 00"
+        let b = CsBinding(type: UInt8(CS_TYPE_POT), noun: UInt8(CS_NOUN_FILTER_FREQ),
+                          action: UInt8(CS_ACT_ADJUST), gpio0: 26, gpio1: CS_GPIO_UNUSED, targets: 1 << 12,
+                          index: 20, rangeMin: 40, rangeMax: 200)        // Hz encodes as a plain integer
+        let expected = "03 14 00 00 1a ff 00 10 00 14 00 00 00 00 00 00 28 00 c8 00 00 00 00 00"
         XCTAssertEqual(hex(b.toData()), expected)
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
         // Hz value is plain-integer encoded (spec §2.1).
@@ -86,11 +78,9 @@ final class ControlSurfacesWireTests: XCTestCase {
 
     /// §8.2e: PWM meter LED on GPIO 21 following output 1's level (DSP channel 8).
     func testPwmMeterLedExampleBytes() {
-        let b = CsBinding(
-            type: UInt8(CS_TYPE_LED_PWM), noun: UInt8(CS_NOUN_LEVEL),
-            action: UInt8(CS_ACT_IND_LEVEL), gpio0: 21, gpio1: CS_GPIO_UNUSED,
-            target: 8)
-        let expected = "06 1c 0b 00 15 ff 00 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        let b = CsBinding(type: UInt8(CS_TYPE_LED_PWM), noun: UInt8(CS_NOUN_LEVEL),
+                          action: UInt8(CS_ACT_IND_LEVEL), gpio0: 21, gpio1: CS_GPIO_UNUSED, targets: 1 << 8)
+        let expected = "06 1c 0b 00 15 ff 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
         XCTAssertEqual(hex(b.toData()), expected)
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
@@ -101,7 +91,7 @@ final class ControlSurfacesWireTests: XCTestCase {
             type: UInt8(CS_TYPE_BUTTON), noun: UInt8(CS_NOUN_SIGGEN),
             action: UInt8(CS_ACT_MOMENTARY), gpio0: 17, gpio1: CS_GPIO_UNUSED,
             value: 1)
-        let expected = "01 19 09 00 11 ff 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        let expected = "01 19 09 00 11 ff 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00"
         XCTAssertEqual(hex(b.toData()), expected)
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
@@ -356,14 +346,9 @@ final class ControlSurfacesWireTests: XCTestCase {
     /// §8.5: volume-up NEC command, sub-slot 0, INC + repeat, 1 dB step,
     /// code 0xE718FF00.  The IR command is 16 bytes, little-endian.
     func testIrCommandVolumeUpBytes() {
-        let c = IrCommand(
-            noun: UInt8(CS_NOUN_USER_VOLUME),   // 0x00
-            action: UInt8(CS_ACT_INC),          // 0x02
-            flags: CS_FLAG_REPEAT,              // 0x10
-            proto: CS_IR_PROTO_NEC,             // 0x01, at offset 5
-            step: 256,                          // 1.0 dB in 8.8, at offset 8
-            code: 0xE718FF00)                   // LE at offset 12
-        let expected = "00 02 10 00 00 01 00 00 00 01 00 00 00 ff 18 e7"
+        let c = IrCommand(noun: UInt8(CS_NOUN_USER_VOLUME), action: UInt8(CS_ACT_INC), flags: CS_FLAG_REPEAT,
+                          step: 256, proto: CS_IR_PROTO_NEC, code: 0xE718FF00)   // LE at offset 12
+        let expected = "00 02 10 00 00 00 00 00 00 01 01 00 00 ff 18 e7"
         XCTAssertEqual(hex(c.toData()), expected)
         XCTAssertEqual(c.toData().count, 16)
         XCTAssertEqual(IrCommand.fromData(c.toData()), c)
@@ -380,9 +365,8 @@ final class ControlSurfacesWireTests: XCTestCase {
 
     /// A targeted IR command (per-output mute toggle) round-trips its target/code.
     func testIrCommandTargetedRoundTrip() {
-        let c = IrCommand(
-            noun: UInt8(CS_NOUN_OUTPUT_MUTE), action: UInt8(CS_ACT_TOGGLE),
-            target: 3, proto: CS_IR_PROTO_RC5, value: 1, code: 0x0000_1234)
+        let c = IrCommand(noun: UInt8(CS_NOUN_OUTPUT_MUTE), action: UInt8(CS_ACT_TOGGLE), targets: 1 << 3,
+                          value: 1, proto: CS_IR_PROTO_RC5, code: 0x0000_1234)
         XCTAssertEqual(IrCommand.fromData(c.toData()), c)
         XCTAssertEqual(c.toData().count, 16)
     }
@@ -415,12 +399,18 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(CS_MAX_BINDINGS, 16)
         XCTAssertEqual(CS_MAX_IR_COMMANDS, 16)   // 8 before caps v6 (§11.2)
         XCTAssertEqual(CS_TYPE_IR, 7)
-        XCTAssertEqual(CS_CONFIG_VERSION, 2)
-        XCTAssertEqual(CS_IR_CONFIG_VERSION, 2)  // CsIrConfig grew to 16 sub-slots
+        XCTAssertEqual(CS_CONFIG_VERSION, 3)
+        XCTAssertEqual(CS_IR_CONFIG_VERSION, 3)
+        XCTAssertEqual(CS_MACRO_CONFIG_VERSION, 2)
         XCTAssertEqual(CS_STATUS_LEN, 41)
         // Paged commands for the v3 additions (firmware 1.1.7).
         XCTAssertEqual(VC.CS.SLOT_NAME.id, 0x0A21)
-        XCTAssertEqual(VC.CS.IR_CMD.id, 0x0A30)
+        XCTAssertEqual(VC.CS.IR_CMD.id, 0x0A34)
+        XCTAssertEqual(VC.CS.BINDING.id, 0x0A23)
+        XCTAssertEqual(VC.CS.MACRO_HEADER.id, 0x0A51)
+        XCTAssertEqual(VC.CS.MACRO.id, 0x0A53)
+        XCTAssertEqual(VC.CS.MACRO_STEP.id, 0x0A54)
+        XCTAssertEqual(VC.CS.DISPLAY_PAGE.id, 0x0A74)
         XCTAssertEqual(VC.CS.IR_LEARN_STATUS.id, 0x0A31)
         XCTAssertEqual(VC.CS.IR_LEARN_ARM.id, 0x0A32)
         XCTAssertEqual(VC.CS.IR_LEARN_CANCEL.id, 0x0A33)
@@ -531,14 +521,12 @@ final class ControlSurfacesWireTests: XCTestCase {
     /// A per-output delay binding: continuous, ms-unit, OUTPUT_CH-targeted.
     /// Encoder stepping 0.5 ms per detent onto output 2.
     func testOutputDelayEncoderBinding() {
-        let b = CsBinding(
-            type: UInt8(CS_TYPE_ENCODER), noun: UInt8(CS_NOUN_OUTPUT_DELAY),
-            action: UInt8(CS_ACT_STEP), gpio0: 10, gpio1: 11,
-            target: 2,
-            step: csEncodeStep(0.5, unit: CS_UNIT_MS))   // 0.5 ms = 128 in 8.8
+        let b = CsBinding(type: UInt8(CS_TYPE_ENCODER), noun: UInt8(CS_NOUN_OUTPUT_DELAY),
+                          action: UInt8(CS_ACT_STEP), gpio0: 10, gpio1: 11, targets: 1 << 2,
+                          step: csEncodeStep(0.5, unit: CS_UNIT_MS))   // 0.5 ms = 128 in 8.8
         XCTAssertEqual(b.step, 128)
         XCTAssertEqual(hex(b.toData()),
-                       "04 2f 01 00 0a 0b 00 02 00 00 00 00 80 00 00 00 00 00 00 00 00 00 00 00")
+                       "04 2f 01 00 0a 0b 04 00 00 00 00 00 00 00 80 00 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
 
@@ -553,7 +541,7 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(b.rangeMin, 30)
         XCTAssertEqual(b.rangeMax, 300)
         XCTAssertEqual(hex(b.toData()),
-                       "03 2a 00 00 1b ff 00 00 00 00 00 00 00 00 1e 00 2c 01 00 00 00 00 00 00")
+                       "03 2a 00 00 1b ff 00 00 00 00 00 00 00 00 00 00 1e 00 2c 01 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
 
@@ -564,7 +552,7 @@ final class ControlSurfacesWireTests: XCTestCase {
             action: UInt8(CS_ACT_TRIGGER), gpio0: 15, gpio1: CS_GPIO_UNUSED,
             event: CS_EVENT_LONG)
         XCTAssertEqual(hex(b.toData()),
-                       "01 30 07 00 0f ff 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+                       "01 30 07 00 0f ff 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
 
@@ -603,7 +591,7 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(csEncodeValue(40, unit: CS_UNIT_DB), 10240)
         XCTAssertEqual(csEncodeValue(100, unit: CS_UNIT_DB), 25600)
         XCTAssertEqual(hex(b.toData()),
-                       "03 31 00 00 1a ff 00 00 00 00 00 00 00 00 00 3c 00 5a 00 00 00 00 00 00")
+                       "03 31 00 00 1a ff 00 00 00 00 00 00 00 00 00 00 00 3c 00 5a 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
 
@@ -619,7 +607,7 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(csEncodeValue(127, unit: CS_UNIT_PERCENT), 32512)
         XCTAssertEqual(csEncodeValue(128, unit: CS_UNIT_PERCENT), Int16.max)
         XCTAssertEqual(hex(b.toData()),
-                       "04 32 01 00 0c 0d 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 00 00 00")
+                       "04 32 01 00 0c 0d 00 00 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
 
@@ -646,9 +634,8 @@ final class ControlSurfacesWireTests: XCTestCase {
 
     /// §8.2g: an amplifier trigger on GPIO 22.  High the moment any channel of
     /// the active input crosses -50 dB, low only after 10 unbroken minutes
-    /// below it.  The delays sit at offsets 18 and 20, inside the bytes v7
-    /// required to be zero, so a wrong offset here would have the device reject
-    /// the binding (or silently time the wrong edge).
+    /// below it.  The delays sit at offsets 20 and 22; a wrong offset would
+    /// silently time the wrong edge.
     func testAmplifierTriggerExampleBytes() {
         let b = CsBinding(
             type: UInt8(CS_TYPE_LED),                // 0x05
@@ -659,7 +646,7 @@ final class ControlSurfacesWireTests: XCTestCase {
             offDelay: csEncodeDelay(600))            // 600 s = 6000 tenths = 0x1770
         XCTAssertEqual(b.value, -12800)              // -50 dB in 8.8
         XCTAssertEqual(b.offDelay, 6000)
-        let expected = "05 33 0a 00 16 ff 00 00 00 00 00 ce 00 00 00 00 00 00 00 00 70 17 00 00"
+        let expected = "05 33 0a 00 16 ff 00 00 00 00 00 00 00 ce 00 00 00 00 00 00 00 00 70 17"
         XCTAssertEqual(hex(b.toData()), expected)
         XCTAssertEqual(b.toData().count, 24)
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
@@ -673,22 +660,9 @@ final class ControlSurfacesWireTests: XCTestCase {
             action: UInt8(CS_ACT_IND_EQUALS), gpio0: 10, gpio1: CS_GPIO_UNUSED,
             value: 1, onDelay: 1, offDelay: UInt16.max)
         let d = b.toData()
-        XCTAssertEqual(Array(d[18...19]), [0x01, 0x00])
-        XCTAssertEqual(Array(d[20...21]), [0xFF, 0xFF])
-        XCTAssertEqual(Array(d[22...23]), [0x00, 0x00])   // reserved2 tail stays zero
+        XCTAssertEqual(Array(d[20...21]), [0x01, 0x00])
+        XCTAssertEqual(Array(d[22...23]), [0xFF, 0xFF])
         XCTAssertEqual(CsBinding.fromData(d), b)
-    }
-
-    /// A pre-v8 binding (all-zero tail) decodes as "no delay", which is exactly
-    /// v7 behavior, and a delay-free v8 binding is byte-identical to the v7 one.
-    func testPreV8BindingDecodesAsNoDelay() {
-        let v7Bytes = Data([0x05, 0x03, 0x08, 0x00, 0x14, 0xFF, 0, 0, 0, 0,
-                            0x01, 0x00, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0])
-        guard let b = CsBinding.fromData(v7Bytes) else { return XCTFail("parse failed") }
-        XCTAssertEqual(b.onDelay, 0)
-        XCTAssertEqual(b.offDelay, 0)
-        XCTAssertEqual(b.toData(), v7Bytes)
     }
 
     /// Seconds -> 0.1 s units, saturating rather than wrapping at the top of the
@@ -713,7 +687,7 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(CsNounDesc().actions, 0)
     }
 
-    // MARK: - Caps v9: target groups and macros
+    // MARK: - Caps v9: macros
 
     /// v9 appends one noun and renumbers nothing earlier.
     func testV9NounNumbering() {
@@ -721,48 +695,31 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(CS_NOUN_MACRO, 52)
     }
 
-    /// The three group flags occupy the free high bits, leaving every earlier
-    /// flag where it was.  A collision here would silently repurpose an
-    /// existing binding's wiring options.
-    func testV9FlagBits() {
-        XCTAssertEqual(CS_FLAG_GROUP, 0x20)
-        XCTAssertEqual(CS_FLAG_LINK_ABS, 0x40)
-        XCTAssertEqual(CS_FLAG_GROUP_ALL, 0x80)
-        let earlier: [UInt8] = [CS_FLAG_INVERT, CS_FLAG_REVERSE, CS_FLAG_WRAP,
-                                CS_FLAG_ACCEL, CS_FLAG_REPEAT]
-        for f in earlier {
-            XCTAssertEqual(f & (CS_FLAG_GROUP | CS_FLAG_LINK_ABS | CS_FLAG_GROUP_ALL), 0)
+    /// The multi-channel flags take the two high bits; 0x20 is unassigned.
+    func testMultiChannelFlagBits() {
+        XCTAssertEqual(CS_FLAG_MATCH_ABS, 0x40)
+        XCTAssertEqual(CS_FLAG_REQUIRE_ALL, 0x80)
+        let all = [CS_FLAG_INVERT, CS_FLAG_REVERSE, CS_FLAG_WRAP, CS_FLAG_ACCEL, CS_FLAG_REPEAT,
+                   CS_FLAG_MATCH_ABS, CS_FLAG_REQUIRE_ALL].reduce(UInt8(0)) {
+            XCTAssertEqual($0 & $1, 0)
+            return $0 | $1
         }
+        XCTAssertEqual(all, 0xDF)
     }
 
-    /// The v9 caps header keeps its 40 bytes and carves max_groups / max_macros
-    /// / max_macro_steps out of the three bytes after max_ir_commands.
-    func testCapsHeaderV9GroupMacroCounts() {
-        var d = Data([9, 16, 8, 53])   // capsVersion 9, maxBindings, typeCount, nounCount
-        for _ in 0..<8 { d.append(contentsOf: [0xBC, 0x02, 1, CS_PINCLASS_ANY]) }
-        d.append(contentsOf: [16, 8, 8, 8])   // max_ir_commands, groups, macros, steps
-        XCTAssertEqual(d.count, 40)
+    /// Caps v27: three counts follow the type table, 51 bytes with 11 types.
+    func testCapsHeaderV27Tail() {
+        var d = Data([27, 16, 11, 107])
+        for _ in 0..<11 { d.append(contentsOf: [0xBC, 0x02, 1, CS_PINCLASS_ANY]) }
+        d.append(contentsOf: [16, 7, 8])   // max_ir_commands, macros, steps
+        XCTAssertEqual(d.count, 51)
+        XCTAssertEqual(VendorCommandRegistry.info(for: VC.CS.CAPS)?.getLength, .fixed(51))
         guard let caps = CsCapsHeader.fromData(d) else { return XCTFail("caps parse failed") }
-        XCTAssertEqual(caps.capsVersion, 9)
-        XCTAssertEqual(caps.nounCount, 53)
+        XCTAssertEqual(caps.capsVersion, CS_CHANNEL_MASK_CAPS)
+        XCTAssertEqual(caps.nounCount, 107)
         XCTAssertEqual(caps.maxIrCommands, 16)
-        XCTAssertEqual(caps.maxGroups, 8)
-        XCTAssertEqual(caps.maxMacros, 8)
+        XCTAssertEqual(caps.maxMacros, 7)
         XCTAssertEqual(caps.maxMacroSteps, 8)
-    }
-
-    /// A v8 header carries zeros where v9 puts the counts, which must read as
-    /// "no groups, no macros" rather than tripping the parser - that zero is
-    /// the whole reason the app needs no caps-version test for the feature.
-    func testCapsHeaderV8ReadsZeroGroupCounts() {
-        var d = Data([8, 16, 8, 52])
-        for _ in 0..<8 { d.append(contentsOf: [0xBC, 0x02, 1, CS_PINCLASS_ANY]) }
-        d.append(contentsOf: [16, 0, 0, 0])
-        guard let caps = CsCapsHeader.fromData(d) else { return XCTFail("caps parse failed") }
-        XCTAssertEqual(caps.maxIrCommands, 16)
-        XCTAssertEqual(caps.maxGroups, 0)
-        XCTAssertEqual(caps.maxMacros, 0)
-        XCTAssertEqual(caps.maxMacroSteps, 0)
     }
 
     /// A pre-v3 header stops before the tail entirely; every count must read 0
@@ -773,155 +730,19 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(d.count, 32)
         guard let caps = CsCapsHeader.fromData(d) else { return XCTFail("caps parse failed") }
         XCTAssertEqual(caps.maxIrCommands, 0)
-        XCTAssertEqual(caps.maxGroups, 0)
+        XCTAssertEqual(caps.maxMacros, 0)
         XCTAssertEqual(caps.maxMacroSteps, 0)
     }
 
-    /// A 36-byte group (caps v27): 32-bit member mask, then a 32-byte name.
-    func testGroupRoundTrip() {
-        let g = CsGroup(memberMask: 0b1010, name: "Front Pair")
-        let d = g.toData()
-        XCTAssertEqual(d.count, 36)
-        XCTAssertEqual(Array(d[0...3]), [0x0A, 0x00, 0x00, 0x00])   // mask, little-endian
-        XCTAssertEqual(d[4], UInt8(ascii: "F"))
-        XCTAssertEqual(d[14], 0)                                 // NUL terminator
-        XCTAssertEqual(CsGroup.fromData(d), g)
-        XCTAssertEqual(g.members, [1, 3])
-        XCTAssertEqual(g.memberCount, 2)
-        XCTAssertEqual(Int(CS_GROUP_LEN), CsGroup.wireLength)
-    }
-
-    /// The mask is 32 bits wide because the RP2350 DSP channel space runs past
-    /// 16; a 16-bit read would drop the top half of a large group.
-    func testGroupMaskIsThirtyTwoBit() {
-        let g = CsGroup(memberMask: 0x8001_0001, name: "Wide")
-        let d = g.toData()
-        XCTAssertEqual(Array(d[0...3]), [0x01, 0x00, 0x01, 0x80])
-        XCTAssertEqual(CsGroup.fromData(d)?.memberMask, 0x8001_0001)
-        XCTAssertEqual(CsGroup.fromData(d)?.members, [0, 16, 31])
-    }
-
-    /// An empty group slot is the strict all-zero record, like a cleared binding.
-    func testEmptyGroupIsAllZero() {
-        XCTAssertEqual(CsGroup().toData(), Data(count: 36))
-        XCTAssertFalse(CsGroup().isConfigured)
-        // A name with no members is not a group the device stores.
-        XCTAssertFalse(CsGroup(memberMask: 0, name: "Named").isConfigured)
-    }
-
-    // MARK: Old typed group records (caps v9-v26)
-
-    private func legacyGroup(_ kind: UInt8, _ mask: UInt32, _ name: String = "Old") -> Data {
-        var d = Data(count: 40)
-        d[0] = kind
-        for i in 0..<4 { d[4 + i] = UInt8((mask >> (8 * UInt32(i))) & 0xFF) }
-        for (i, c) in name.utf8.enumerated() { d[8 + i] = c }
-        return d
-    }
-
-    func testLegacyGroupConversion() {
-        // RP2350: 8 inputs, so output bit K becomes DSP bit 8 + K.
-        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_OUTPUT_CH, 0b11, "Fronts"), inputCount: 8),
-                       CsGroup(memberMask: 0x0300, name: "Fronts"))
-        // RP2040: 2 inputs.
-        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_OUTPUT_CH, 0b1001), inputCount: 2)?.memberMask,
-                       0b100100)
-        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_INPUT_CH, 0b11), inputCount: 8)?.memberMask, 0b11)
-        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_DSP_CH, 0x0101), inputCount: 8)?.memberMask, 0x0101)
-        // No kind, or a kind no group could have, is an empty slot.
-        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_NONE, 0b11), inputCount: 8), CsGroup())
-        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_DSP_BAND, 0b11), inputCount: 8), CsGroup())
-        XCTAssertEqual(CsGroup.fromLegacyData(legacyGroup(CS_TARGET_INPUT_CH, 0b100), inputCount: 2), CsGroup())
-        XCTAssertNil(CsGroup.fromLegacyData(Data(count: 36), inputCount: 8))
-    }
-
-    func testStoredGroupDecodePicksLayoutByLength() {
-        let old = legacyGroup(CS_TARGET_OUTPUT_CH, 0b1, "Sub")
-        XCTAssertEqual(CsGroup.decodeStored(old, inputCount: 2), CsGroup(memberMask: 0b100, name: "Sub"))
-        let new = CsGroup(memberMask: 0b100, name: "Sub").toData()
-        XCTAssertEqual(CsGroup.decodeStored(new, inputCount: 2), CsGroup(memberMask: 0b100, name: "Sub"))
-    }
-
-    // MARK: Group member resolution per noun
-
-    private let rp2350 = CsGroupResolver(inputCount: 8, outputCount: 8)
-    private let rp2040 = CsGroupResolver(inputCount: 2, outputCount: 4)
-
-    private func noun(_ kind: UInt8, _ count: UInt8) -> CsNounDesc {
-        CsNounDesc(actions: 0x0FFF, targetKind: kind, targetCount: count)
-    }
-
-    /// IN 1 + IN 2 + OUT 1 + OUT 2 on RP2350.
-    private let mixed: UInt32 = 0b11 | (0b11 << 8)
-
-    func testMixedGroupAgainstInputNoun() {
-        let nd = noun(CS_TARGET_INPUT_CH, 8)
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: 0, band: nil), [0, 1])
-        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: 0, band: nil) { "C\($0)" },
-                       "Affects C0, C1. Outputs skipped.")
-    }
-
-    func testMixedGroupAgainstOutputNoun() {
-        let nd = noun(CS_TARGET_OUTPUT_CH, 8)
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: 0, band: nil), [8, 9])
-        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: 0, band: nil) { "C\($0)" },
-                       "Affects C8, C9. Inputs skipped.")
-        // The noun's own target count still limits it.
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: noun(CS_TARGET_OUTPUT_CH, 1), noun: 0, band: nil), [8])
-    }
-
-    func testDspChannelNounTakesEveryMember() {
-        let nd = noun(CS_TARGET_DSP_CH, 16)
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: 0, band: nil), [0, 1, 8, 9])
-        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: 0, band: nil) { "C\($0)" },
-                       "Affects C0, C1, C8, C9.")
-    }
-
-    func testMixedGroupAgainstFilterBandNoun() {
-        let nd = noun(CS_TARGET_DSP_BAND, 16)
-        // A PEQ band fits every member.
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS, band: 3), [0, 1, 8, 9])
-        // A crossover band only fits outputs, and only for frequency and bypass.
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS, band: 20), [8, 9])
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_FREQ, band: 23), [8, 9])
-        XCTAssertEqual(rp2350.applicableMembers(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_FREQ + 1, band: 20), [])
-        XCTAssertEqual(rp2350.affectsText(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS, band: 20) { "C\($0)" },
-                       "Affects C8, C9. Inputs skipped.")
-        // The band menu is the union over members: crossovers stay on offer.
-        XCTAssertEqual(rp2350.bandUnion(mask: mixed, nd: nd, noun: CS_NOUN_FILTER_BYPASS),
-                       Array(0..<10) + [20, 21, 22, 23])
-        // An input-only group never offers them.
-        XCTAssertEqual(rp2350.bandUnion(mask: 0b11, nd: nd, noun: CS_NOUN_FILTER_BYPASS), Array(0..<10))
-    }
-
-    func testNoApplicableMember() {
-        let inputsOnly: UInt32 = 0b11
-        XCTAssertEqual(rp2350.applicableMembers(mask: inputsOnly, nd: noun(CS_TARGET_OUTPUT_CH, 8), noun: 0, band: nil), [])
-        XCTAssertEqual(rp2350.applicableMembers(mask: inputsOnly, nd: noun(CS_TARGET_DSP_BAND, 16),
-                                                noun: CS_NOUN_FILTER_BYPASS, band: 21), [])
-        XCTAssertEqual(rp2350.applicableMembers(mask: inputsOnly, nd: noun(CS_TARGET_AUX, 16), noun: 0, band: nil), [])
-        XCTAssertEqual(rp2350.affectsText(mask: inputsOnly, nd: noun(CS_TARGET_OUTPUT_CH, 8), noun: 0, band: nil) { "C\($0)" },
-                       "No channel in this group fits this control.")
-    }
-
-    func testRp2040CombinedNumbering() {
-        // IN 2 + OUT 1 + OUT 4: bits 1, 2 and 5.
-        let mask: UInt32 = 0b100110
-        XCTAssertEqual(rp2040.applicableMembers(mask: mask, nd: noun(CS_TARGET_INPUT_CH, 2), noun: 0, band: nil), [1])
-        XCTAssertEqual(rp2040.applicableMembers(mask: mask, nd: noun(CS_TARGET_OUTPUT_CH, 4), noun: 0, band: nil), [2, 5])
-    }
-
-    /// A 12-byte macro step, grouped, with a delay before it runs.
+    /// A 12-byte macro step on outputs 1 and 3, with a delay before it runs.
     func testMacroStepRoundTrip() {
         let st = CsMacroStep(noun: UInt8(CS_NOUN_OUTPUT_MUTE), action: UInt8(CS_ACT_SET),
-                             flags: CS_FLAG_GROUP, target: 2, value: 1,
-                             preDelay: csEncodeStepDelay(1.5))
+                             targets: 0b101, value: 1, preDelay: csEncodeStepDelay(1.5))
         let d = st.toData()
         XCTAssertEqual(d.count, 12)
         XCTAssertEqual(st.preDelay, 150)   // 1.5 s in 10 ms units
-        XCTAssertEqual(hex(d), "12 05 20 02 00 00 01 00 00 00 96 00")
+        XCTAssertEqual(hex(d), "12 05 00 00 05 00 01 00 00 00 96 00")
         XCTAssertEqual(CsMacroStep.fromData(d), st)
-        XCTAssertTrue(st.isGrouped)
     }
 
     /// An all-zero step record is the empty step the sequencer skips.
@@ -972,30 +793,26 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(d[32], 0)   // step_count, not overwritten by the name
     }
 
-    /// The 24-byte extended status: limits, sequencer state, and the two
-    /// validity tables at offsets 8 and 16.
+    /// The 12-byte extended status: limits, sequencer state, macro validity at 4.
     func testExtStatusDecode() {
-        var d = Data(count: 24)
-        d[0] = 8; d[1] = 8; d[2] = 8
-        d[3] = 3                    // macro 3 running
-        d[4] = 1                    // on its second step
-        d[8 + 2] = CS_STATUS_INVALID_GROUP
-        d[16 + 5] = CS_STATUS_INVALID_STEP
-        guard let st = CsExtStatusPacket.fromData(d) else { return XCTFail("ext status parse failed") }
-        XCTAssertEqual(st.maxGroups, 8)
-        XCTAssertEqual(st.maxMacroSteps, 8)
+        XCTAssertEqual(VendorCommandRegistry.info(for: VC.CS.EXT_STATUS)?.getLength, .fixed(Int(CS_EXT_STATUS_LEN)))
+        guard let st = CsExtStatusPacket.fromData(Data([8, 7, 3, 1, 0, 0, 0, 0, 0, CS_STATUS_INVALID_STEP, 0, 0])) else {
+            return XCTFail("ext status parse failed")
+        }
+        XCTAssertEqual(st.maxMacros, 8)
+        XCTAssertEqual(st.maxMacroSteps, 7)
         XCTAssertEqual(st.macroRunning, 3)
         XCTAssertEqual(st.macroStep, 1)
         XCTAssertTrue(st.isRunning)
-        XCTAssertEqual(st.groupStatus[2], CS_STATUS_INVALID_GROUP)
-        XCTAssertEqual(st.macroStatus[5], CS_STATUS_INVALID_STEP)
+        XCTAssertEqual(st.macroStatus, [0, 0, 0, 0, 0, CS_STATUS_INVALID_STEP, 0, 0])
+        XCTAssertNil(CsExtStatusPacket.fromData(Data(count: 11)))
     }
 
     /// An idle sequencer reports 0xFF, which is also the MACRO noun's live read
     /// and matches no IND_EQUALS comparand - that is what keeps macro LEDs dark.
     func testExtStatusIdleSentinel() {
-        var d = Data(count: 24)
-        d[3] = CS_MACRO_NONE
+        var d = Data(count: 12)
+        d[2] = CS_MACRO_NONE
         let st = CsExtStatusPacket.fromData(d)
         XCTAssertEqual(st?.macroRunning, 0xFF)
         XCTAssertEqual(st?.isRunning, false)
@@ -1017,28 +834,48 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(csEncodeStepDelay(1), 100)
     }
 
-    /// The four deferred-outcome tags must stay mutually distinguishable: one
+    /// The deferred-outcome tags must stay mutually distinguishable: one
     /// poll of `lastSlot` has to say which kind of SET just landed.
     func testDeferredOutcomeTagsAreDisjoint() {
         let bindingSlots = (0..<CS_MAX_BINDINGS).map { UInt8($0) }
-        let groupTags = (0..<CS_MAX_GROUPS).map { CS_LAST_SLOT_GROUP_FLAG | UInt8($0) }
         let macroTags = (0..<CS_MAX_MACROS).map { CS_LAST_SLOT_MACRO_FLAG | UInt8($0) }
         let irTags = (0..<CS_MAX_IR_COMMANDS).map { CS_LAST_SLOT_IR_FLAG | UInt8($0) }
-        let all = bindingSlots + groupTags + macroTags + irTags + [CS_LAST_SLOT_SAVE]
+        let all = bindingSlots + macroTags + irTags + [CS_LAST_SLOT_SAVE]
         XCTAssertEqual(Set(all).count, all.count, "deferred outcome tags collide")
     }
 
-    /// A grouped binding is byte-identical to an ungrouped one apart from the
-    /// flag bit; `target` changes meaning, not position.
-    func testGroupedBindingBytes() {
+    /// A binding on outputs 2 and 11: both bytes of the mask, low byte first.
+    func testMultiChannelBindingBytes() {
         let b = CsBinding(
             type: UInt8(CS_TYPE_ENCODER), noun: UInt8(CS_NOUN_OUTPUT_GAIN),
-            action: UInt8(CS_ACT_STEP), flags: CS_FLAG_GROUP,
-            gpio0: 14, gpio1: 15, target: 1,          // group 1, not channel 1
+            action: UInt8(CS_ACT_STEP), gpio0: 14, gpio1: 15, targets: 0x0402,
             step: csEncodeStep(1, unit: CS_UNIT_DB))
         XCTAssertEqual(hex(b.toData()),
-                       "04 11 01 20 0e 0f 00 01 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00")
+                       "04 11 01 00 0e 0f 02 04 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
+    }
+
+    /// Every field of every channel record at its own offset, each byte distinct.
+    func testRecordOffsets() {
+        let b = CsBinding(type: 1, noun: 2, action: 3, flags: 4, gpio0: 5, gpio1: 6, targets: 0x0807, event: 9,
+                          index: 10, baseBright: 11, extras: 12, value: 0x0E0D, step: 0x100F, rangeMin: 0x1211,
+                          rangeMax: 0x1413, onDelay: 0x1615, offDelay: 0x1817)
+        XCTAssertEqual(Array(b.toData()), Array(1...24))
+        XCTAssertEqual(CsBinding.fromData(Data(1...24)), b)
+
+        let c = IrCommand(noun: 1, action: 2, flags: 3, index: 4, targets: 0x0605, value: 0x0807, step: 0x0A09,
+                          proto: 11, code: 0x100F_0E0D)
+        XCTAssertEqual(Array(c.toData()), Array(1...11) + [0] + Array(13...16), "byte 11 is reserved")
+        XCTAssertEqual(IrCommand.fromData(c.toData()), c)
+
+        let s = CsMacroStep(noun: 1, action: 2, flags: 3, index: 4, targets: 0x0605, value: 0x0807, step: 0x0A09,
+                            preDelay: 0x0C0B)
+        XCTAssertEqual(Array(s.toData()), Array(1...12))
+        XCTAssertEqual(CsMacroStep.fromData(Data(1...12)), s)
+
+        let p = CsDisplayPage(noun: 1, index: 2, targets: 0x0403, flags: 5, label: "ABCDEFGHIJKLMNOPQR")
+        XCTAssertEqual(Array(p.toData()), Array(1...5) + Array(UInt8(ascii: "A")...UInt8(ascii: "R")) + [0])
+        XCTAssertEqual(CsDisplayPage.fromData(p.toData()), p)
     }
 
     /// The indicator delays are entered as whole minutes and seconds, so the
@@ -1060,7 +897,7 @@ final class ControlSurfacesWireTests: XCTestCase {
         }
     }
 
-    // MARK: - Caps v10: I2C display, IR groups, four new nouns
+    // MARK: - Caps v10: I2C display, four new nouns
 
     /// v10 appends four nouns and one component type, renumbering nothing.
     func testV10Numbering() {
@@ -1072,38 +909,6 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(CS_TYPE_DISPLAY, 8)
     }
 
-    /// The caps header grew 40 -> 44 at v10 because the type table gained a row.
-    /// The tail carrying the IR, group and macro counts therefore moves, and a
-    /// parser that looked at a fixed offset would report the whole of v9 absent.
-    /// This is the check that a v10 header still yields those counts.
-    func testCapsHeaderV10TailMovesWithTypeTable() {
-        var d = Data([10, 16, 9, 57])   // caps 10, 16 bindings, 9 types, 57 nouns
-        for _ in 0..<9 { d.append(contentsOf: [0xBC, 0x02, 1, CS_PINCLASS_ANY]) }
-        d.append(contentsOf: [16, 8, 8, 8])
-        XCTAssertEqual(d.count, 44)
-        guard let caps = CsCapsHeader.fromData(d) else { return XCTFail("caps parse failed") }
-        XCTAssertEqual(caps.capsVersion, 10)
-        XCTAssertEqual(caps.typeCount, 9)
-        XCTAssertEqual(caps.nounCount, 57)
-        XCTAssertEqual(caps.maxIrCommands, 16)
-        XCTAssertEqual(caps.maxGroups, 8)
-        XCTAssertEqual(caps.maxMacros, 8)
-        XCTAssertEqual(caps.maxMacroSteps, 8)
-        XCTAssertEqual(caps.types.count, 9)
-    }
-
-    /// A v9 header (8 types, 40 bytes) must still parse with its tail intact,
-    /// so the same build talks to both firmwares.
-    func testCapsHeaderV9StillParsesBesideV10() {
-        var d = Data([9, 16, 8, 53])
-        for _ in 0..<8 { d.append(contentsOf: [0xBC, 0x02, 1, CS_PINCLASS_ANY]) }
-        d.append(contentsOf: [16, 8, 8, 8])
-        XCTAssertEqual(d.count, 40)
-        guard let caps = CsCapsHeader.fromData(d) else { return XCTFail("caps parse failed") }
-        XCTAssertEqual(caps.maxGroups, 8)
-        XCTAssertEqual(caps.maxMacroSteps, 8)
-    }
-
     /// The display binding is a container: pins, model in `index`, address in
     /// `value`, everything else zero (strict, like the IR receiver).
     func testDisplayBindingBytes() {
@@ -1113,7 +918,7 @@ final class ControlSurfacesWireTests: XCTestCase {
             index: UInt8(CS_DISP_MODEL_SSD1306_128X64),   // 0x06
             value: 0)                                     // model default address
         XCTAssertEqual(hex(b.toData()),
-                       "08 00 00 00 02 03 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+                       "08 00 00 00 02 03 00 00 00 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
 
@@ -1142,17 +947,32 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(CsDisplayCfg.fromData(d, offset: 0), cfg)
     }
 
-    /// 4 bytes; an all-zero record is an empty slot.
+    /// 24 bytes with the label at 5; an all-zero record is an empty slot.
     func testDisplayPageRoundTrip() {
-        let page = CsDisplayPage(noun: UInt8(CS_NOUN_OUTPUT_GAIN), target: 2, index: 0,
-                                 flags: CS_DPAGE_ACTIVE | CS_DPAGE_LARGE)
-        XCTAssertEqual(hex(page.toData()), "11 02 00 05")
+        let page = CsDisplayPage(noun: UInt8(CS_NOUN_OUTPUT_GAIN), targets: 0b100,
+                                 flags: CS_DPAGE_ACTIVE | CS_DPAGE_LARGE, label: "Sub Trim")
+        XCTAssertEqual(hex(page.toData()),
+                       "11 00 04 00 05 53 75 62 20 54 72 69 6d 00 00 00 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsDisplayPage.fromData(page.toData()), page)
         XCTAssertTrue(page.isActive)
         XCTAssertTrue(page.isLarge)
-        XCTAssertFalse(page.isGrouped)
-        XCTAssertEqual(CsDisplayPage().toData(), Data(count: 4))
+        XCTAssertEqual(CsDisplayPage().toData(), Data(count: Int(CS_DISPLAY_PAGE_LEN)))
         XCTAssertFalse(CsDisplayPage().isActive)
+        XCTAssertNil(CsDisplayPage.fromData(Data(count: 4)), "an old 4-byte page is not a page")
+        XCTAssertEqual(VendorCommandRegistry.info(for: VC.CS.DISPLAY_PAGE)?.setMin, Int(CS_DISPLAY_PAGE_LEN))
+    }
+
+    /// A label is cut to 18 bytes between characters, never inside one, and the
+    /// last byte stays NUL.
+    func testDisplayPageLabelTruncation() {
+        let long = CsDisplayPage(flags: CS_DPAGE_ACTIVE, label: String(repeating: "x", count: 30)).toData()
+        XCTAssertEqual(long.count, 24)
+        XCTAssertEqual(long[22], UInt8(ascii: "x"))
+        XCTAssertEqual(long[23], 0)
+        // 17 bytes then a two-byte character: it does not fit, so it goes whole.
+        XCTAssertEqual(csTruncated("abcdefghijklmnopq\u{E9}", bytes: CS_PAGE_LABEL_MAX), "abcdefghijklmnopq")
+        XCTAssertEqual(csTruncated("abcdefghijklmnop\u{E9}z", bytes: CS_PAGE_LABEL_MAX), "abcdefghijklmnop\u{E9}")
+        XCTAssertEqual(csTruncated("", bytes: CS_PAGE_LABEL_MAX), "")
     }
 
     func testDisplayStatusDecode() {
@@ -1170,7 +990,7 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(st.nakCount, 300)
     }
 
-    /// The display's deferred tags must stay clear of the binding, group, macro
+    /// The display's deferred tags must stay clear of the binding, macro
     /// and IR namespaces, or one poll of `lastSlot` would misattribute a result.
     ///
     /// Within the display's own namespace the config and page 0 deliberately
@@ -1183,7 +1003,6 @@ final class ControlSurfacesWireTests: XCTestCase {
         for i in 0..<CS_MAX_DISPLAY_PAGES { display.append(CS_LAST_SLOT_DISPLAY_FLAG | UInt8(i)) }
         var others: [UInt8] = [CS_LAST_SLOT_SAVE]
         for i in 0..<CS_MAX_BINDINGS { others.append(UInt8(i)) }
-        for i in 0..<CS_MAX_GROUPS { others.append(CS_LAST_SLOT_GROUP_FLAG | UInt8(i)) }
         for i in 0..<CS_MAX_MACROS { others.append(CS_LAST_SLOT_MACRO_FLAG | UInt8(i)) }
         for i in 0..<CS_MAX_IR_COMMANDS { others.append(CS_LAST_SLOT_IR_FLAG | UInt8(i)) }
         XCTAssertTrue(Set(display).isDisjoint(with: Set(others)))
@@ -1193,14 +1012,12 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(CS_LAST_SLOT_DISPLAY_FLAG, CS_LAST_SLOT_DISPLAY_FLAG | UInt8(0))
     }
 
-    /// An IR command may address a group at v10.  The record is unchanged - the
-    /// flag bit is the same one bindings use and `target` is reinterpreted.
-    func testGroupedIrCommandBytes() {
+    /// An IR command on outputs 2 and 3; the protocol now follows the values.
+    func testMultiChannelIrCommandBytes() {
         let c = IrCommand(noun: UInt8(CS_NOUN_OUTPUT_GAIN), action: UInt8(CS_ACT_INC),
-                          flags: CS_FLAG_GROUP | CS_FLAG_REPEAT, target: 1,
-                          proto: CS_IR_PROTO_NEC, step: 256, code: 0xE718FF00)
-        XCTAssertEqual(c.toData().count, 16)
-        XCTAssertEqual(hex(c.toData()), "11 02 30 01 00 01 00 00 00 01 00 00 00 ff 18 e7")
+                          flags: CS_FLAG_REPEAT, targets: 0b110, step: 256,
+                          proto: CS_IR_PROTO_NEC, code: 0xE718FF00)
+        XCTAssertEqual(hex(c.toData()), "11 02 10 00 06 00 00 00 00 01 01 00 00 ff 18 e7")
         XCTAssertEqual(IrCommand.fromData(c.toData()), c)
     }
 
@@ -1219,13 +1036,11 @@ final class ControlSurfacesWireTests: XCTestCase {
 
     /// An IR command driving an upmixer mode: INC + WRAP cycles the enum.
     func testUpmixModeIrCommand() {
-        let c = IrCommand(
-            noun: UInt8(CS_NOUN_UPMIX_SURROUND_MODE), action: UInt8(CS_ACT_INC),
-            flags: CS_FLAG_WRAP, proto: CS_IR_PROTO_NEC,
-            step: 1, code: 0xE718FF00)
+        let c = IrCommand(noun: UInt8(CS_NOUN_UPMIX_SURROUND_MODE), action: UInt8(CS_ACT_INC),
+                          flags: CS_FLAG_WRAP, step: 1, proto: CS_IR_PROTO_NEC, code: 0xE718FF00)
         XCTAssertEqual(c.toData().count, 16)
         XCTAssertEqual(hex(c.toData()),
-                       "25 02 04 00 00 01 00 00 01 00 00 00 00 ff 18 e7")
+                       "25 02 04 00 00 00 00 00 01 00 01 00 00 ff 18 e7")
         XCTAssertEqual(IrCommand.fromData(c.toData()), c)
     }
 
@@ -1273,28 +1088,24 @@ final class ControlSurfacesWireTests: XCTestCase {
 
     // MARK: - Caps v12: per-LED brightness ceiling
 
-    /// `base_bright` takes byte 9, the binding's last spare, so the struct is
-    /// still 24 bytes and every field after it stays put.
+    /// `base_bright` is byte 10.
     func testLedBrightnessCeilingByte() {
         let b = CsBinding(type: UInt8(CS_TYPE_LED_PWM), noun: UInt8(CS_NOUN_LEVEL),
-                          action: UInt8(CS_ACT_IND_LEVEL),
-                          gpio0: 11, gpio1: CS_GPIO_UNUSED, target: 1,
+                          action: UInt8(CS_ACT_IND_LEVEL), gpio0: 11, gpio1: CS_GPIO_UNUSED, targets: 1 << 1,
                           baseBright: 40)
         XCTAssertEqual(b.toData().count, 24)
         XCTAssertEqual(hex(b.toData()),
-                       "06 1c 0b 00 0b ff 00 01 00 28 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+                       "06 1c 0b 00 0b ff 02 00 00 00 28 00 00 00 00 00 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(b.toData()), b)
     }
 
-    /// Byte 9 is zero on everything the app builds unless a ceiling is set,
-    /// which is what keeps the same binding acceptable to a pre-v12 device -
-    /// it rejects any non-zero value there outright.
+    /// Byte 10 is zero on everything the app builds unless a ceiling is set.
     func testBindingLeavesBrightnessByteZeroByDefault() {
-        XCTAssertEqual(CsBinding().toData()[9], 0)
+        XCTAssertEqual(CsBinding().toData()[10], 0)
         let led = CsBinding(type: UInt8(CS_TYPE_LED), noun: UInt8(CS_NOUN_USER_MUTE),
                             action: UInt8(CS_ACT_IND_EQUALS),
                             gpio0: 12, gpio1: CS_GPIO_UNUSED, value: 1)
-        XCTAssertEqual(led.toData()[9], 0)
+        XCTAssertEqual(led.toData()[10], 0)
         // Full brightness is expressible either way; both must survive a round
         // trip so a device reporting 100 does not read back as unset.
         for raw: UInt8 in [0, 1, 50, CS_LED_BRIGHT_MAX] {
@@ -1306,17 +1117,16 @@ final class ControlSurfacesWireTests: XCTestCase {
 
     // MARK: - Caps v13: display level bars
 
-    /// The bar is one more bit in the page's flags byte; the record stays 4
-    /// bytes and the flag sits clear of ACTIVE, GROUP and LARGE.
+    /// The bar is one more bit in the page's flags byte, clear of ACTIVE and
+    /// LARGE; 0x02 is unassigned.
     func testDisplayPageBarFlag() {
-        let page = CsDisplayPage(noun: UInt8(CS_NOUN_OUTPUT_GAIN), target: 2, index: 0,
+        let page = CsDisplayPage(noun: UInt8(CS_NOUN_OUTPUT_GAIN), targets: 0b100,
                                  flags: CS_DPAGE_ACTIVE | CS_DPAGE_BAR)
-        XCTAssertEqual(hex(page.toData()), "11 02 00 09")
+        XCTAssertEqual(Array(page.toData().prefix(6)), [0x11, 0, 0x04, 0, 0x09, 0])
         XCTAssertEqual(CsDisplayPage.fromData(page.toData()), page)
         XCTAssertTrue(page.hasBar)
         XCTAssertFalse(page.isLarge)
-        XCTAssertEqual(CS_DPAGE_BAR, 0x08)
-        XCTAssertEqual(CS_DPAGE_ACTIVE | CS_DPAGE_GROUP | CS_DPAGE_LARGE | CS_DPAGE_BAR, 0x0F)
+        XCTAssertEqual(CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR, 0x0D)
         // A bar and a large value are independent: a graphic panel draws both.
         var both = page
         both.flags |= CS_DPAGE_LARGE
@@ -1332,21 +1142,21 @@ final class ControlSurfacesWireTests: XCTestCase {
     // type CS_TYPE_AUX_OUT / CS_TYPE_AUX_PWM that owns its GPIO.
 
     /// The two component types append to the type table, so the caps header
-    /// grows to 52 bytes (11 types) and the tail still has to be found after
+    /// has 11 types and the tail still has to be found after
     /// the table rather than at a fixed offset (§2.3).
-    func testAuxTypeNumberingAndCapsV18Header() {
+    func testAuxTypeNumberingAndCapsHeader() {
         XCTAssertEqual(CS_TYPE_DISPLAY, 8)           // last pre-v18 type, unmoved
         XCTAssertEqual(CS_TYPE_AUX_OUT, 9)
         XCTAssertEqual(CS_TYPE_AUX_PWM, 10)
 
-        var d = Data([18, 16, 11, 70])   // caps 18, 16 bindings, 11 types, 70 nouns
+        var d = Data([27, 16, 11, 70])   // caps 27, 16 bindings, 11 types, 70 nouns
         for _ in 0..<9 { d.append(contentsOf: [0xBC, 0x02, 1, CS_PINCLASS_ANY]) }
         // Both aux descriptors: no actions, one pin of any class.
         for _ in 0..<2 { d.append(contentsOf: [0x00, 0x00, 1, CS_PINCLASS_ANY]) }
-        d.append(contentsOf: [16, 8, 8, 8])
-        XCTAssertEqual(d.count, 52)
+        d.append(contentsOf: [16, 8, 8])
+        XCTAssertEqual(d.count, 51)
         guard let caps = CsCapsHeader.fromData(d) else { return XCTFail("caps parse failed") }
-        XCTAssertEqual(caps.capsVersion, 18)
+        XCTAssertEqual(caps.capsVersion, 27)
         XCTAssertEqual(caps.typeCount, 11)
         XCTAssertEqual(caps.maxIrCommands, 16)
         XCTAssertEqual(caps.maxMacroSteps, 8)
@@ -1356,33 +1166,30 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertGreaterThan(caps.typeCount, UInt8(CS_TYPE_AUX_PWM))
     }
 
-    /// §2.1 / §2.2: an aux slot is an ordinary 24-byte binding whose byte 22,
-    /// formerly reserved, carries the CS_AUX_X_* extras.  Pinned byte-exactly
+    /// §2.1 / §2.2: an aux slot is an ordinary 24-byte binding whose byte 11
+    /// carries the CS_AUX_X_* extras.  Pinned byte-exactly
     /// because a wrong offset would boot an amplifier trigger the wrong way.
     func testAuxSlotBindingLayout() {
-        let relay = CsBinding(type: UInt8(CS_TYPE_AUX_OUT), flags: CS_FLAG_INVERT,
-                              gpio0: 21, gpio1: CS_GPIO_UNUSED,
-                              onDelay: 5, offDelay: 20, extras: CS_AUX_X_BOOT_ON)
+        let relay = CsBinding(type: UInt8(CS_TYPE_AUX_OUT), flags: CS_FLAG_INVERT, gpio0: 21,
+                              gpio1: CS_GPIO_UNUSED, extras: CS_AUX_X_BOOT_ON, onDelay: 5, offDelay: 20)
         XCTAssertEqual(hex(relay.toData()),
-            "09 00 00 01 15 ff 00 00 00 00 00 00 00 00 00 00 00 00 05 00 14 00 01 00")
+            "09 00 00 01 15 ff 00 00 00 00 00 01 00 00 00 00 00 00 00 00 05 00 14 00")
         XCTAssertEqual(CsBinding.fromData(relay.toData()), relay)
 
-        let lamp = CsBinding(type: UInt8(CS_TYPE_AUX_PWM), gpio0: 22, gpio1: CS_GPIO_UNUSED,
-                             baseBright: 80, value: 12800,   // boots at 50 % (8.8)
-                             extras: CS_AUX_X_BOOT_SAVED | CS_AUX_X_LINEAR)
+        let lamp = CsBinding(type: UInt8(CS_TYPE_AUX_PWM), gpio0: 22, gpio1: CS_GPIO_UNUSED, baseBright: 80,
+                             extras: CS_AUX_X_BOOT_SAVED | CS_AUX_X_LINEAR, value: 12800)
         XCTAssertEqual(hex(lamp.toData()),
-            "0a 00 00 00 16 ff 00 00 00 50 00 32 00 00 00 00 00 00 00 00 00 00 06 00")
+            "0a 00 00 00 16 ff 00 00 00 00 50 06 00 32 00 00 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(lamp.toData()), lamp)
-        XCTAssertEqual(lamp.toData()[23], 0, "byte 23 is still reserved")
     }
 
-    /// Every non-aux type must keep byte 22 at zero or the device rejects the
+    /// Every non-aux type must keep byte 11 at zero or the device rejects the
     /// binding, which is what keeps a pre-v18 config valid unchanged (§2.1).
     func testExtrasByteZeroByDefault() {
-        XCTAssertEqual(CsBinding().toData()[22], 0)
+        XCTAssertEqual(CsBinding().toData()[11], 0)
         let button = CsBinding(type: UInt8(CS_TYPE_BUTTON), noun: UInt8(CS_NOUN_USER_MUTE),
                                action: UInt8(CS_ACT_TOGGLE), gpio0: 16, gpio1: CS_GPIO_UNUSED)
-        XCTAssertEqual(button.toData()[22], 0)
+        XCTAssertEqual(button.toData()[11], 0)
     }
 
     /// §2.2: the three extras bits and their mask, and the 8.8 level ceiling.
@@ -1413,10 +1220,10 @@ final class ControlSurfacesWireTests: XCTestCase {
     /// slot holding the aux output, not an aux index.
     func testAuxWiringExampleBytes() {
         let button = CsBinding(type: UInt8(CS_TYPE_BUTTON), noun: UInt8(CS_NOUN_AUX),
-                               action: UInt8(CS_ACT_TOGGLE), gpio0: 16, gpio1: CS_GPIO_UNUSED,
-                               event: CS_EVENT_PRESS, target: 1)
+                               action: UInt8(CS_ACT_TOGGLE), gpio0: 16, gpio1: CS_GPIO_UNUSED, targets: 1 << 1,
+                               event: CS_EVENT_PRESS)
         XCTAssertEqual(hex(button.toData()),
-            "01 44 04 00 10 ff 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+            "01 44 04 00 10 ff 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(button.toData()), button)
 
         let relay = CsBinding(type: UInt8(CS_TYPE_AUX_OUT), flags: CS_FLAG_INVERT,
@@ -1430,21 +1237,13 @@ final class ControlSurfacesWireTests: XCTestCase {
     /// level is 8.8 end to end in v18, so a fractional step is legal too.
     func testAuxLevelEncoderStep() {
         let encoder = CsBinding(type: UInt8(CS_TYPE_ENCODER), noun: UInt8(CS_NOUN_AUX_LEVEL),
-                                action: UInt8(CS_ACT_STEP), gpio0: 18, gpio1: 19,
-                                target: 3, step: csEncodeStep(5, unit: CS_UNIT_PERCENT))
+                                action: UInt8(CS_ACT_STEP), gpio0: 18, gpio1: 19, targets: 1 << 3,
+                                step: csEncodeStep(5, unit: CS_UNIT_PERCENT))
         XCTAssertEqual(encoder.step, 1280)
         XCTAssertEqual(hex(encoder.toData()),
-            "04 45 01 00 12 13 00 03 00 00 00 00 00 05 00 00 00 00 00 00 00 00 00 00")
+            "04 45 01 00 12 13 08 00 00 00 00 00 00 00 00 05 00 00 00 00 00 00 00 00")
         XCTAssertEqual(CsBinding.fromData(encoder.toData()), encoder)
         XCTAssertEqual(csEncodeStep(0.5, unit: CS_UNIT_PERCENT), 128)
-    }
-
-    /// §1.4: aux nouns take no group.  No group can carry the aux target kind -
-    /// the group editor deals only in channel spaces - so a grouped aux binding
-    /// cannot be built by accident.
-    func testAuxTakesNoGroup() {
-        let kinds = [CS_TARGET_INPUT_CH, CS_TARGET_OUTPUT_CH, CS_TARGET_DSP_CH]
-        XCTAssertFalse(kinds.contains(CS_TARGET_AUX))
     }
 
     /// §5: the notification is 9 bytes carrying the slot, both values (the

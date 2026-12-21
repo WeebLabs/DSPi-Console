@@ -178,15 +178,16 @@ struct DeviceBackup: Codable {
 
     // MARK: Control surfaces
 
-    /// Wire records as hex, indexed by slot.  Struct sizes are stable across
-    /// caps versions (newer fields were carved from reserved bytes), except
-    /// groups, which shrank from 40 to 36 bytes at caps v27.
+    /// Wire records as hex, indexed by slot.  `capsVersion` decides their layout,
+    /// so read them only through `records(nouns:)`.
     struct ControlSurfacesBlock: Codable {
         var capsVersion: Int = 0
         var bindings: [String] = []
         var names: [String] = []
         var irCommands: [String] = []
-        var groups: [String] = []
+        /// Only in files from before CS_CHANNEL_MASK_CAPS, whose records point at
+        /// these.  Kept as read, and never written into a new backup.
+        var groups: [String]?
         var macros: [String] = []
         var displayConfig: String?
         var displayPages: [String] = []
@@ -199,23 +200,13 @@ struct DeviceBackup: Codable {
             bindings = c.lenient(.bindings, [])
             names = c.lenient(.names, [])
             irCommands = c.lenient(.irCommands, [])
-            groups = c.lenient(.groups, [])
+            groups = c.lenient(.groups, nil)
             macros = c.lenient(.macros, [])
             displayConfig = c.lenient(.displayConfig, nil)
             displayPages = c.lenient(.displayPages, [])
         }
 
-        // Decoded views.  A record that does not parse reads as empty.
-        var decodedBindings: [CsBinding] { bindings.map { Data(hex: $0).flatMap(CsBinding.fromData) ?? CsBinding() } }
-        var decodedIrCommands: [IrCommand] { irCommands.map { Data(hex: $0).flatMap(IrCommand.fromData) ?? IrCommand() } }
-        /// Backups before caps v27 hold typed 40-byte groups; `inputCount` is the
-        /// target device's, which an old output-only mask is shifted past.
-        func decodedGroups(inputCount: Int) -> [CsGroup] {
-            groups.map { Data(hex: $0).flatMap { CsGroup.decodeStored($0, inputCount: inputCount) } ?? CsGroup() }
-        }
-        var decodedMacros: [CsMacro] { macros.map { Data(hex: $0).flatMap(CsMacro.fromData) ?? CsMacro() } }
         var decodedDisplayConfig: CsDisplayCfg? { displayConfig.flatMap { Data(hex: $0) }.flatMap { CsDisplayCfg.fromData($0) } }
-        var decodedDisplayPages: [CsDisplayPage] { displayPages.map { Data(hex: $0).flatMap(CsDisplayPage.fromData) ?? CsDisplayPage() } }
     }
 
     struct ControlInterfacesBlock: Codable {
@@ -267,6 +258,14 @@ struct DeviceBackup: Codable {
             if let sources, !sources.isEmpty { return sources }
             return bluetoothConfig.map { [SourceSettings(source: WirelessSources.bluetooth, settings: $0)] } ?? []
         }
+    }
+}
+
+extension DeviceBackup {
+    /// Matrix inputs of a platform named in a backup, or nil when it names none.
+    static func inputCount(platform: String?) -> Int? {
+        guard let platform, !platform.isEmpty else { return nil }
+        return platform == "RP2040" ? BASE_MATRIX_INPUTS : MAX_MATRIX_INPUTS
     }
 }
 

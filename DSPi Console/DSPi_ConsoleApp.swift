@@ -370,7 +370,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     case general, softwareUpdate, graphing, spectrum, advanced, networking
     case overview
     case globalParams, outputAssignment, i2sConfig, spdifInput, controlInterfaces, wireless, controlSurfaces
-    case channelGroups, macros, auxOutputs
+    case macros, auxOutputs
 
     var id: Self { self }
 
@@ -390,7 +390,6 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .controlInterfaces: return "Control Interfaces"
         case .wireless:         return "Wireless"
         case .controlSurfaces:  return "Control Surfaces"
-        case .channelGroups:    return "Channel Groups"
         case .macros:           return "Macros"
         case .auxOutputs:       return "Auxiliary Outputs"
         }
@@ -412,7 +411,6 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .controlInterfaces: return "cpu"
         case .wireless:         return "wifi"
         case .controlSurfaces:  return "dial.medium"
-        case .channelGroups:    return "rectangle.3.group"
         case .macros:           return "list.number"
         case .auxOutputs:       return "power"
         }
@@ -447,7 +445,6 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .controlSurfaces:  return Color(red: 0.514, green: 0.329, blue: 0.627)  // #8354a0
         case .controlInterfaces: return Color(red: 0.561, green: 0.376, blue: 0.678) // #8f60ad
         case .wireless:         return Color(red: 0.494, green: 0.384, blue: 0.659)  // #7e62a8
-        case .channelGroups:    return Color(red: 0.424, green: 0.392, blue: 0.718)  // #6c64b7
         case .macros:           return Color(red: 0.620, green: 0.322, blue: 0.553)  // #9e528d
         case .auxOutputs:       return Color(red: 0.478, green: 0.353, blue: 0.675)  // #7a5aac
         }
@@ -466,9 +463,8 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         // Shown while disconnected too (the page carries its own placeholder);
         // hidden only when a connected device lacks the feature.
         case .controlSurfaces:   return vm.controlSurfacesSupported || !vm.isDeviceConnected
-        // Groups and macros arrived with caps v9; the counts come from the caps
-        // header, so a pre-v9 device reports zero and the pages stay hidden.
-        case .channelGroups:     return vm.csGroupsSupported
+        // The count comes from the caps header; a device without macros reports
+        // zero and the page stays hidden.
         case .macros:            return vm.csMacrosSupported
         // Auxiliary outputs are the caps v18 component types; a device without
         // them in its type table has nothing for this page to add.
@@ -485,11 +481,9 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         // page below it has claimed.
         ("System",      [.overview, .spdifInput, .outputAssignment, .i2sConfig, .globalParams]),
         // Everything the user drives the device *with*: the panel they wire, the
-        // bus an external MCU talks over, and the two shared resources both of
-        // those reference.  Groups and macros are referenced by many controls
-        // rather than owned by one, which is why they are peers here and not
-        // nested inside the Control Surfaces page.
-        ("Control",     [.controlSurfaces, .controlInterfaces, .wireless, .channelGroups, .macros, .auxOutputs]),
+        // bus an external MCU talks over, and macros, which many controls can
+        // reference and no one control owns.
+        ("Control",     [.controlSurfaces, .controlInterfaces, .wireless, .macros, .auxOutputs]),
     ]
 }
 
@@ -752,8 +746,6 @@ struct SettingsView: View {
         case .wireless:         WirelessSettingsTab()
         case .controlSurfaces:  ControlSurfacesSettingsTab(section: .controls)
                                     .onboardingHint("control-surfaces")
-        case .channelGroups:    ControlSurfacesSettingsTab(section: .groups)
-                                    .onboardingHint("channel-groups")
         case .macros:           ControlSurfacesSettingsTab(section: .macros)
                                     .onboardingHint("macros")
         case .auxOutputs:       ControlSurfacesSettingsTab(section: .aux)
@@ -3140,22 +3132,25 @@ struct ControlSurfacesSettingsTab: View {
     // one opens for editing (mirrors the component cards' `expandedSlots`).
     @State private var expandedSubs: Set<Int> = []
 
-    // Target groups and macros (caps v9), device-global like the bindings and
-    // covered by the same Apply / Save / Revert.  Both mirror their vm tables
-    // for local editing, exactly as `drafts` and `irDrafts` do.  A macro's name
-    // lives inside its draft rather than in a separate buffer: unlike a slot
-    // name (which persists immediately) it is part of the macro's own record.
-    @State private var groupDrafts: [CsGroup] = Array(repeating: CsGroup(), count: CS_MAX_GROUPS)
+    // Macros (caps v9), device-global like the bindings and covered by the same
+    // Apply / Save / Revert.  They mirror their vm table for local editing,
+    // exactly as `drafts` and `irDrafts` do.  A macro's name lives inside its
+    // draft rather than in a separate buffer: it is part of the macro's record.
     @State private var macroDrafts: [CsMacro] = Array(repeating: CsMacro(), count: CS_MAX_MACROS)
-    @State private var expandedGroups: Set<Int> = []
-    /// Slots added in the editor and not yet applied, so a card with no
-    /// members and no name stays on screen while it is being filled in.
-    @State private var stagedGroups: Set<Int> = []
     @State private var expandedMacros: Set<Int> = []
-    @State private var applyingGroup: Int? = nil
     @State private var applyingMacro: Int? = nil
-    @State private var groupMessages: [Int: (message: String, isError: Bool)] = [:]
     @State private var macroMessages: [Int: (message: String, isError: Bool)] = [:]
+
+    /// One editor row that selects channels, as the key for what it dropped.
+    private enum ChannelRow: Hashable {
+        case slot(Int), ir(Int), step(macro: Int, step: Int), page(Int)
+    }
+    /// What changing a function last dropped from a row's channels, shown under
+    /// its picker until the selection is edited or applied.
+    @State private var droppedChannels: [ChannelRow: String] = [:]
+    /// Display pages that cannot be sent yet because no channel is selected.
+    /// Pages otherwise apply as they are edited, with no draft.
+    @State private var pageDrafts: [Int: CsDisplayPage] = [:]
 
     // User-given names, shown in the card header so collapsed cards are
     // tellable apart.  Names are device-persistent (spec §3.4), read into
@@ -3174,13 +3169,13 @@ struct ControlSurfacesSettingsTab: View {
     @ObservedObject private var coordinator = SettingsSaveCoordinator.shared
 
     /// Which of the three Control pages this instance renders.  One struct, like
-    /// `HardwareSettingsTab`: the group and macro editors lean on the same
+    /// `HardwareSettingsTab`: the macro editor leans on the same
     /// caps-driven noun / action / target / operand pickers the binding editor
     /// uses, and splitting them into separate views would mean duplicating that
     /// machinery or hoisting it somewhere artificial.  Separate pages also give
     /// each list a sidebar of its own, so the three card lists stop being
     /// siblings in one flattened Form.
-    enum Page { case controls, groups, macros, aux }
+    enum Page { case controls, macros, aux }
     var section: Page = .controls
 
     /// Number of binding slots the device exposes (falls back to the wire max).
@@ -3189,7 +3184,7 @@ struct ControlSurfacesSettingsTab: View {
         return n > 0 ? min(n, CS_MAX_BINDINGS) : CS_MAX_BINDINGS
     }
 
-    /// Shared placeholder for the group and macro pages while the device has
+    /// Shared placeholder for the other pages while the device has
     /// not served its capability tables yet.
     @ViewBuilder
     private var awaitingCapsSection: some View {
@@ -3206,21 +3201,6 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    /// The Channel Groups page.
-    @ViewBuilder
-    private var groupsPage: some View {
-        if vm.csCaps.types.isEmpty {
-            awaitingCapsSection
-        } else {
-            groupsSection
-            Section {
-                Text("A group is a named set of channels one control can drive as a unit: mute a zone, trim a stereo pair, light an LED when any member clips. Turn on \"Address a Group\" in a control, or in a macro step, to use one.\n\nRelative moves (an encoder, a button) step every member from its own value, so the balance between them survives. A knob moves the group's average and keeps those offsets unless \"Match Members Exactly\" is on.\n\nGroups are stored on the device alongside the controls and share their Save and Revert.")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-        }
-    }
-
     /// The Macros page.
     @ViewBuilder
     private var macrosPage: some View {
@@ -3229,7 +3209,7 @@ struct ControlSurfacesSettingsTab: View {
         } else {
             macrosSection
             Section {
-                Text("A macro runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Bind a button, switch, or remote key to \"Macro\" to fire one.\n\nEach step can wait before it runs, and can address a channel group. One macro runs at a time - firing another cancels the first at its current step.\n\nMacros are stored on the device alongside the controls and share their Save and Revert.")
+                Text("A macro runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Bind a button, switch, or remote key to \"Macro\" to fire one.\n\nEach step can wait before it runs, and can change several channels at once. One macro runs at a time - firing another cancels the first at its current step.\n\nMacros are stored on the device alongside the controls and share their Save and Revert.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -3240,7 +3220,6 @@ struct ControlSurfacesSettingsTab: View {
         Form {
             switch section {
             case .controls: controlsPage
-            case .groups:   groupsPage
             case .macros:   macrosPage
             case .aux:      auxPage
             }
@@ -3255,7 +3234,7 @@ struct ControlSurfacesSettingsTab: View {
             seedDrafts()
             // One page owns the load.  All three render from the same vm tables
             // and all three seed drafts, but re-reading caps, 53 noun
-            // descriptors, 16 bindings, 16 names, 16 IR commands, 8 groups and
+            // descriptors, 16 bindings, 16 names, 16 IR commands and
             // 8 macros on every hop between sidebar pages would be pure cost.
             if section == .controls {
                 DispatchQueue.global(qos: .userInitiated).async { vm.fetchControlSurfaces() }
@@ -3267,6 +3246,8 @@ struct ControlSurfacesSettingsTab: View {
             seedDrafts()
             nameEdits.removeAll()
             slotMessages.removeAll()
+            droppedChannels.removeAll()
+            pageDrafts.removeAll()
         }
         // Re-seed a slot when its live binding changes and the user has no
         // pending edits for it, so an external change never strands a draft.
@@ -3292,13 +3273,8 @@ struct ControlSurfacesSettingsTab: View {
                 }
             }
         }
-        // Re-seed group and macro drafts the same way: follow the device unless
-        // this slot has an edit staged against it.
-        .onReceive(vm.$csGroups) { newGroups in
-            for g in 0..<min(groupDrafts.count, newGroups.count) {
-                if applyingGroup != g && groupDrafts[g] == vm.csGroups[g] { groupDrafts[g] = newGroups[g] }
-            }
-        }
+        // Re-seed macro drafts the same way: follow the device unless this slot
+        // has an edit staged against it.
         .onReceive(vm.$csMacros) { newMacros in
             for m in 0..<min(macroDrafts.count, newMacros.count) {
                 if applyingMacro != m && macroDrafts[m] == vm.csMacros[m] { macroDrafts[m] = newMacros[m] }
@@ -3312,9 +3288,10 @@ struct ControlSurfacesSettingsTab: View {
             seedDrafts()
             slotMessages = [:]
             subMessages = [:]
-            groupMessages = [:]
             macroMessages = [:]
             nameEdits = [:]
+            droppedChannels = [:]
+            pageDrafts = [:]
             // Drop the learn without a device round-trip - the arm belonged to
             // the device we just left.
             endLearn()
@@ -3409,10 +3386,6 @@ struct ControlSurfacesSettingsTab: View {
             seededIr[sub] = vm.csIrCommands[sub]
         }
         irDrafts = seededIr
-        var seededGroups = Array(repeating: CsGroup(), count: CS_MAX_GROUPS)
-        for g in 0..<min(CS_MAX_GROUPS, vm.csGroups.count) { seededGroups[g] = vm.csGroups[g] }
-        groupDrafts = seededGroups
-        stagedGroups = []
         var seededMacros = Array(repeating: CsMacro(), count: CS_MAX_MACROS)
         for m in 0..<min(CS_MAX_MACROS, vm.csMacros.count) { seededMacros[m] = vm.csMacros[m] }
         macroDrafts = seededMacros
@@ -3514,13 +3487,12 @@ struct ControlSurfacesSettingsTab: View {
 
     // MARK: Add / remove
 
-    /// Identity for one card in the three card lists on this page (controls,
-    /// groups, macros).  They are sibling `ForEach`es whose data are all slot
+    /// Identity for one card in the card lists on this page (controls, macros,
+    /// aux outputs).  They are sibling `ForEach`es whose data are all slot
     /// indices, and `.formStyle(.grouped)` flattens every `Section` they emit
-    /// into one list: with a bare `id: \.self` control 0, group 0 and macro 0
-    /// all present identity 0, and the list happily matches a macro card to a
-    /// group card's row - which is what puts a newly added macro inside the
-    /// groups. Prefixing the kind keeps the three namespaces apart.
+    /// into one list: with a bare `id: \.self` control 0 and macro 0 present one
+    /// identity and the list mixes their rows. Prefixing the kind keeps the
+    /// namespaces apart.
     private struct CsCardID: Identifiable, Hashable {
         let kind: String
         let index: Int
@@ -3644,7 +3616,7 @@ struct ControlSurfacesSettingsTab: View {
     private func controlsDrivingAux(_ slot: Int) -> [Int] {
         (0..<slotCount).filter {
             let b = drafts[$0]
-            guard b.isConfigured, Int(b.target) == slot, b.flags & CS_FLAG_GROUP == 0 else { return false }
+            guard b.isConfigured, csTargetList(b.targets).contains(slot) else { return false }
             return Int(b.noun) == CS_NOUN_AUX || Int(b.noun) == CS_NOUN_AUX_LEVEL
         }
     }
@@ -3653,7 +3625,7 @@ struct ControlSurfacesSettingsTab: View {
         guard vm.csIrSupported else { return 0 }
         return (0..<min(Int(vm.csCaps.maxIrCommands), CS_MAX_IR_COMMANDS)).filter {
             let c = vm.csIrCommands[$0]
-            guard c.isConfigured, Int(c.target) == slot, c.flags & CS_FLAG_GROUP == 0 else { return false }
+            guard c.isConfigured, csTargetList(c.targets).contains(slot) else { return false }
             return Int(c.noun) == CS_NOUN_AUX || Int(c.noun) == CS_NOUN_AUX_LEVEL
         }.count
     }
@@ -3661,7 +3633,7 @@ struct ControlSurfacesSettingsTab: View {
     private func macrosDrivingAux(_ slot: Int) -> [Int] {
         (0..<vm.csMacroCount).filter { m in
             vm.csMacros[m].steps.contains { st in
-                st.isConfigured && !st.isGrouped && Int(st.target) == slot
+                st.isConfigured && csTargetList(st.targets).contains(slot)
                     && (Int(st.noun) == CS_NOUN_AUX || Int(st.noun) == CS_NOUN_AUX_LEVEL)
             }
         }
@@ -3919,310 +3891,135 @@ struct ControlSurfacesSettingsTab: View {
         return "Also driven by " + parts.joined(separator: " and ") + "."
     }
 
-    /// Targets a picker may offer for `nd`.  Channel kinds are 0..<targetCount;
-    /// the aux kind is the binding slots holding an aux output on the device (a
-    /// dimmable one for the level noun), which is what the firmware accepts.
-    private func targetChoices(_ nd: CsNounDesc, noun: Int) -> [Int] {
-        guard nd.targetKind == CS_TARGET_AUX else { return Array(0..<Int(nd.targetCount)) }
-        return (0..<min(Int(nd.targetCount), slotCount)).filter { s in
+    // MARK: Channels a record acts on
+
+    /// Aux slots a picker may offer: the binding slots holding an aux output on
+    /// the device (a dimmable one for the level noun), as the firmware requires.
+    private func auxChoices(noun: Int) -> [Int] {
+        (0..<slotCount).filter { s in
             let t = Int(vm.csBindings[s].type)
             return noun == CS_NOUN_AUX_LEVEL ? t == CS_TYPE_AUX_PWM : isAuxType(t)
         }
     }
 
-    // MARK: Target groups (caps v9; groups+macros spec §1.1)
-
-    /// Group slots holding a group, or with one staged.  Empty slots stay
-    /// hidden behind "Add a Group", mirroring the control cards.
-    /// Whether a group slot is occupied *in the editor*.  Weaker than
-    /// `CsGroup.isConfigured` (at least one member), or a new card would not
-    /// appear when added and would vanish when its last member was unchecked.
-    private func groupSlotInUse(_ g: Int) -> Bool {
-        let d = groupDrafts[g]
-        return stagedGroups.contains(g) || d.isConfigured || !d.name.isEmpty || vm.csGroups[g].isConfigured
+    /// The channels and band a record keeps when its function changes, noting
+    /// anything dropped under its picker.  `old` is nil for a new record.
+    private func retarget(_ targets: UInt16, band: UInt8, from old: Int?, to noun: Int,
+                          row: ChannelRow) -> (targets: UInt16, band: UInt8) {
+        droppedChannels[row] = nil
+        guard let nd = nounDesc(noun) else { return (0, 0) }
+        let oldNd = old.flatMap(nounDesc)
+        var next = vm.csChannelLayout.retarget(targets, band: Int(band), from: oldNd, to: nd, noun: noun)
+        if nd.targetKind == CS_TARGET_AUX {
+            let choices = auxChoices(noun: noun)
+            next.targets &= csTargetMask(choices)
+            if next.targets == 0 { next.targets = csTargetMask(Array(choices.prefix(1))) }
+        }
+        if let oldNd, !next.dropped.isEmpty {
+            let names = next.dropped.map { targetName(oldNd, $0) }
+            droppedChannels[row] = "\(ListFormatter.localizedString(byJoining: names)) removed. "
+                + "\(CsCatalog.nounName(noun, indicator: false)) does not apply there."
+        }
+        return (next.targets, UInt8(next.band))
     }
 
-    private var visibleGroups: [Int] {
-        (0..<vm.csGroupCount).filter { groupSlotInUse($0) }
-    }
-
-    private var firstFreeGroup: Int? {
-        (0..<vm.csGroupCount).first { !groupSlotInUse($0) }
-    }
-
-    /// Bindings currently pointed at a group, so removing one can say what it
-    /// will break.  The firmware deactivates dependants rather than refusing
-    /// the edit (spec §4.4), which is easy to do by accident without a warning.
-    private func bindingsUsingGroup(_ g: Int) -> [Int] {
-        (0..<slotCount).filter {
-            let b = vm.csBindings[$0]
-            return b.isConfigured && b.flags & CS_FLAG_GROUP != 0 && Int(b.target) == g
+    /// Why a record cannot be applied because of its channels, or nil.
+    private func channelProblem(noun: UInt8, targets: UInt16, band: UInt8) -> String? {
+        nounDesc(Int(noun)).flatMap {
+            vm.csChannelLayout.problem(targets, $0, noun: Int(noun), band: Int(band))
         }
     }
 
-    /// Cards then the add row, the shape the Controls page uses: the button
-    /// belongs after the list it appends to, and an empty list gets a centered
-    /// empty state carrying the button instead.
+    /// The channel selector alone, for a row that supplies its own layout.
     @ViewBuilder
-    private var groupsSection: some View {
-        if visibleGroups.isEmpty {
-            Section {
-                VStack(spacing: 14) {
-                    Image(systemName: "rectangle.3.group")
-                        .font(.system(size: 28))
-                        .foregroundColor(.secondary)
-                    VStack(spacing: 3) {
-                        Text("No Channel Groups Configured")
-                            .font(.headline)
-                        Text("Name a set of channels so one control can drive them together - a stereo pair, a zone, every output at once.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 340)
-                    }
-                    addGroupButton(prominent: true)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 20)
+    private func channelPicker(_ nd: CsNounDesc, noun: Int, targets: UInt16, band: UInt8,
+                               set: @escaping (UInt16) -> Void) -> some View {
+        if nd.targetKind == CS_TARGET_AUX {
+            let current = csTargetList(targets).first
+            let choices = Set(auxChoices(noun: noun)).union(current.map { [$0] } ?? []).sorted()
+            Picker("", selection: Binding<Int?>(get: { current }, set: { set($0.map { csTargetMask([$0]) } ?? 0) })) {
+                if current == nil { Text("Choose...").tag(Int?.none) }
+                ForEach(choices, id: \.self) { Text(targetName(nd, $0)).tag(Int?.some($0)) }
             }
+            .labelsHidden()
+            .fixedSize()
         } else {
-            ForEach(cardIDs("group", visibleGroups)) { key in
-                groupCard(key.index)
-            }
-            Section {
-                HStack {
-                    addGroupButton(prominent: false)
-                    Spacer()
-                    if firstFreeGroup == nil {
-                        Text("All \(vm.csGroupCount) group slots are in use.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
+            CsChannelPicker(nd: nd, noun: noun, band: Int(band), layout: vm.csChannelLayout,
+                            name: { targetName(nd, $0) }, targets: targets, onChange: set)
         }
     }
 
-    @ViewBuilder
-    private func addGroupButton(prominent: Bool) -> some View {
-        let button = Button { addGroup() } label: {
-            Label("Add Group", systemImage: "plus")
+    /// The band selector alone.  It offers only bands every selected channel has.
+    private func bandPicker(_ nd: CsNounDesc, noun: Int, targets: UInt16, band: UInt8,
+                            set: @escaping (UInt8) -> Void) -> some View {
+        let bands = vm.csChannelLayout.bands(nd, noun: noun, targets: targets)
+        return Picker("", selection: Binding(get: { Int(band) }, set: { set(UInt8($0)) })) {
+            ForEach(bands, id: \.self) { Text(bandName($0)).tag($0) }
         }
+        .labelsHidden()
         .fixedSize()
-        .disabled(firstFreeGroup == nil || !vm.isDeviceConnected)
-
-        if prominent {
-            button.buttonStyle(.borderedProminent).controlSize(.regular)
-        } else {
-            // Explicitly bordered: "Add Control" is a Menu with
-            // .menuStyle(.button), which is always drawn as a bordered button,
-            // so a bare Button left on .automatic would not match it.
-            button.buttonStyle(.bordered).controlSize(.regular)
-        }
     }
 
-    /// Create a group in the first free slot and open its card.  One animation
-    /// transaction, like addControl: split in two, the row inserts instantly
-    /// and then springs open, moving everything below it twice.  Unlike a new
-    /// control this is not applied yet - a group with no members is not a group
-    /// the device will store.
-    private func addGroup() {
-        guard let g = firstFreeGroup else { return }
-        var fresh = CsGroup()
-        fresh.name = "Group \(g + 1)"
-        groupMessages[g] = nil
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-            stagedGroups.insert(g)
-            groupDrafts[g] = fresh
-            expandedGroups.insert(g)
+    /// Channel and band rows of a card, with what is missing or was dropped.
+    /// Nothing for a function with no channels.  `subject` reads "this control",
+    /// and `unassigned` says the device itself holds the record with no channels.
+    @ViewBuilder
+    private func channelRows(noun: UInt8, targets: UInt16, band: UInt8, row: ChannelRow, subject: String, unassigned: Bool,
+                             set: @escaping (UInt16, UInt8) -> Void) -> some View {
+        if let nd = nounDesc(Int(noun)), nd.isTargeted {
+            let aux = nd.targetKind == CS_TARGET_AUX
+            settingRow(title: aux ? "Auxiliary Output" : "Channels",
+                       detail: aux ? "Which auxiliary output \(subject) affects."
+                                   : "Which channels \(subject) affects.",
+                       icon: "square.stack.3d.up") {
+                channelPicker(nd, noun: Int(noun), targets: targets, band: band) {
+                    droppedChannels[row] = nil
+                    set($0, band)
+                }
+            }
+            if nd.hasBand {
+                settingRow(title: "Band",
+                           detail: targets.nonzeroBitCount > 1
+                               ? "Which filter band \(subject) affects, on every selected channel."
+                               : "Which filter band \(subject) affects.",
+                           icon: "waveform.path.ecg") {
+                    bandPicker(nd, noun: Int(noun), targets: targets, band: band) { set(targets, $0) }
+                }
+            }
+            channelNotes(noun: noun, targets: targets, band: band, row: row, unassigned: unassigned)
         }
     }
 
     @ViewBuilder
-    private func groupCard(_ g: Int) -> some View {
-        let draft = groupDrafts[g]
-        let expanded = expandedGroups.contains(g)
-        let dirty = draft != vm.csGroups[g]
-        Section {
-            HStack(spacing: 12) {
-                Button {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                        if expanded { expandedGroups.remove(g) } else { expandedGroups.insert(g) }
-                    }
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .frame(width: 14, height: 14)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-
-                Image(systemName: "rectangle.3.group")
-                    .font(.system(size: 13))
-                    .foregroundColor(.accentColor)
-                    .frame(width: 20)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    LeftAlignedTextField(text: Binding(
-                        get: { groupDrafts[g].name },
-                        set: { groupDrafts[g].name = String($0.prefix(CS_NAME_LEN - 1)) }),
-                                         placeholder: "Group \(g + 1)")
-                        .frame(maxWidth: 240, alignment: .leading)
-                    Text(groupSummary(draft))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                if let s = vm.csExtStatus.groupStatus.indices.contains(g) ? vm.csExtStatus.groupStatus[g] : nil,
-                   s != 0, vm.csGroups[g].isConfigured {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.orange)
-                        .font(.caption)
-                        .help(statusMessage(s).message)
-                }
-                Button(role: .destructive) { removeGroup(g) } label: {
-                    Image(systemName: "trash").font(.system(size: 12))
-                }
-                .buttonStyle(.borderless)
-                .foregroundColor(.secondary)
-                .disabled(applyingGroup == g || (vm.csGroups[g].isConfigured && !vm.isDeviceConnected))
-            }
-            .padding(.vertical, 4)
-
-            if expanded {
-                groupMemberGrid(g)
-                if !bindingsUsingGroup(g).isEmpty {
-                    Text("Used by \(bindingsUsingGroup(g).count) control\(bindingsUsingGroup(g).count == 1 ? "" : "s"). Each acts on the members it can address. Removing every member it can address deactivates it until one is added back.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-            }
-
-            if expanded || dirty || applyingGroup == g || groupMessages[g] != nil {
-                HStack(spacing: 8) {
-                    if let msg = groupMessages[g], msg.isError, !dirty {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.orange).font(.caption)
-                        Text(msg.message).font(.caption).foregroundColor(.orange)
-                    } else if dirty && !draft.isConfigured {
-                        // The device only stores a group with members; an
-                        // all-zero record means "clear the slot", which is what
-                        // the trash button is for.
-                        Text("Pick at least one channel.")
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    if applyingGroup == g { ProgressView().controlSize(.small) }
-                    Button("Revert") { groupDrafts[g] = vm.csGroups[g]; groupMessages[g] = nil }
-                        .buttonStyle(.plain)
-                        .foregroundColor(dirty ? .accentColor : .secondary.opacity(0.5))
-                        .disabled(!dirty || applyingGroup == g)
-                    Button("Apply") { applyGroup(g) }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!dirty || !draft.isConfigured || applyingGroup == g
-                                  || csBusy || !vm.isDeviceConnected)
-                }
-            }
+    private func channelNotes(noun: UInt8, targets: UInt16, band: UInt8, row: ChannelRow,
+                              unassigned: Bool) -> some View {
+        if let dropped = droppedChannels[row] {
+            Text(dropped).font(.caption2).foregroundColor(.secondary)
+        }
+        if let problem = channelProblem(noun: noun, targets: targets, band: band) {
+            warningLine(unassigned && targets == 0 ? Self.noChannelsStored : problem + ".")
         }
     }
 
-    /// The member checkboxes, inputs then outputs.  Bit N is DSP channel N, so
-    /// output K is bit `chOut1 + K` on every platform.
-    @ViewBuilder
-    private func groupMemberGrid(_ g: Int) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            settingLabel(title: "Members",
-                         detail: "Every channel this group drives together. Each control acts on the members it can address.",
-                         icon: "checklist")
-            groupMemberSection(g, title: "Inputs", channels: Array(0..<vm.chOut1))
-            groupMemberSection(g, title: "Outputs",
-                               channels: Array(vm.chOut1..<(vm.chOut1 + vm.numOutputChannels)))
+    private func warningLine(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.caption)
+            Text(text).font(.caption2)
         }
-        .padding(.vertical, 2)
+        .foregroundColor(.orange)
     }
 
-    @ViewBuilder
-    private func groupMemberSection(_ g: Int, title: String, channels: [Int]) -> some View {
-        if !channels.isEmpty {
-            Text(title.uppercased())
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(0.5)
-                .foregroundColor(.secondary)
-                .padding(.top, 2)
-            // Fixed column count, not `.adaptive`: an adaptive grid picks
-            // its columns a frame late inside a Form, so the card kicks mid-animation.
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4),
-                      alignment: .leading, spacing: 6) {
-                ForEach(channels, id: \.self) { ch in
-                    Toggle(isOn: Binding(
-                        get: { groupDrafts[g].memberMask & (UInt32(1) << UInt32(ch)) != 0 },
-                        set: { on in
-                            let bit = UInt32(1) << UInt32(ch)
-                            if on { groupDrafts[g].memberMask |= bit }
-                            else { groupDrafts[g].memberMask &= ~bit }
-                        })) {
-                        Text(dspChannelName(ch)).font(.caption)
-                    }
-                    .toggleStyle(.checkbox)
-                }
-            }
-        }
+    /// Shown for a record the device holds with no channels, which only a
+    /// settings upgrade can leave behind.
+    private static let noChannelsStored =
+        "No channels are selected, so this does nothing. It used a channel group that was empty or did not fit."
+
+    /// An empty or container record has noun 0, which takes no channels.
+    private func storedWithoutChannels(noun: UInt8, targets: UInt16) -> Bool {
+        targets == 0 && nounDesc(Int(noun))?.isTargeted == true
     }
 
-    private func dspChannelName(_ ch: Int) -> String {
-        targetName(CsNounDesc(targetKind: CS_TARGET_DSP_CH, targetCount: 255), ch)
-    }
-
-    /// "4 outputs - Out 1, Out 2, ..." for the collapsed card.
-    private func groupSummary(_ group: CsGroup) -> String {
-        guard group.isConfigured else { return "No channels selected." }
-        let names = group.members.map(dspChannelName)
-        let head = names.prefix(4).joined(separator: ", ")
-        return names.count > 4 ? "\(head) +\(names.count - 4) more" : head
-    }
-
-    private func removeGroup(_ g: Int) {
-        groupMessages[g] = nil
-        guard vm.csGroups[g].isConfigured else {
-            // Never applied: dropping the draft is enough.
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                stagedGroups.remove(g)
-                groupDrafts[g] = CsGroup()
-                expandedGroups.remove(g)
-            }
-            return
-        }
-        // Collapse and clear in one transaction, then push the all-zero record
-        // that clears the slot on the device.
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-            stagedGroups.remove(g)
-            groupDrafts[g] = CsGroup()
-            expandedGroups.remove(g)
-        }
-        applyGroup(g)
-    }
-
-    private func applyGroup(_ g: Int) {
-        let group = groupDrafts[g]
-        applyingGroup = g
-        groupMessages[g] = nil
-        coordinator.beginCsOperation()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let status = vm.setCsGroup(g, group: group)
-            DispatchQueue.main.async {
-                applyingGroup = nil
-                coordinator.endCsOperation()
-                groupDrafts[g] = vm.csGroups[g]
-                let msg = statusMessage(status)
-                groupMessages[g] = msg.isError ? msg : nil
-            }
-        }
-    }
-
-    // MARK: Macros (caps v9; groups+macros spec §1.4)
+    // MARK: Macros (caps v9)
     //
     // A macro is a short sequence of parameter changes any button-shaped event
     // can fire through the MACRO noun.  Each step is a stripped binding - noun,
@@ -4316,6 +4113,7 @@ struct ControlSurfacesSettingsTab: View {
         let expanded = expandedMacros.contains(m)
         let dirty = draft != vm.csMacros[m]
         let running = Int(vm.csExtStatus.macroRunning) == m
+        let problem = macroProblem(draft)
         Section {
             HStack(spacing: 12) {
                 Button {
@@ -4404,16 +4202,24 @@ struct ControlSurfacesSettingsTab: View {
                             .foregroundColor(.orange).font(.caption)
                         Text(msg.message).font(.caption).foregroundColor(.orange)
                     }
+                    if dirty, let problem {
+                        Text(problem + ".").font(.caption).foregroundColor(.orange)
+                    }
                     Spacer(minLength: 8)
                     if applyingMacro == m { ProgressView().controlSize(.small) }
-                    Button("Revert") { macroDrafts[m] = vm.csMacros[m]; macroMessages[m] = nil }
+                    Button("Revert") {
+                        macroDrafts[m] = vm.csMacros[m]
+                        macroMessages[m] = nil
+                        clearDroppedChannels(macro: m)
+                    }
                         .buttonStyle(.plain)
                         .foregroundColor(dirty ? .accentColor : .secondary.opacity(0.5))
                         .disabled(!dirty || applyingMacro == m)
                     Button("Apply") { applyMacro(m) }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(!dirty || applyingMacro == m || csBusy || !vm.isDeviceConnected)
+                        .disabled(!dirty || applyingMacro == m || csBusy || !vm.isDeviceConnected || problem != nil)
+                        .help(problem ?? "")
                 }
             }
         }
@@ -4467,6 +4273,21 @@ struct ControlSurfacesSettingsTab: View {
         .padding(.vertical, 4)
     }
 
+    /// "Step 2: choose at least one channel" for the first step that cannot be
+    /// applied, or nil.
+    private func macroProblem(_ macro: CsMacro) -> String? {
+        for (i, st) in macro.activeSteps.enumerated() where st.isConfigured {
+            if let p = channelProblem(noun: st.noun, targets: st.targets, band: st.index) {
+                return "Step \(i + 1): \(p.prefix(1).lowercased() + p.dropFirst())"
+            }
+        }
+        return nil
+    }
+
+    private func clearDroppedChannels(macro m: Int) {
+        for s in 0..<CS_MAX_MACRO_STEPS { droppedChannels[.step(macro: m, step: s)] = nil }
+    }
+
     /// Nouns a macro step can drive: those accepting at least one step action.
     private func macroStepNouns() -> [Int] {
         let mask = CS_MACRO_STEP_ACTIONS.reduce(UInt16(0)) { $0 | CS_ACT_BIT($1) }
@@ -4489,8 +4310,9 @@ struct ControlSurfacesSettingsTab: View {
                 set: { newNoun in
                     var st = macroDrafts[m].steps[s]
                     guard newNoun != Int(st.noun) else { return }
+                    (st.targets, st.index) = retarget(st.targets, band: st.index, from: Int(st.noun), to: newNoun,
+                                                      row: .step(macro: m, step: s))
                     st.noun = UInt8(newNoun)
-                    st.target = 0; st.index = 0
                     let acts = macroStepActions(newNoun)
                     if !acts.contains(Int(st.action)) { st.action = UInt8(acts.first ?? CS_ACT_SET) }
                     macroDrafts[m].steps[s] = defaultMacroStepOperands(st)
@@ -4531,70 +4353,12 @@ struct ControlSurfacesSettingsTab: View {
     @ViewBuilder
     private func macroStepTargetRows(_ m: Int, _ s: Int) -> some View {
         let step = macroDrafts[m].steps[s]
-        let noun = Int(step.noun)
-        if let nd = nounDesc(noun), nd.isTargeted {
-            let grouped = step.isGrouped
-            // Same merged picker as a binding's target (see targetRows).
-            let usable = Int(step.action) == CS_ACT_TRIGGER ? [] : compatibleGroups(forNoun: noun)
-            settingRow(title: usable.isEmpty && !grouped ? targetNoun(nd) : "Channel or Group",
-                       detail: usable.isEmpty && !grouped
-                           ? "Which \(targetNoun(nd).lowercased()) this step affects."
-                           : "Which channel, or named set of channels, this step affects.",
-                       icon: grouped ? "rectangle.3.group" : "square.stack.3d.up") {
-                Picker("", selection: Binding<CsTargetChoice>(
-                    get: {
-                        let st = macroDrafts[m].steps[s]
-                        return st.isGrouped ? .group(Int(st.target)) : .channel(Int(st.target))
-                    },
-                    set: { choice in
-                        var st = macroDrafts[m].steps[s]
-                        switch choice {
-                        case .channel(let c): st.flags &= ~CS_FLAG_GROUP; st.target = UInt8(c)
-                        case .group(let g):   st.flags |= CS_FLAG_GROUP;  st.target = UInt8(g)
-                        }
-                        if nounDesc(Int(st.noun))?.hasBand == true {
-                            let opts = bandOptions(noun: Int(st.noun), target: Int(st.target),
-                                                   grouped: st.isGrouped)
-                            if !opts.contains(Int(st.index)) { st.index = UInt8(opts.first ?? 0) }
-                        }
-                        macroDrafts[m].steps[s] = st
-                    })) {
-                    Section(targetNounPlural(nd)) {
-                        ForEach(targetChoices(nd, noun: noun), id: \.self) { t in
-                            Text(targetName(nd, t)).tag(CsTargetChoice.channel(t))
-                        }
-                    }
-                    if !usable.isEmpty {
-                        Section("Groups") {
-                            ForEach(usable, id: \.self) { g in
-                                Text(groupMenuLabel(g)).tag(CsTargetChoice.group(g))
-                                    .disabled(!groupApplies(g, noun: noun))
-                            }
-                        }
-                    }
-                    if grouped, !usable.contains(Int(step.target)) {
-                        Text(groupMenuLabel(Int(step.target))).tag(CsTargetChoice.group(Int(step.target)))
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-            }
-            if nd.hasBand {
-                let bands = bandOptions(noun: noun, target: Int(step.target), grouped: grouped)
-                settingRow(title: "Band", detail: "Which filter band this step affects.",
-                           icon: "waveform.path.ecg") {
-                    Picker("", selection: Binding(
-                        get: { Int(macroDrafts[m].steps[s].index) },
-                        set: { macroDrafts[m].steps[s].index = UInt8($0) })) {
-                        ForEach(bands, id: \.self) { b in Text(bandName(b)).tag(b) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-            }
-            if grouped {
-                groupAffectsCaption(noun: noun, group: Int(step.target), band: Int(step.index))
-            }
+        channelRows(noun: step.noun, targets: step.targets, band: step.index,
+                    row: .step(macro: m, step: s), subject: "this step",
+                    unassigned: storedWithoutChannels(noun: vm.csMacros[m].steps[s].noun,
+                                                      targets: vm.csMacros[m].steps[s].targets)) { targets, band in
+            macroDrafts[m].steps[s].targets = targets
+            macroDrafts[m].steps[s].index = band
         }
     }
 
@@ -4693,6 +4457,7 @@ struct ControlSurfacesSettingsTab: View {
         let noun = macroStepNouns().first ?? CS_NOUN_USER_MUTE
         st.noun = UInt8(noun)
         st.action = UInt8(macroStepActions(noun).first ?? CS_ACT_SET)
+        st.targets = defaultTargets(noun: noun)
         return defaultMacroStepOperands(st)
     }
 
@@ -4704,7 +4469,7 @@ struct ControlSurfacesSettingsTab: View {
         let kind = nd?.kind ?? CS_KIND_BOOL
         st.value = 0
         st.step = 0
-        // Only WRAP and GROUP are legal on a step; drop WRAP where it means
+        // WRAP is the only flag a step may carry; drop it where it means
         // nothing so a leftover bit can't fail validation.
         let isEnumStep = kind == CS_KIND_ENUM
             && (Int(st.action) == CS_ACT_INC || Int(st.action) == CS_ACT_DEC)
@@ -4716,11 +4481,6 @@ struct ControlSurfacesSettingsTab: View {
         default:
             break
         }
-        // A trigger is never grouped, the same rule bindings follow.
-        if Int(st.action) == CS_ACT_TRIGGER || nd?.isTargeted != true {
-            st.flags &= ~CS_FLAG_GROUP
-            st.target = 0
-        }
         return st
     }
 
@@ -4728,6 +4488,7 @@ struct ControlSurfacesSettingsTab: View {
         let dest = s + delta
         guard dest >= 0, dest < Int(macroDrafts[m].stepCount) else { return }
         macroDrafts[m].steps.swapAt(s, dest)
+        clearDroppedChannels(macro: m)
     }
 
     /// Remove a step and close the gap: the sequencer runs `steps[0..<count]`,
@@ -4741,6 +4502,7 @@ struct ControlSurfacesSettingsTab: View {
         steps.append(CsMacroStep())
         macroDrafts[m].steps = steps
         macroDrafts[m].stepCount = UInt8(count - 1)
+        clearDroppedChannels(macro: m)
     }
 
     private func removeMacro(_ m: Int) {
@@ -4763,6 +4525,7 @@ struct ControlSurfacesSettingsTab: View {
         let macro = macroDrafts[m]
         applyingMacro = m
         macroMessages[m] = nil
+        clearDroppedChannels(macro: m)
         coordinator.beginCsOperation()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setCsMacro(m, macro: macro)
@@ -4810,14 +4573,7 @@ struct ControlSurfacesSettingsTab: View {
     /// One step in words, for the row header.
     private func macroStepSummary(_ step: CsMacroStep) -> String {
         let noun = nounName(Int(step.noun), forType: CS_TYPE_BUTTON)
-        let target: String
-        if let nd = nounDesc(Int(step.noun)), nd.isTargeted {
-            target = step.isGrouped
-                ? " (\(vm.csGroupName(Int(step.target))))"
-                : " (\(targetName(nd, Int(step.target))))"
-        } else {
-            target = ""
-        }
+        let target = targetSuffix(noun: step.noun, targets: step.targets, band: step.index)
         let wait = step.preDelay == 0 ? "" : "After \(fmtDelaySeconds(csDecodeStepDelay(step.preDelay))), "
         let verb: String
         switch Int(step.action) {
@@ -4948,19 +4704,17 @@ struct ControlSurfacesSettingsTab: View {
     private func slotSection(_ slot: Int) -> some View {
         let b = drafts[slot]
         let expanded = expandedSlots.contains(slot)
+        let live = vm.csBindings[slot]
+        let unassigned = storedWithoutChannels(noun: live.noun, targets: live.targets)
         Section {
             cardHeader(slot)
 
+            // The open card says it beside its channel picker.
+            if unassigned, b.targets == 0, !expanded { warningLine(Self.noChannelsStored) }
+
             if b.isConfigured && expanded {
-                if vm.csBindings[slot].isConfigured && !vm.csStatus.isSlotActive(slot) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(.orange)
-                            .font(.caption)
-                        Text(inactiveReason(slot))
-                            .font(.caption2)
-                            .foregroundColor(.orange)
-                    }
+                if live.isConfigured && !unassigned && !vm.csStatus.isSlotActive(slot) {
+                    warningLine(inactiveReason(slot))
                 }
 
                 if Int(b.type) == CS_TYPE_IR {
@@ -5221,195 +4975,28 @@ struct ControlSurfacesSettingsTab: View {
 
     /// Channel (and, for filter nouns, band) address for a targeted noun
     /// (spec §4.4).  Hidden for untargeted nouns.
-    @ViewBuilder
     private func targetRows(_ slot: Int) -> some View {
-        if let nd = nounDesc(Int(drafts[slot].noun)), nd.isTargeted {
-            let grouped = drafts[slot].flags & CS_FLAG_GROUP != 0
-            // Channels and groups are one question - what does this control
-            // affect - so they are one picker.  `target` meaning a channel or a
-            // group index depending on CS_FLAG_GROUP is a wire detail; the
-            // selection type carries it instead of a switch the user has to
-            // find first.  TRIGGER is never groupable (the firmware has no
-            // targeted trigger noun), so it simply contributes no group rows.
-            let usable = Int(drafts[slot].action) == CS_ACT_TRIGGER
-                ? [] : compatibleGroups(forNoun: Int(drafts[slot].noun))
-            settingRow(title: usable.isEmpty && !grouped ? targetNoun(nd) : "Channel or Group",
-                       detail: usable.isEmpty && !grouped
-                           ? "Which \(targetNoun(nd).lowercased()) this control affects."
-                           : "Which channel, or named set of channels, this control affects.",
-                       icon: grouped ? "rectangle.3.group" : "square.stack.3d.up") {
-                Picker("", selection: targetChoiceBinding(slot)) {
-                    Section(targetNounPlural(nd)) {
-                        ForEach(targetChoices(nd, noun: Int(drafts[slot].noun)), id: \.self) { t in
-                            Text(targetName(nd, t)).tag(CsTargetChoice.channel(t))
-                        }
-                    }
-                    if !usable.isEmpty {
-                        Section("Groups") {
-                            ForEach(usable, id: \.self) { g in
-                                Text(groupMenuLabel(g)).tag(CsTargetChoice.group(g))
-                                    .disabled(!groupApplies(g, noun: Int(drafts[slot].noun)))
-                            }
-                        }
-                    }
-                    // A group that has since been emptied still
-                    // has to show, or the picker would silently retarget the
-                    // binding to a channel behind the user's back.
-                    if grouped, !usable.contains(Int(drafts[slot].target)) {
-                        Text(groupMenuLabel(Int(drafts[slot].target)))
-                            .tag(CsTargetChoice.group(Int(drafts[slot].target)))
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-            }
-            if nd.hasBand {
-                let bands = bandOptions(noun: Int(drafts[slot].noun),
-                                        target: Int(drafts[slot].target), grouped: grouped)
-                settingRow(title: "Band",
-                           detail: grouped
-                               ? "Which filter band this control affects, on each member it fits."
-                               : "Which filter band this control affects.",
-                           icon: "waveform.path.ecg") {
-                    Picker("", selection: indexBinding(slot)) {
-                        ForEach(bands, id: \.self) { band in
-                            Text(bandName(band)).tag(band)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-            }
-            if grouped {
-                groupAffectsCaption(noun: Int(drafts[slot].noun), group: Int(drafts[slot].target),
-                                    band: Int(drafts[slot].index))
-            }
+        let b = drafts[slot]
+        return channelRows(noun: b.noun, targets: b.targets, band: b.index,
+                           row: .slot(slot), subject: "this control",
+                           unassigned: storedWithoutChannels(noun: vm.csBindings[slot].noun,
+                                                             targets: vm.csBindings[slot].targets)) { targets, band in
+            var nb = drafts[slot]
+            nb.targets = targets
+            nb.index = band
+            drafts[slot] = sanitizeChannelFlags(nb)
         }
     }
 
-    /// Bands offerable for a target that may be a group.  A group offers every
-    /// band valid on at least one member the noun applies to; the firmware
-    /// skips the members a band does not fit (e.g. crossovers on inputs).
-    private func bandOptions(noun: Int, target: Int, grouped: Bool) -> [Int] {
-        let resolver = vm.csGroupResolver
-        guard grouped else { return resolver.bands(noun: noun, dspChannel: target) }
-        guard let nd = nounDesc(noun), vm.csGroups.indices.contains(target) else { return Array(0..<10) }
-        let bands = resolver.bandUnion(mask: vm.csGroups[target].memberMask, nd: nd, noun: noun)
-        return bands.isEmpty ? Array(0..<10) : bands
+    /// The first valid target of a function, for a new record.
+    private func defaultTargets(noun: Int) -> UInt16 {
+        guard let nd = nounDesc(noun), nd.isTargeted else { return 0 }
+        return nd.targetKind == CS_TARGET_AUX ? csTargetMask(Array(auxChoices(noun: noun).prefix(1))) : 1
     }
 
-    private func targetBinding(_ slot: Int) -> Binding<Int> {
-        Binding(
-            get: { Int(drafts[slot].target) },
-            set: { newTarget in
-                var b = drafts[slot]
-                b.target = UInt8(newTarget)
-                // Re-clamp the band if the new channel (or group) doesn't offer
-                // the current one.
-                if nounDesc(Int(b.noun))?.hasBand == true {
-                    let opts = bandOptions(noun: Int(b.noun), target: newTarget,
-                                           grouped: b.flags & CS_FLAG_GROUP != 0)
-                    if !opts.contains(Int(b.index)) { b.index = UInt8(opts.first ?? 0) }
-                }
-                drafts[slot] = b
-            })
-    }
-
-    // MARK: Target groups in a binding (caps v9)
-
-    /// What a targeted binding or macro step points at.  One selection type for
-    /// the merged channel/group picker, so the UI never asks the user to set a
-    /// flag before choosing a target.
-    enum CsTargetChoice: Hashable {
-        case channel(Int)
-        case group(Int)
-    }
-
-    /// Every configured group, for a noun that can take one at all.  Pickers
-    /// list them all and disable those `groupApplies` rejects, so a group never
-    /// vanishes from the menu without a reason the user can see.
-    private func compatibleGroups(forNoun noun: Int) -> [Int] {
-        guard let nd = nounDesc(noun), nd.isTargeted, nd.targetKind != CS_TARGET_AUX else { return [] }
-        return (0..<vm.csGroupCount).filter { vm.csGroups[$0].isConfigured }
-    }
-
-    /// True when at least one member of group `g` is addressable by `noun`
-    /// (any band, for a filter noun), which is what the firmware accepts.
-    private func groupApplies(_ g: Int, noun: Int) -> Bool {
-        guard let nd = nounDesc(noun), vm.csGroups.indices.contains(g) else { return false }
-        return !vm.csGroupResolver.applicableMembers(mask: vm.csGroups[g].memberMask, nd: nd,
-                                                     noun: noun, band: nil).isEmpty
-    }
-
-    /// Groups a grouped target may be moved to without being refused.
-    private func usableGroups(forNoun noun: Int) -> [Int] {
-        compatibleGroups(forNoun: noun).filter { groupApplies($0, noun: noun) }
-    }
-
-    /// "Affects Out 1, Out 2. Inputs skipped." for a grouped target, or "".
-    private func groupAffectsText(noun: Int, group g: Int, band: Int) -> String {
-        guard let nd = nounDesc(noun), vm.csGroups.indices.contains(g), vm.csGroups[g].isConfigured else { return "" }
-        return vm.csGroupResolver.affectsText(mask: vm.csGroups[g].memberMask, nd: nd, noun: noun,
-                                              band: nd.hasBand ? band : nil, name: dspChannelName)
-    }
-
-    /// The members a grouped control will act on, under its picker.
-    @ViewBuilder
-    private func groupAffectsCaption(noun: Int, group g: Int, band: Int) -> some View {
-        let text = groupAffectsText(noun: noun, group: g, band: band)
-        if !text.isEmpty {
-            Text(text)
-                .font(.caption2)
-                .foregroundColor(.secondary)
-        }
-    }
-
-    /// "Front Pair (2 ch)" for the group picker.  Abbreviated because the
-    /// picker is `.fixedSize()`, so every label sets the row's width.
-    private func groupMenuLabel(_ g: Int) -> String {
-        guard vm.csGroups.indices.contains(g) else { return "Group \(g + 1)" }
-        let grp = vm.csGroups[g]
-        guard grp.isConfigured else { return "\(vm.csGroupName(g)) (empty)" }
-        return "\(vm.csGroupName(g)) (\(grp.memberCount) ch)"
-    }
-
-    /// The merged channel/group selection for a binding.  Switching between the
-    /// two kinds rewrites both `target` and CS_FLAG_GROUP together, and drops
-    /// the two group modifier flags on the way out - they exist only while the
-    /// binding addresses a group, and the firmware rejects the whole binding if
-    /// one is left set.
-    private func targetChoiceBinding(_ slot: Int) -> Binding<CsTargetChoice> {
-        Binding(
-            get: {
-                let b = drafts[slot]
-                return b.flags & CS_FLAG_GROUP != 0
-                    ? .group(Int(b.target)) : .channel(Int(b.target))
-            },
-            set: { choice in
-                var b = drafts[slot]
-                switch choice {
-                case .channel(let c):
-                    b.flags &= ~(CS_FLAG_GROUP | CS_FLAG_LINK_ABS | CS_FLAG_GROUP_ALL)
-                    b.target = UInt8(c)
-                case .group(let g):
-                    b.flags |= CS_FLAG_GROUP
-                    b.target = UInt8(g)
-                }
-                // A group's bands are only those every member shares, so the
-                // band can stop being valid when the target changes.
-                if nounDesc(Int(b.noun))?.hasBand == true {
-                    let opts = bandOptions(noun: Int(b.noun), target: Int(b.target),
-                                           grouped: b.flags & CS_FLAG_GROUP != 0)
-                    if !opts.contains(Int(b.index)) { b.index = UInt8(opts.first ?? 0) }
-                }
-                drafts[slot] = b
-            })
-    }
-
-    private func indexBinding(_ slot: Int) -> Binding<Int> {
-        Binding(
-            get: { Int(drafts[slot].index) },
-            set: { var nb = drafts[slot]; nb.index = UInt8($0); drafts[slot] = nb })
+    /// A type that holds its own settings rather than driving a function.
+    private func isContainerType(_ type: Int) -> Bool {
+        type == CS_TYPE_IR || type == CS_TYPE_DISPLAY || isAuxType(type)
     }
 
     // MARK: Pin rows
@@ -5853,22 +5440,20 @@ struct ControlSurfacesSettingsTab: View {
                        detail: "After holding ~0.4 s the press repeats automatically.",
                        icon: "repeat")
         }
-        // Group modifiers (caps v9).  Both require GROUP and each is legal for
-        // exactly one shape of control, which is why they appear only there:
-        // ADJUST is the sole action where the two link laws differ (SET is
-        // inherently identical, STEP inherently relative), and an any/all
-        // choice needs a boolean condition to combine.
-        if b.flags & CS_FLAG_GROUP != 0 {
+        // Both mean something only between channels, and each is legal for one
+        // shape of control: ADJUST is the only action where matching differs
+        // from moving together, and any/all needs an on/off condition.
+        if b.targets.nonzeroBitCount > 1 {
             if action == CS_ACT_ADJUST && kind == CS_KIND_CONTINUOUS {
-                flagToggle(slot, CS_FLAG_LINK_ABS,
-                           title: "Match Members Exactly",
-                           detail: "Drive every member to the same value. Off keeps the offsets between them, moving the group's average to the knob.",
+                flagToggle(slot, CS_FLAG_MATCH_ABS,
+                           title: "Match Channels Exactly",
+                           detail: "Drive every channel to the same value. Off keeps the offsets between them, moving their average to the knob.",
                            icon: "equal.square")
             }
             if action == CS_ACT_IND_EQUALS || action == CS_ACT_IND_ABOVE {
-                flagToggle(slot, CS_FLAG_GROUP_ALL,
-                           title: "Require Every Member",
-                           detail: "Light only when all members match. Off lights when any one does.",
+                flagToggle(slot, CS_FLAG_REQUIRE_ALL,
+                           title: "Require Every Channel",
+                           detail: "Light only when every channel matches. Off lights when any one does.",
                            icon: "checklist")
             }
         }
@@ -5901,6 +5486,7 @@ struct ControlSurfacesSettingsTab: View {
         let dirty = slotDirty(slot)
         let applying = applyingSlot == slot
         let status = slotMessages[slot]
+        let problem = slotProblem(slot)
         HStack(spacing: 8) {
             // An expanded IR receiver puts "Add Remote Button" on this same row
             // rather than a line of its own.
@@ -5917,16 +5503,21 @@ struct ControlSurfacesSettingsTab: View {
                     .font(.caption)
                     .foregroundColor(.orange)
             }
+            if dirty, let problem {
+                Text(problem + ".").font(.caption).foregroundColor(.orange)
+            }
             Spacer(minLength: 8)
             if applying { ProgressView().controlSize(.small) }
             Button("Revert") {
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                     drafts[slot] = vm.csBindings[slot]
                     nameEdits[slot] = nil   // drop the staged rename too
+                    droppedChannels[.slot(slot)] = nil
                     // Drop staged remote-button edits for an IR receiver as well.
                     if Int(drafts[slot].type) == CS_TYPE_IR {
                         for sub in 0..<min(irDrafts.count, vm.csIrCommands.count) {
                             irDrafts[sub] = vm.csIrCommands[sub]
+                            droppedChannels[.ir(sub)] = nil
                         }
                         subMessages.removeAll()
                     }
@@ -5939,9 +5530,27 @@ struct ControlSurfacesSettingsTab: View {
             Button("Apply") { applySlot(slot) }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(!dirty || applying || csBusy || !vm.isDeviceConnected || bindingWiredOnly)
-                .help(bindingWiredOnly ? DeviceLinkStatus.wiredOnlyHelp : "")
+                .disabled(!dirty || applying || csBusy || !vm.isDeviceConnected || bindingWiredOnly || problem != nil)
+                .help(bindingWiredOnly ? DeviceLinkStatus.wiredOnlyHelp : (problem ?? ""))
         }
+    }
+
+    /// Why this card's Apply would be refused over its channels, or nil.  A
+    /// receiver answers for the remote buttons its Apply would push.
+    private func slotProblem(_ slot: Int) -> String? {
+        let b = drafts[slot]
+        if Int(b.type) == CS_TYPE_IR {
+            for sub in visibleSubs where irDrafts[sub].isConfigured && irDrafts[sub] != vm.csIrCommands[sub] {
+                let c = irDrafts[sub]
+                if let p = channelProblem(noun: c.noun, targets: c.targets, band: c.index) {
+                    return "Remote button \(sub + 1): \(p.prefix(1).lowercased() + p.dropFirst())"
+                }
+            }
+            return nil
+        }
+        // A rename alone does not write the binding.
+        guard b.isConfigured, !isContainerType(Int(b.type)), b != vm.csBindings[slot] else { return nil }
+        return channelProblem(noun: b.noun, targets: b.targets, band: b.index)
     }
 
     private func applySlot(_ slot: Int) {
@@ -5961,6 +5570,8 @@ struct ControlSurfacesSettingsTab: View {
         applyingSlot = slot
         coordinator.beginCsOperation()
         slotMessages[slot] = nil
+        droppedChannels[.slot(slot)] = nil
+        for item in irToApply { droppedChannels[.ir(item.sub)] = nil }
         DispatchQueue.global(qos: .userInitiated).async {
             // Push the binding, the staged name, then each dirty remote button;
             // stop reporting on the first failure.
@@ -6005,7 +5616,7 @@ struct ControlSurfacesSettingsTab: View {
     // The IR receiver is one container binding; its remote buttons are separate
     // 16-byte IrCommand sub-slots, device-global (16 of them since caps v6, 8
     // before; the live count comes from caps.maxIrCommands).  Each is a
-    // button-shaped command (noun/action/target/value/step) fired by a learned
+    // button-shaped command (noun/action/targets/value/step) fired by a learned
     // protocol+code instead of a GPIO edge.
 
     /// IR command sub-slots the device exposes (0 on a pre-v3 device).
@@ -6024,7 +5635,7 @@ struct ControlSurfacesSettingsTab: View {
     private var irNouns: [Int] { validNouns(forType: CS_TYPE_IR) }
 
     /// Reset an IR command's value/step to sensible defaults for its action+kind;
-    /// leaves the learned protocol/code and target/index intact.
+    /// leaves the learned protocol/code and targets/index intact.
     private func defaultIrOperands(for command: IrCommand) -> IrCommand {
         var c = command
         let nd = nounDesc(Int(c.noun))
@@ -6130,6 +5741,10 @@ struct ControlSurfacesSettingsTab: View {
             if learning, let lm = learnMessage {
                 Text(lm).font(.caption2).foregroundColor(.secondary)
             }
+            if !expanded, c.targets == 0,
+               storedWithoutChannels(noun: vm.csIrCommands[sub].noun, targets: vm.csIrCommands[sub].targets) {
+                warningLine(Self.noChannelsStored)
+            }
 
             if expanded {
                 irNounRow(sub)
@@ -6166,7 +5781,7 @@ struct ControlSurfacesSettingsTab: View {
             switch Int(c.action) {
             case CS_ACT_INC: return "Show the next page"
             case CS_ACT_DEC: return "Show the previous page"
-            case CS_ACT_SET: return "Show a set page"
+            case CS_ACT_SET: return "Show \(displayPageName(Int(c.value)))"
             default:         return "Show Page"
             }
         }
@@ -6179,7 +5794,8 @@ struct ControlSurfacesSettingsTab: View {
             default:            return "Browse/Adjust"
             }
         }
-        let noun = nounName(Int(c.noun), forType: CS_TYPE_IR) + irTargetSuffix(c)
+        let noun = nounName(Int(c.noun), forType: CS_TYPE_IR)
+            + targetSuffix(noun: c.noun, targets: c.targets, band: c.index)
         let isEnum = (nounDesc(Int(c.noun))?.kind ?? CS_KIND_BOOL) == CS_KIND_ENUM
         switch Int(c.action) {
         case CS_ACT_INC:       return isEnum ? "Next \(noun)" : "Raise \(noun)"
@@ -6190,14 +5806,6 @@ struct ControlSurfacesSettingsTab: View {
         case CS_ACT_TRIGGER:   return noun   // the noun carries the verb
         default:               return noun
         }
-    }
-
-    /// " (Output 1)" / " (Band 3)" suffix for a targeted IR command's summary.
-    private func irTargetSuffix(_ c: IrCommand) -> String {
-        guard let nd = nounDesc(Int(c.noun)), nd.isTargeted else { return "" }
-        var s = " (\(targetName(nd, Int(c.target)))"
-        if nd.hasBand { s += ", \(bandName(Int(c.index)))" }
-        return s + ")"
     }
 
     /// The learned protocol + code chip (or a "not learned yet" placeholder).
@@ -6263,7 +5871,8 @@ struct ControlSurfacesSettingsTab: View {
     private func setIrNoun(_ sub: Int, _ noun: Int) {
         guard noun != Int(irDrafts[sub].noun) else { return }
         var c = irDrafts[sub]
-        c.noun = UInt8(noun); c.target = 0; c.index = 0
+        (c.targets, c.index) = retarget(c.targets, band: c.index, from: Int(c.noun), to: noun, row: .ir(sub))
+        c.noun = UInt8(noun)
         let acts = validActions(type: CS_TYPE_IR, noun: noun)
         if !acts.contains(Int(c.action)) { c.action = UInt8(defaultAction(type: CS_TYPE_IR, noun: noun)) }
         irDrafts[sub] = defaultIrOperands(for: c)
@@ -6288,73 +5897,14 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    @ViewBuilder
     private func irTargetRows(_ sub: Int) -> some View {
-        if let nd = nounDesc(Int(irDrafts[sub].noun)), nd.isTargeted {
-            // Caps v10 lets a remote key address a group, which is what closes
-            // the v9 gap where grouped volume from a remote needed a macro per
-            // press.  Same merged picker a binding gets.
-            let grouped = irDrafts[sub].flags & CS_FLAG_GROUP != 0
-            let usable = vm.csIrGroupsSupported ? compatibleGroups(forNoun: Int(irDrafts[sub].noun)) : []
-            settingRow(title: usable.isEmpty && !grouped ? targetNoun(nd) : "Channel or Group",
-                       detail: usable.isEmpty && !grouped
-                           ? "Which \(targetNoun(nd).lowercased()) this affects."
-                           : "Which channel, or named set of channels, this affects.",
-                       icon: grouped ? "rectangle.3.group" : "square.stack.3d.up") {
-                Picker("", selection: Binding<CsTargetChoice>(
-                    get: {
-                        let c = irDrafts[sub]
-                        return c.flags & CS_FLAG_GROUP != 0 ? .group(Int(c.target)) : .channel(Int(c.target))
-                    },
-                    set: { choice in
-                        var c = irDrafts[sub]
-                        switch choice {
-                        case .channel(let t): c.flags &= ~CS_FLAG_GROUP; c.target = UInt8(t)
-                        case .group(let g):   c.flags |= CS_FLAG_GROUP;  c.target = UInt8(g)
-                        }
-                        if nounDesc(Int(c.noun))?.hasBand == true {
-                            let opts = bandOptions(noun: Int(c.noun), target: Int(c.target),
-                                                   grouped: c.flags & CS_FLAG_GROUP != 0)
-                            if !opts.contains(Int(c.index)) { c.index = UInt8(opts.first ?? 0) }
-                        }
-                        irDrafts[sub] = c
-                    })) {
-                    Section(targetNounPlural(nd)) {
-                        ForEach(targetChoices(nd, noun: Int(irDrafts[sub].noun)), id: \.self) { t in
-                            Text(targetName(nd, t)).tag(CsTargetChoice.channel(t))
-                        }
-                    }
-                    if !usable.isEmpty {
-                        Section("Groups") {
-                            ForEach(usable, id: \.self) { g in
-                                Text(groupMenuLabel(g)).tag(CsTargetChoice.group(g))
-                                    .disabled(!groupApplies(g, noun: Int(irDrafts[sub].noun)))
-                            }
-                        }
-                    }
-                    if grouped, !usable.contains(Int(irDrafts[sub].target)) {
-                        Text(groupMenuLabel(Int(irDrafts[sub].target)))
-                            .tag(CsTargetChoice.group(Int(irDrafts[sub].target)))
-                    }
-                }
-                .labelsHidden().fixedSize()
-            }
-            if nd.hasBand {
-                let bands = bandOptions(noun: Int(irDrafts[sub].noun),
-                                        target: Int(irDrafts[sub].target), grouped: grouped)
-                settingRow(title: "Band", detail: "Which filter band this affects.", icon: "waveform.path.ecg") {
-                    Picker("", selection: Binding(
-                        get: { Int(irDrafts[sub].index) },
-                        set: { var c = irDrafts[sub]; c.index = UInt8($0); irDrafts[sub] = c })) {
-                        ForEach(bands, id: \.self) { band in Text(bandName(band)).tag(band) }
-                    }
-                    .labelsHidden().fixedSize()
-                }
-            }
-            if grouped {
-                groupAffectsCaption(noun: Int(irDrafts[sub].noun), group: Int(irDrafts[sub].target),
-                                    band: Int(irDrafts[sub].index))
-            }
+        let c = irDrafts[sub]
+        return channelRows(noun: c.noun, targets: c.targets, band: c.index,
+                           row: .ir(sub), subject: "this button",
+                           unassigned: storedWithoutChannels(noun: vm.csIrCommands[sub].noun,
+                                                             targets: vm.csIrCommands[sub].targets)) { targets, band in
+            irDrafts[sub].targets = targets
+            irDrafts[sub].index = band
         }
     }
 
@@ -6496,6 +6046,8 @@ struct ControlSurfacesSettingsTab: View {
         let noun = irNouns.first ?? CS_NOUN_USER_VOLUME
         c.noun = UInt8(noun)
         c.action = UInt8(defaultAction(type: CS_TYPE_IR, noun: noun))
+        c.targets = defaultTargets(noun: noun)
+        droppedChannels[.ir(sub)] = nil
         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
             irDrafts[sub] = defaultIrOperands(for: c)
             expandedSubs.insert(sub)   // open the new button for editing
@@ -6737,6 +6289,7 @@ struct ControlSurfacesSettingsTab: View {
 
     /// Build a fresh binding when a slot's component type changes.
     private func makeBinding(type: Int, slot: Int) -> CsBinding {
+        droppedChannels[.slot(slot)] = nil
         if type == CS_TYPE_NONE { return CsBinding() }
         // The IR receiver is a container: it carries only its pin and (optional)
         // INVERT sense; noun/action/operands must all be zero (spec §4.2).  Its
@@ -6777,6 +6330,7 @@ struct ControlSurfacesSettingsTab: View {
         let noun = validNouns(forType: type).first ?? CS_NOUN_MASTER_VOLUME
         b.noun = UInt8(noun)
         b.action = UInt8(defaultAction(type: type, noun: noun))
+        b.targets = defaultTargets(noun: noun)
         let twoPin = (typeDesc(type)?.pinCount ?? 1) >= 2
         b.gpio0 = freePins(slot: slot, type: type).first
             ?? csAvail(slot, type)?.validPins().first ?? fallbackPin
@@ -6789,8 +6343,8 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     /// Reset value/step/range to sensible defaults for the binding's action+kind.
-    /// Leaves `target`/`index` alone (they persist across action edits; the noun
-    /// picker resets them when the addressing changes).
+    /// Leaves `targets`/`index` alone: they persist across action edits, and the
+    /// noun picker moves them when the addressing changes.
     private func defaultOperands(for binding: CsBinding) -> CsBinding {
         var b = binding
         let nd = nounDesc(Int(b.noun))
@@ -6831,37 +6385,21 @@ struct ControlSurfacesSettingsTab: View {
         if Int(b.noun) == CS_NOUN_PAGE_VALUE {
             b.value = 0; b.step = 0; b.rangeMin = 0; b.rangeMax = 0
         }
-        return sanitizeGroupFlags(b)
+        return sanitizeChannelFlags(b)
     }
 
-    /// Bring the caps v9 group flags back into the set the firmware accepts
-    /// after a noun or action edit (groups+macros spec §6).  The whole binding
-    /// is rejected if any of the three bits is set where it does not belong, so
-    /// a stale bit left over from a previous noun would break Apply with a
-    /// message that points at nothing the user can see.
-    private func sanitizeGroupFlags(_ binding: CsBinding) -> CsBinding {
+    /// Drop the two multi-channel flags where the firmware would refuse them.
+    /// It rejects the whole binding, with nothing on screen to point at.
+    private func sanitizeChannelFlags(_ binding: CsBinding) -> CsBinding {
         var b = binding
-        guard b.flags & CS_FLAG_GROUP != 0 else {
-            b.flags &= ~(CS_FLAG_LINK_ABS | CS_FLAG_GROUP_ALL)
-            return b
-        }
-        let noun = Int(b.noun)
+        let several = b.targets.nonzeroBitCount > 1
         let action = Int(b.action)
-        // Grouping needs a targeted noun with a group it can address at
-        // least one member of, and never applies to a trigger.
-        let usable = usableGroups(forNoun: noun)
-        if usable.isEmpty || action == CS_ACT_TRIGGER {
-            b.flags &= ~(CS_FLAG_GROUP | CS_FLAG_LINK_ABS | CS_FLAG_GROUP_ALL)
-            b.target = 0
-            return b
+        let kind = nounDesc(Int(b.noun))?.kind ?? CS_KIND_BOOL
+        if !(several && action == CS_ACT_ADJUST && kind == CS_KIND_CONTINUOUS) {
+            b.flags &= ~CS_FLAG_MATCH_ABS
         }
-        if !usable.contains(Int(b.target)) { b.target = UInt8(usable[0]) }
-        let kind = nounDesc(noun)?.kind ?? CS_KIND_BOOL
-        if !(action == CS_ACT_ADJUST && kind == CS_KIND_CONTINUOUS) {
-            b.flags &= ~CS_FLAG_LINK_ABS
-        }
-        if !(action == CS_ACT_IND_EQUALS || action == CS_ACT_IND_ABOVE) {
-            b.flags &= ~CS_FLAG_GROUP_ALL
+        if !(several && (action == CS_ACT_IND_EQUALS || action == CS_ACT_IND_ABOVE)) {
+            b.flags &= ~CS_FLAG_REQUIRE_ALL
         }
         return b
     }
@@ -7174,20 +6712,38 @@ struct ControlSurfacesSettingsTab: View {
         return "\(index + 1). \(displayPageSummary(page))"
     }
 
-    /// "Out 3 Gain" - the label the panel itself renders.
+    /// The same page inside a sentence: "page 2 (Sub Trim)".
+    private func displayPageName(_ index: Int) -> String {
+        guard vm.csDisplayPages.indices.contains(index), vm.csDisplayPages[index].isActive else { return "page \(index + 1)" }
+        return "page \(index + 1) (\(displayPageSummary(vm.csDisplayPages[index])))"
+    }
+
+    /// The page's own label, or its channels and function when it has none.
     private func displayPageSummary(_ page: CsDisplayPage) -> String {
+        if !page.label.isEmpty, CsPageLabel.drawsTitle(Int(page.noun)) { return page.label }
         let noun = nounName(Int(page.noun), forType: CS_TYPE_NONE)
         guard let nd = nounDesc(Int(page.noun)), nd.isTargeted else { return noun }
-        let where_ = page.isGrouped
-            ? vm.csGroupName(Int(page.target))
-            : targetName(nd, Int(page.target))
-        if nd.hasBand { return "\(where_) \(bandName(Int(page.index))) \(noun)" }
-        return "\(where_) \(noun)"
+        let channels = vm.csChannelLayout.summary(page.targets, nd) { targetName(nd, $0) }
+        if nd.hasBand { return "\(channels) \(bandName(Int(page.index))) \(noun)" }
+        return "\(channels) \(noun)"
     }
+
+    /// The title the panel draws for a page with no label of its own.
+    private func automaticPageLabel(_ page: CsDisplayPage) -> String {
+        guard let nd = nounDesc(Int(page.noun)) else { return CsPageLabel.nounLabel(Int(page.noun)) }
+        let model = vm.csDisplaySlot.map { Int(vm.csBindings[$0].index) } ?? 0
+        return CsPageLabel.automatic(page, nd: nd, layout: vm.csChannelLayout, columns: csDisplayColumns(model)) {
+            vm.csNames.indices.contains($0) ? vm.csNames[$0] : ""
+        }
+    }
+
+    /// A page as edited: the draft held back for want of a channel, else the live one.
+    private func displayPage(_ i: Int) -> CsDisplayPage { pageDrafts[i] ?? vm.csDisplayPages[i] }
 
     /// Column widths for the page table, shared by the header and every row so
     /// the checkboxes line up under their titles.
     private static let pageNumberWidth: CGFloat = 18
+    private static let pageLabelWidth: CGFloat = 150
     private static let pageOptionWidth: CGFloat = 40
     private static let pageRemoveWidth: CGFloat = 16
 
@@ -7213,6 +6769,7 @@ struct ControlSurfacesSettingsTab: View {
                 guard let i = firstFreeDisplayPage else { return }
                 var page = CsDisplayPage()
                 page.noun = UInt8(displayPageNouns().first ?? CS_NOUN_USER_VOLUME)
+                page.targets = defaultTargets(noun: Int(page.noun))
                 page.flags = CS_DPAGE_ACTIVE
                 applyDisplayPage(i, page)
             } label: {
@@ -7237,6 +6794,7 @@ struct ControlSurfacesSettingsTab: View {
             Spacer().frame(width: Self.pageNumberWidth)
             Text("Shows")
             Spacer()
+            Text("Label").frame(width: Self.pageLabelWidth, alignment: .leading)
             if displayIsGraphic {
                 Text("Large").frame(width: Self.pageOptionWidth)
             }
@@ -7254,7 +6812,7 @@ struct ControlSurfacesSettingsTab: View {
     /// for one line moves the channel and band under the parameter instead.
     /// Applies on change like the config does.
     private func displayPageRow(_ i: Int) -> some View {
-        let page = vm.csDisplayPages[i]
+        let page = displayPage(i)
         let shown = vm.csDisplayStatus.currentPage == UInt8(i)
         return HStack(spacing: 8) {
             // The page on screen now is picked out in the number column rather
@@ -7265,24 +6823,46 @@ struct ControlSurfacesSettingsTab: View {
                 .frame(width: Self.pageNumberWidth, alignment: .trailing)
                 .help(shown ? "On the display now" : "")
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    displayPageNounMenu(i)
-                    displayPageTargetPickers(i)
+            VStack(alignment: .leading, spacing: 4) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        displayPageNounMenu(i)
+                        displayPageTargetPickers(i)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        displayPageNounMenu(i)
+                        // The inset the menu above draws inside itself.
+                        HStack(spacing: 8) { displayPageTargetPickers(i) }.padding(.leading, 8)
+                    }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    displayPageNounMenu(i)
-                    HStack(spacing: 8) { displayPageTargetPickers(i) }
-                }
+                channelNotes(noun: page.noun, targets: page.targets, band: page.index, row: .page(i),
+                             unassigned: storedWithoutChannels(noun: vm.csDisplayPages[i].noun,
+                                                               targets: vm.csDisplayPages[i].targets))
             }
 
             Spacer(minLength: 8)
 
+            // The column stays when a page draws no title, so the rows line up.
+            Group {
+                if CsPageLabel.drawsTitle(Int(page.noun)) {
+                    CsPageLabelField(label: page.label, automatic: automaticPageLabel(page)) { label in
+                        var p = displayPage(i)
+                        guard p.isActive else { return }
+                        p.label = label
+                        applyDisplayPage(i, p)
+                    }
+                    .id(vm.selectedDevice)
+                } else {
+                    Color.clear.frame(height: 1)
+                }
+            }
+            .frame(width: Self.pageLabelWidth)
+
             if displayIsGraphic {
                 Toggle("Large value", isOn: Binding(
-                    get: { vm.csDisplayPages[i].isLarge },
+                    get: { displayPage(i).isLarge },
                     set: { on in
-                        var p = vm.csDisplayPages[i]
+                        var p = displayPage(i)
                         if on { p.flags |= CS_DPAGE_LARGE } else { p.flags &= ~CS_DPAGE_LARGE }
                         applyDisplayPage(i, p)
                     }))
@@ -7296,9 +6876,9 @@ struct ControlSurfacesSettingsTab: View {
                 // so the column stays whole and the tooltip says why.
                 let barAllowed = displayPageBarAllowed(Int(page.noun))
                 Toggle("Level bar", isOn: Binding(
-                    get: { vm.csDisplayPages[i].hasBar },
+                    get: { displayPage(i).hasBar },
                     set: { on in
-                        var p = vm.csDisplayPages[i]
+                        var p = displayPage(i)
                         if on { p.flags |= CS_DPAGE_BAR } else { p.flags &= ~CS_DPAGE_BAR }
                         applyDisplayPage(i, p)
                     }))
@@ -7325,7 +6905,7 @@ struct ControlSurfacesSettingsTab: View {
     /// The page's parameter, grouped into the same submenus as the Controls picker.
     private func displayPageNounMenu(_ i: Int) -> some View {
         let groups = nounGroups(of: displayPageNouns())
-        let current = Int(vm.csDisplayPages[i].noun)
+        let current = Int(displayPage(i).noun)
         return Menu {
             if groups.count <= 1 {
                 ForEach(groups.first?.nouns ?? [], id: \.self) { n in
@@ -7348,66 +6928,24 @@ struct ControlSurfacesSettingsTab: View {
         .fixedSize()
     }
 
-    /// The channel or group, and the band for a filter parameter; nothing for
-    /// a parameter with no target.
+    /// The channels, and the band for a filter parameter; nothing for a
+    /// parameter with no target.
     @ViewBuilder
     private func displayPageTargetPickers(_ i: Int) -> some View {
-        let page = vm.csDisplayPages[i]
+        let page = displayPage(i)
         if let nd = nounDesc(Int(page.noun)), nd.isTargeted {
-            Picker("", selection: Binding<CsTargetChoice>(
-                get: {
-                    let p = vm.csDisplayPages[i]
-                    return p.isGrouped ? .group(Int(p.target)) : .channel(Int(p.target))
-                },
-                set: { choice in
-                    var p = vm.csDisplayPages[i]
-                    switch choice {
-                    case .channel(let c): p.flags &= ~CS_DPAGE_GROUP; p.target = UInt8(c)
-                    case .group(let g):   p.flags |= CS_DPAGE_GROUP;  p.target = UInt8(g)
-                    }
-                    // The new channel or group may not offer the band.
-                    if nd.hasBand {
-                        let opts = bandOptions(noun: Int(p.noun), target: Int(p.target), grouped: p.isGrouped)
-                        if !opts.contains(Int(p.index)) { p.index = UInt8(opts.first ?? 0) }
-                    }
-                    applyDisplayPage(i, p)
-                })) {
-                Section(targetNounPlural(nd)) {
-                    ForEach(targetChoices(nd, noun: Int(page.noun)), id: \.self) { t in
-                        Text(targetName(nd, t)).tag(CsTargetChoice.channel(t))
-                    }
-                }
-                let usable = compatibleGroups(forNoun: Int(page.noun))
-                if !usable.isEmpty {
-                    Section("Groups") {
-                        ForEach(usable, id: \.self) { g in
-                            Text(groupMenuLabel(g)).tag(CsTargetChoice.group(g))
-                                .disabled(!groupApplies(g, noun: Int(page.noun)))
-                        }
-                    }
-                }
+            channelPicker(nd, noun: Int(page.noun), targets: page.targets, band: page.index) { targets in
+                var p = displayPage(i)
+                p.targets = targets
+                droppedChannels[.page(i)] = nil
+                applyDisplayPage(i, p)
             }
-            .labelsHidden()
-            .fixedSize()
-            // The page row is one line, so the affected members go in the tooltip.
-            .help(page.isGrouped ? groupAffectsText(noun: Int(page.noun), group: Int(page.target),
-                                                    band: Int(page.index)) : "")
-
             if nd.hasBand {
-                Picker("", selection: Binding(
-                    get: { Int(vm.csDisplayPages[i].index) },
-                    set: { band in
-                        var p = vm.csDisplayPages[i]
-                        p.index = UInt8(band)
-                        applyDisplayPage(i, p)
-                    })) {
-                    ForEach(bandOptions(noun: Int(page.noun), target: Int(page.target),
-                                        grouped: page.isGrouped), id: \.self) { band in
-                        Text(bandName(band)).tag(band)
-                    }
+                bandPicker(nd, noun: Int(page.noun), targets: page.targets, band: page.index) { band in
+                    var p = displayPage(i)
+                    p.index = band
+                    applyDisplayPage(i, p)
                 }
-                .labelsHidden()
-                .fixedSize()
             }
         }
     }
@@ -7425,11 +6963,10 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     private func setDisplayPageNoun(_ i: Int, _ newNoun: Int) {
-        guard newNoun != Int(vm.csDisplayPages[i].noun) else { return }
-        var p = vm.csDisplayPages[i]
+        var p = displayPage(i)
+        guard newNoun != Int(p.noun) else { return }
+        (p.targets, p.index) = retarget(p.targets, band: p.index, from: Int(p.noun), to: newNoun, row: .page(i))
         p.noun = UInt8(newNoun)
-        p.target = 0; p.index = 0
-        p.flags &= ~CS_DPAGE_GROUP
         // A bar needs a range to plot inside; switching to a switch or a mode
         // leaves it with none, and the device rejects the whole page rather than
         // ignoring the flag.
@@ -7456,6 +6993,13 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     private func applyDisplayPage(_ index: Int, _ page: CsDisplayPage) {
+        // The device refuses a page with no channel, so it waits here instead.
+        if page.isActive, channelProblem(noun: page.noun, targets: page.targets, band: page.index) != nil {
+            pageDrafts[index] = page
+            return
+        }
+        pageDrafts[index] = nil
+        if !page.isActive { droppedChannels[.page(index)] = nil }
         vm.csDisplayPages[index] = page
         vm.queueDisplayPage(index, page)
     }
@@ -7553,11 +7097,9 @@ struct ControlSurfacesSettingsTab: View {
             set: { newNoun in
                 guard newNoun != Int(drafts[slot].noun) else { return }
                 var b = drafts[slot]
+                (b.targets, b.index) = retarget(b.targets, band: b.index, from: Int(b.noun), to: newNoun,
+                                                row: .slot(slot))
                 b.noun = UInt8(newNoun)
-                // Reset the channel/band address; the new noun may address
-                // differently (or not at all).
-                b.target = 0
-                b.index = 0
                 let acts = validActions(type: Int(b.type), noun: newNoun)
                 if !acts.contains(Int(b.action)) {
                     b.action = UInt8(defaultAction(type: Int(b.type), noun: newNoun))
@@ -7726,7 +7268,8 @@ struct ControlSurfacesSettingsTab: View {
         }
         if Int(b.noun) == CS_NOUN_PAGE_VALUE { return pageValuePhrase(b) }
         if Int(b.noun) == CS_NOUN_DISPLAY_PAGE { return displayPagePhrase(b) }
-        let noun = nounName(Int(b.noun), forType: Int(b.type)) + targetSuffix(b)
+        let noun = nounName(Int(b.noun), forType: Int(b.type))
+            + targetSuffix(noun: b.noun, targets: b.targets, band: b.index)
         let isEnum = (nounDesc(Int(b.noun))?.kind ?? CS_KIND_BOOL) == CS_KIND_ENUM
         let press = pressWord(b)
         switch Int(b.action) {
@@ -7806,8 +7349,8 @@ struct ControlSurfacesSettingsTab: View {
         case CS_ACT_STEP:       return "Turn to move through the pages on screen."
         case CS_ACT_INC:        return "\(press) to show the next page."
         case CS_ACT_DEC:        return "\(press) to show the previous page."
-        case CS_ACT_SET:        return "\(press) to show a set page."
-        case CS_ACT_IND_EQUALS: return "Lights while a set page is on screen."
+        case CS_ACT_SET:        return "\(press) to show \(displayPageName(Int(b.value)))."
+        case CS_ACT_IND_EQUALS: return "Lights while \(displayPageName(Int(b.value))) is on screen."
         default:                return ""
         }
     }
@@ -7849,15 +7392,11 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    /// " (Output 1)" / " (Band 3)" suffix for a targeted binding's summary.
-    /// A grouped binding names the group instead of a channel - `target` means
-    /// something entirely different in that state.
-    private func targetSuffix(_ b: CsBinding) -> String {
-        guard let nd = nounDesc(Int(b.noun)), nd.isTargeted else { return "" }
-        var s = b.flags & CS_FLAG_GROUP != 0
-            ? " (\(vm.csGroupName(Int(b.target)))"
-            : " (\(targetName(nd, Int(b.target)))"
-        if nd.hasBand { s += ", \(bandName(Int(b.index)))" }
+    /// " (Output 1)" / " (All Outputs, Band 3)" suffix for a targeted summary.
+    private func targetSuffix(noun: UInt8, targets: UInt16, band: UInt8) -> String {
+        guard let nd = nounDesc(Int(noun)), nd.isTargeted else { return "" }
+        var s = " (" + vm.csChannelLayout.summary(targets, nd) { targetName(nd, $0) }
+        if nd.hasBand { s += ", \(bandName(Int(band)))" }
         return s + ")"
     }
 
@@ -7878,6 +7417,8 @@ struct ControlSurfacesSettingsTab: View {
         switch noun {
         case CS_NOUN_MACRO:
             return vm.csMacroName(value)
+        case CS_NOUN_DISPLAY_PAGE:
+            return displayPageMenuLabel(value)
         case CS_NOUN_PRESET:
             let name = (value >= 0 && value < vm.presetNames.count) ? vm.presetNames[value] : ""
             return name.isEmpty ? "Preset \(value + 1)" : "Preset \(value + 1) - \(name)"
@@ -7923,18 +7464,7 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    /// What a target picker is choosing between.  Every noun but the aux pair
-    /// addresses a channel; an aux noun addresses one of the auxiliary outputs,
-    /// which are not channels and can never take a group, so the picker has to
-    /// stop saying "Channel" for them.
-    private func targetNoun(_ nd: CsNounDesc) -> String {
-        nd.targetKind == CS_TARGET_AUX ? "Auxiliary Output" : "Channel"
-    }
-    private func targetNounPlural(_ nd: CsNounDesc) -> String {
-        nd.targetKind == CS_TARGET_AUX ? "Auxiliary Outputs" : "Channels"
-    }
-
-    /// Display name for a targeted noun's channel address (`target` byte).
+    /// Display name for a targeted noun's target, as a bit number of its mask.
     private func targetName(_ nd: CsNounDesc, _ target: Int) -> String {
         func dsp(_ c: Int) -> String {
             (c >= 0 && c < vm.channelNames.count && !vm.channelNames[c].isEmpty)
@@ -8048,6 +7578,9 @@ struct ControlSurfacesSettingsTab: View {
     /// Why a stored-but-enabled binding isn't running (from its slot health code).
     private func inactiveReason(_ slot: Int) -> String {
         let code = vm.csStatus.slotHealth(slot)
+        if code == CS_STATUS_INVALID_TARGET {
+            return "Not running: a selected channel is not available on this device. Choose other channels, then apply."
+        }
         let base = statusMessage(code).message
         return "Not running: \(base.lowercased()) Reassign the conflicting pin, then apply."
     }
@@ -8073,7 +7606,6 @@ struct ControlSurfacesSettingsTab: View {
         case CS_STATUS_FLASH_ERROR:     return ("The device could not write to flash", true)
         case CS_STATUS_IR_IN_USE:       return ("Another slot already holds the IR receiver (one per device)", true)
         case CS_STATUS_NO_IR:           return ("Add an IR receiver before learning a remote button", true)
-        case CS_STATUS_INVALID_GROUP:   return ("That group is empty, missing, or holds the wrong kind of channel", true)
         case CS_STATUS_INVALID_MACRO:   return ("Invalid macro or step count", true)
         case CS_STATUS_INVALID_STEP:    return ("A macro step isn't valid", true)
         case CS_STATUS_DISPLAY_IN_USE:  return ("Another slot already holds the display (one per device)", true)

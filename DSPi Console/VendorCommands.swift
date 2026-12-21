@@ -473,34 +473,32 @@ enum VC {
         static let NOUN_DESC = VendorCommand(0x0A11)
         /// Last deferred result, dirty flag, per-slot and IR status. GET.
         static let STATUS = VendorCommand(0x0A12)
-        /// Group and macro limits, validity and the running macro. GET.
+        /// Macro limits, validity and the running macro. GET.
         static let EXT_STATUS = VendorCommand(0x0A13)
         /// Persist the whole live configuration. SET.
         static let SAVE = VendorCommand(0x0A18)
         /// Discard the live preview and re-apply the stored configuration. SET.
         static let REVERT = VendorCommand(0x0A19)
-        /// One binding, live preview. GET and SET.
-        static let BINDING = VendorCommand(0x0A20)
         /// Slot name, NUL padded; a single NUL clears it. GET and SET.
         static let SLOT_NAME = VendorCommand(0x0A21)
         /// Pins a binding of one type in one slot could take: status, flags, generation, masks, shareable. GET.
         static let BINDING_PIN_AVAIL = VendorCommand(0x0A22)
-        /// One IR command, live preview. GET and SET.
-        static let IR_CMD = VendorCommand(0x0A30)
+        /// One binding, live preview. GET and SET.
+        static let BINDING = VendorCommand(0x0A23)
         /// Learn state, protocol and the last learned code. GET.
         static let IR_LEARN_STATUS = VendorCommand(0x0A31)
         /// Arm IR learn on the live receiver. SET.
         static let IR_LEARN_ARM = VendorCommand(0x0A32)
         /// Cancel IR learn. SET.
         static let IR_LEARN_CANCEL = VendorCommand(0x0A33)
-        /// One target group, live preview. GET and SET.
-        static let GROUP = VendorCommand(0x0A40)
-        /// Whole macro: header and every step. GET.
-        static let MACRO = VendorCommand(0x0A50)
+        /// One IR command, live preview. GET and SET.
+        static let IR_CMD = VendorCommand(0x0A34)
         /// Macro name and step count. GET and SET.
         static let MACRO_HEADER = VendorCommand(0x0A51)
+        /// Whole macro: header and every step. GET.
+        static let MACRO = VendorCommand(0x0A53)
         /// One macro step, address (step << 8) | macro. GET and SET.
-        static let MACRO_STEP = VendorCommand(0x0A52)
+        static let MACRO_STEP = VendorCommand(0x0A54)
         /// Run a macro; an empty macro is a no-op. SET.
         static let MACRO_FIRE = VendorCommand(0x0A58)
         /// Stop the running macro. SET.
@@ -515,10 +513,10 @@ enum VC {
         static let DISPLAY_CONFIG = VendorCommand(0x0A70)
         /// Display page count and model count. GET.
         static let DISPLAY_CAPS = VendorCommand(0x0A71)
-        /// One display page; all zero is empty. GET and SET.
-        static let DISPLAY_PAGE = VendorCommand(0x0A72)
         /// Link state, shown page, live model and I2C NAK count. GET.
         static let DISPLAY_STATUS = VendorCommand(0x0A73)
+        /// One display page with its label; all zero is empty. GET and SET.
+        static let DISPLAY_PAGE = VendorCommand(0x0A74)
     }
 
     /// UART and I2C control transports.
@@ -743,7 +741,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x07, name: "DYN", revision: 2),
         VendorPageInfo(number: 0x08, name: "FX", revision: 3),
         VendorPageInfo(number: 0x09, name: "MEAS", revision: 1),
-        VendorPageInfo(number: 0x0A, name: "CS", revision: 1),
+        VendorPageInfo(number: 0x0A, name: "CS", revision: 2),
         VendorPageInfo(number: 0x0B, name: "XPORT", revision: 1),
         VendorPageInfo(number: 0x0C, name: "CLOCK", revision: 1),
         VendorPageInfo(number: 0x0D, name: "RADIO", revision: 4),
@@ -1566,7 +1564,7 @@ extension VendorCommandRegistry {
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.CS.CAPS, pageName: "CS", name: "CAPS",
                           hasGet: true, hasSet: false, address: .none,
-                          getLength: .fixed(52), setMin: 0, setMax: 0,
+                          getLength: .fixed(51), setMin: 0, setMax: 0,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.CS.NOUN_DESC, pageName: "CS", name: "NOUN_DESC",
                           hasGet: true, hasSet: false, address: .csNoun,
@@ -1578,7 +1576,7 @@ extension VendorCommandRegistry {
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.CS.EXT_STATUS, pageName: "CS", name: "EXT_STATUS",
                           hasGet: true, hasSet: false, address: .none,
-                          getLength: .fixed(24), setMin: 0, setMax: 0,
+                          getLength: .fixed(12), setMin: 0, setMax: 0,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.CS.SAVE, pageName: "CS", name: "SAVE",
                           hasGet: false, hasSet: true, address: .none,
@@ -1588,10 +1586,6 @@ extension VendorCommandRegistry {
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
                           flags: [.deferred], build: nil),
-        VendorCommandInfo(command: VC.CS.BINDING, pageName: "CS", name: "BINDING",
-                          hasGet: true, hasSet: true, address: .csSlot,
-                          getLength: .fixed(24), setMin: 24, setMax: 24,
-                          flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.SLOT_NAME, pageName: "CS", name: "SLOT_NAME",
                           hasGet: true, hasSet: true, address: .csSlot,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
@@ -1600,9 +1594,9 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: false, address: .csSlotType,
                           getLength: .fixed(80), setMin: 0, setMax: 0,
                           flags: [], build: nil),
-        VendorCommandInfo(command: VC.CS.IR_CMD, pageName: "CS", name: "IR_CMD",
-                          hasGet: true, hasSet: true, address: .csSub,
-                          getLength: .fixed(16), setMin: 16, setMax: 16,
+        VendorCommandInfo(command: VC.CS.BINDING, pageName: "CS", name: "BINDING",
+                          hasGet: true, hasSet: true, address: .csSlot,
+                          getLength: .fixed(24), setMin: 24, setMax: 24,
                           flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.IR_LEARN_STATUS, pageName: "CS", name: "IR_LEARN_STATUS",
                           hasGet: true, hasSet: false, address: .none,
@@ -1616,18 +1610,18 @@ extension VendorCommandRegistry {
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
                           flags: [], build: nil),
-        VendorCommandInfo(command: VC.CS.GROUP, pageName: "CS", name: "GROUP",
-                          hasGet: true, hasSet: true, address: .csGroup,
+        VendorCommandInfo(command: VC.CS.IR_CMD, pageName: "CS", name: "IR_CMD",
+                          hasGet: true, hasSet: true, address: .csSub,
+                          getLength: .fixed(16), setMin: 16, setMax: 16,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.CS.MACRO_HEADER, pageName: "CS", name: "MACRO_HEADER",
+                          hasGet: true, hasSet: true, address: .csMacro,
                           getLength: .fixed(36), setMin: 36, setMax: 36,
                           flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.MACRO, pageName: "CS", name: "MACRO",
                           hasGet: true, hasSet: false, address: .csMacro,
                           getLength: .fixed(132), setMin: 0, setMax: 0,
                           flags: [], build: nil),
-        VendorCommandInfo(command: VC.CS.MACRO_HEADER, pageName: "CS", name: "MACRO_HEADER",
-                          hasGet: true, hasSet: true, address: .csMacro,
-                          getLength: .fixed(36), setMin: 36, setMax: 36,
-                          flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.MACRO_STEP, pageName: "CS", name: "MACRO_STEP",
                           hasGet: true, hasSet: true, address: .csMacroStep,
                           getLength: .fixed(12), setMin: 12, setMax: 12,
@@ -1660,14 +1654,14 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(4), setMin: 0, setMax: 0,
                           flags: [], build: nil),
-        VendorCommandInfo(command: VC.CS.DISPLAY_PAGE, pageName: "CS", name: "DISPLAY_PAGE",
-                          hasGet: true, hasSet: true, address: .csPage,
-                          getLength: .fixed(4), setMin: 4, setMax: 4,
-                          flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.DISPLAY_STATUS, pageName: "CS", name: "DISPLAY_STATUS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(8), setMin: 0, setMax: 0,
                           flags: [], build: nil),
+        VendorCommandInfo(command: VC.CS.DISPLAY_PAGE, pageName: "CS", name: "DISPLAY_PAGE",
+                          hasGet: true, hasSet: true, address: .csPage,
+                          getLength: .fixed(24), setMin: 24, setMax: 24,
+                          flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.XPORT.UART_CONFIG, pageName: "XPORT", name: "UART_CONFIG",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(8), setMin: 8, setMax: 8,

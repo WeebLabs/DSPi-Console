@@ -10,7 +10,12 @@ for every vendor command the Console sends.
 - `legacy_map.json` maps each 1.1.6 opcode to its 1.1.7 command, and carries
   the result-code to `PIN_CONFIG_*` status mapping.
 
-Copied from the firmware at commit `cfd3650`, for VBAN as a Wi-Fi input: `RADIO.VBAN_STATUS` and `RADIO.VBAN_NAME` (RADIO page revision 4). `INPUT.SOURCES` sends a change event, `NOTIFY_EVT_INPUT_SOURCES` 0x16, that is not in this registry; Console defines it in `Constants.swift` from the firmware's `notify.h`. A release must
+Copied from the firmware at commit `cfd3650`, for VBAN as a Wi-Fi input: `RADIO.VBAN_STATUS` and `RADIO.VBAN_NAME` (RADIO page revision 4). `INPUT.SOURCES` sends a change event, `NOTIFY_EVT_INPUT_SOURCES` 0x16, that is not in this registry; Console defines it in `Constants.swift` from the firmware's `notify.h`.
+
+The CS rows are ahead of that commit: they were updated by hand to CS page
+revision 2 (channel masks and page labels) and match the firmware's `cs.def`.
+
+A release must
 replace both files with the copies from the firmware tag whose UF2 images it
 bundles, then regenerate:
 
