@@ -933,6 +933,8 @@ struct ChannelRow: View {
     let color: Color
     let descriptor: String
     let isSelected: Bool
+    /// Shares settings with the open or hovered channel.
+    var isLinked: Bool = false
     let name: String
     /// Handed to the meter bar, which follows it; the row itself does not observe it.
     let meters: DSPMeterModel
@@ -980,7 +982,7 @@ struct ChannelRow: View {
         }
         .frame(height: rowHeight)
         .contentShape(Rectangle())
-        .background(isSelected ? Color.primary.opacity(0.05) : Color.clear)
+        .background(Color.primary.opacity(isSelected ? 0.09 : isLinked ? 0.045 : 0))
         .onChange(of: isRenaming) { renaming in
             if renaming {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -997,6 +999,8 @@ struct ChannelRow: View {
 struct OutputRow: View {
     let output: MatrixOutput
     let isSelected: Bool
+    /// Shares settings with the open or hovered channel.
+    var isLinked: Bool = false
     let name: String
     let isMuted: Bool
     /// Handed to the meter bar, which follows it; the row itself does not observe it.
@@ -1047,7 +1051,7 @@ struct OutputRow: View {
         }
         .frame(height: rowHeight)
         .contentShape(Rectangle())
-        .background(isSelected ? Color.primary.opacity(0.05) : Color.clear)
+        .background(Color.primary.opacity(isSelected ? 0.09 : isLinked ? 0.045 : 0))
         .onChange(of: isRenaming) { renaming in
             if renaming {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -1079,7 +1083,7 @@ struct ChannelSettingsView: View {
     @Binding var gainDB: Float
     @Binding var delayMS: Float
     @Binding var isMuted: Bool
-    var maxDelay: Float = 85
+    let maxDelay: Float
     var onGainDrag: ((Float) -> Void)? = nil
     var onDelayDrag: ((Float) -> Void)? = nil
 
@@ -1137,14 +1141,19 @@ struct ChannelSettingsView: View {
                         .font(.caption).fontWeight(.bold).foregroundColor(.secondary)
                     Spacer()
                     ValueField(label: "dB", value: localGain, width: 60) {
-                        localGain = $0
                         gainDB = $0
+                        localGain = gainDB
                     }
                 }
 
                 Slider(value: $localGain, in: -60...10) { editing in
                     isDraggingGain = editing
-                    if !editing { gainDB = localGain }
+                    if editing { vm.beginLinkableDrag() } else {
+                        gainDB = localGain
+                        vm.endLinkableDrag()
+                        // A linked channel at its limit can hold this one back.
+                        localGain = gainDB
+                    }
                 }
                 .controlSize(.small)
                 .frame(height: 24)
@@ -1153,7 +1162,7 @@ struct ChannelSettingsView: View {
                 }
                 .onAppear { localGain = gainDB }
                 .onChange(of: gainDB) { val in if !isDraggingGain { localGain = val } }
-                .onRightClick { localGain = 0; gainDB = 0 }
+                .onRightClick { gainDB = 0; localGain = gainDB }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -1168,14 +1177,18 @@ struct ChannelSettingsView: View {
                         .font(.caption).fontWeight(.bold).foregroundColor(.secondary)
                     Spacer()
                     ValueField(label: "ms", value: localDelay, width: 60) {
-                        localDelay = $0
                         delayMS = $0
+                        localDelay = delayMS
                     }
                 }
 
                 Slider(value: $localDelay, in: 0...maxDelay) { editing in
                     isDraggingDelay = editing
-                    if !editing { delayMS = localDelay }
+                    if editing { vm.beginLinkableDrag() } else {
+                        delayMS = localDelay
+                        vm.endLinkableDrag()
+                        localDelay = delayMS
+                    }
                 }
                 .controlSize(.small)
                 .frame(height: 24)
@@ -1184,7 +1197,7 @@ struct ChannelSettingsView: View {
                 }
                 .onAppear { localDelay = delayMS }
                 .onChange(of: delayMS) { val in if !isDraggingDelay { localDelay = val } }
-                .onRightClick { localDelay = 0; delayMS = 0 }
+                .onRightClick { delayMS = 0; localDelay = delayMS }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -1238,6 +1251,7 @@ struct ChannelSettingsView: View {
         .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
         .cornerRadius(10)
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.2), lineWidth: 1))
+        .onDisappear { if isDraggingGain || isDraggingDelay { vm.endLinkableDrag() } }
     }
 }
 
@@ -1353,65 +1367,11 @@ private struct InputRoutingRow: View {
     }
 }
 
-// MARK: - Per-Channel Preamp Control
-
-// MARK: - Input Pair Link Alert
-
-/// What the user chose when asked how to reconcile a mismatched pair.
-enum InputLinkChoice {
-    /// Copy this channel's filters and trim onto its partner, then link.
-    case keep(Int)
-    case cancel
-}
-
-enum InputLinkAlerts {
-    /// Ask which channel's settings to keep before linking a pair that doesn't
-    /// already match.  `pageChannel` is the input whose page the Link button
-    /// was clicked on, and it's offered first so the default keeps the tuning
-    /// the user is actually looking at.
-    static func showMismatchAlert(pageChannel: Int, partner: Int,
-                                  bandsDiffer: Bool, preampDiffers: Bool) -> InputLinkChoice {
-        let pageLabel = "IN\(pageChannel + 1)"
-        let partnerLabel = "IN\(partner + 1)"
-        let differences: String
-        switch (bandsDiffer, preampDiffers) {
-        case (true, true):  differences = "different filters and input trims"
-        case (true, false): differences = "different filters"
-        default:            differences = "different input trims"
-        }
-
-        let alert = NSAlert()
-        alert.messageText = "Inputs \(pageChannel + 1) and \(partner + 1) don't match"
-        alert.informativeText = """
-            These inputs have \(differences). Linking mirrors future edits across \
-            both channels, but it cannot merge settings that already differ.
-
-            Choose which channel's filters and trim to copy onto the other. This \
-            overwrites the other channel and cannot be undone.
-            """
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Keep \(pageLabel)")
-        alert.addButton(withTitle: "Keep \(partnerLabel)")
-        alert.addButton(withTitle: "Cancel")
-
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:  return .keep(pageChannel)
-        case .alertSecondButtonReturn: return .keep(partner)
-        default:                       return .cancel
-        }
-    }
-}
-
 // MARK: - Input Channel Header
 //
 // Top-of-page header for input channel pages.  Combines:
-//   • Link button - toggles this channel's adjacent pair (1/2, 3/4, 5/6, 7/8)
-//     in `vm.linkedInputPairs`, which (a) synchronizes the preamp dB values
-//     across both halves and (b) mirrors subsequent PEQ filter edits between
-//     them (mirroring is wired at the call site that dispatches filter updates).
 //   • Preamp slider with inline label and dB value field.
-//   • Clear PEQ button - resets all bands on this channel, and on its partner
-//     when the pair is linked.
+//   • Clear PEQ button - resets all bands on this channel.
 struct InputChannelHeader: View {
     let channel: Int  // input channel index (0 = L, 1 = R, 2..7 = surround)
     @ObservedObject var vm: DSPViewModel
@@ -1420,22 +1380,8 @@ struct InputChannelHeader: View {
     @State private var localPreamp: Float = 0
     @State private var isDragging = false
 
-    /// Adjacent pair this input belongs to, and the channel it pairs with.
-    private var pair: Int { channel / 2 }
-    private var partner: Int { channel ^ 1 }
-    /// A pair can only be linked while both of its channels are live.
-    private var pairAvailable: Bool { max(channel, partner) < vm.numMatrixInputs }
-    private var linked: Bool { vm.linkedPartner(of: channel) != nil }
-    /// "Link 1/2", "Link 3/4", … keyed to the sidebar's IN1..IN8 numbering.
-    private var pairLabel: String { "\(min(channel, partner) + 1)/\(max(channel, partner) + 1)" }
-
-    // Fixed label widths keep both pills the same size whatever their state:
-    // the link icon swaps glyphs and the clear label gains the pair number.
-    // Sized to the widest variants ("Link 3/4" 39.7pt, "Clear 7/8 PEQ" 68.0pt
-    // at caption/medium) plus a little slack.
-    private let linkIconWidth: CGFloat = 14
-    private let linkLabelWidth: CGFloat = 42
-    private let clearLabelWidth: CGFloat = 70
+    /// Clearing reaches the linked channels as well.
+    private var linked: Bool { vm.channelLinks.link(for: .eq, channel: channel) != nil }
 
     var body: some View {
         // Three sections separated by Dividers, mirroring the output channel
@@ -1443,42 +1389,6 @@ struct InputChannelHeader: View {
         // 12-pt horizontal / 8-pt vertical padding so dividers extend the
         // full card height.
         HStack(spacing: 0) {
-            // LINK section (hidden when this input's partner isn't live)
-            if pairAvailable {
-                Button(action: toggleLink) {
-                    HStack(spacing: 6) {
-                        Image(systemName: linked ? "link" : "link.badge.plus")
-                            .font(.caption).fontWeight(.medium)
-                            .frame(width: linkIconWidth)
-                        Text("Link \(pairLabel)")
-                            .font(.caption).fontWeight(.medium)
-                            .fixedSize()
-                            .frame(width: linkLabelWidth)
-                    }
-                    .foregroundColor(linked ? .accentColor : .secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(linked ? Color.accentColor.opacity(0.18) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(
-                                linked ? Color.accentColor.opacity(0.45) : Color.gray.opacity(0.3),
-                                lineWidth: 1
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .help(linked ? "Unlink \(pairLabel) (preamp & PEQ stay independent)"
-                             : "Link \(pairLabel) (preamp & PEQ edits mirrored)")
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-
-                Divider()
-            }
-
             // PREAMP section — label, slider, value.  Inner HStack uses 6-pt
             // spacing to tighten the slider→value gap.  Spacers on either
             // side of the content keep the preamp visually centered within
@@ -1493,36 +1403,32 @@ struct InputChannelHeader: View {
                 HStack(spacing: 6) {
                     Slider(value: $localPreamp, in: -60...10) { editing in
                         isDragging = editing
-                        if !editing { vm.setPreampChannel(channel: channel, db: localPreamp) }
+                        if editing { vm.beginLinkableDrag() } else {
+                            vm.setPreampChannel(channel: channel, db: localPreamp)
+                            vm.endLinkableDrag()
+                            // A linked channel at its limit can hold this one back.
+                            localPreamp = vm.preampDB[channel]
+                        }
                     }
                     .controlSize(.small)
                     .frame(height: 24)
                     .onChange(of: localPreamp) { val in
-                        if isDragging {
-                            vm.sendPreampChannelToDevice(channel: channel, db: val)
-                            if let mirror = vm.linkedPartner(of: channel) {
-                                // Update the partner's @Published value so its
-                                // sidebar peak meter / cards reflect the mirrored value
-                                // immediately during drag.
-                                let rounded = (val * 10).rounded() / 10
-                                vm.preampDB[mirror] = rounded == -0.0 ? 0.0 : rounded
-                            }
-                        }
+                        if isDragging { vm.sendPreampChannelToDevice(channel: channel, db: val) }
                     }
                     .onAppear { localPreamp = vm.preampDB[channel] }
                     .onChange(of: vm.preampDB) { newArr in
                         if !isDragging { localPreamp = newArr[channel] }
                     }
                     .onRightClick {
-                        localPreamp = 0
                         vm.setPreampChannel(channel: channel, db: 0)
+                        localPreamp = vm.preampDB[channel]
                     }
 
                     // Value field is sized to comfortably fit "-60.0" (the slider's
                     // most negative value) plus the "dB" label without slack.
                     ValueField(label: "dB", value: localPreamp, width: 44) { v in
-                        localPreamp = v
                         vm.setPreampChannel(channel: channel, db: v)
+                        localPreamp = vm.preampDB[channel]
                     }
                 }
                 .frame(maxWidth: 320)
@@ -1537,10 +1443,9 @@ struct InputChannelHeader: View {
 
             // CLEAR PEQ section
             Button(action: onClearPEQ) {
-                Text(linked ? "Clear \(pairLabel) PEQ" : "Clear PEQ")
+                Text("Clear PEQ")
                     .font(.caption).fontWeight(.medium)
                     .fixedSize()
-                    .frame(width: clearLabelWidth)
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 8)
@@ -1554,7 +1459,7 @@ struct InputChannelHeader: View {
                     )
             }
             .buttonStyle(.plain)
-            .help(linked ? "Reset all PEQ bands on both channels of the linked pair"
+            .help(linked ? "Reset the PEQ bands of this input and of the channels linked with it"
                          : "Reset all PEQ bands on this input")
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -1563,115 +1468,9 @@ struct InputChannelHeader: View {
         .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
         .cornerRadius(10)
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.2), lineWidth: 1))
+        .onDisappear { if isDragging { vm.endLinkableDrag() } }
     }
 
-    private func toggleLink() {
-        guard pairAvailable else { return }
-
-        if vm.isInputPairLinked(pair) {
-            vm.setInputPairLinked(pair, false)
-            vm.refreshLinkedVisibility()
-            return
-        }
-
-        // Linking only mirrors future edits, so a pair that already differs
-        // has to be reconciled here - otherwise "linked" would quietly mean
-        // "still mismatched on every band nobody happens to touch".  Matching
-        // channels link with no prompt at all.
-        let mismatch = vm.inputPairMismatch(channel, partner)
-        if mismatch.bands || mismatch.preamp {
-            let choice = InputLinkAlerts.showMismatchAlert(
-                pageChannel: channel, partner: partner,
-                bandsDiffer: mismatch.bands, preampDiffers: mismatch.preamp)
-            switch choice {
-            case .cancel:
-                return
-            case .keep(let keeper):
-                vm.syncInputPair(from: keeper, to: keeper == channel ? partner : channel)
-            }
-        }
-
-        vm.setInputPairLinked(pair, true)
-        // Re-evaluate which curves are shown on the graph so toggling link
-        // while this input is selected updates immediately.
-        vm.refreshLinkedVisibility()
-    }
-}
-
-// MARK: - Per-Channel Preamp Control (legacy)
-
-struct PreampControlView: View {
-    let channel: Int  // 0 = L, 1 = R
-    @ObservedObject var vm: DSPViewModel
-
-    @State private var localPreamp: Float = 0
-    @State private var isDragging = false
-
-    private var linked: Bool { vm.linkedPartner(of: channel) != nil }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Label("Preamp", systemImage: "dial.low.fill")
-                            .font(.caption).fontWeight(.bold).foregroundColor(.secondary)
-
-                        Button(action: {
-                            let nowLinked = !vm.isInputPairLinked(channel / 2)
-                            vm.setInputPairLinked(channel / 2, nowLinked)
-                            if nowLinked {
-                                // Sync other channel to this channel's value
-                                vm.setPreampChannel(channel: channel ^ 1, db: vm.preampDB[channel])
-                            }
-                        }) {
-                            Image(systemName: linked ? "link" : "link.badge.plus")
-                                .font(.caption2)
-                                .foregroundColor(linked ? .accentColor : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(linked ? "Unlink L/R preamp" : "Link L/R preamp")
-                    }
-                    ValueField(label: "dB", value: localPreamp, width: 60) {
-                        localPreamp = $0
-                        vm.setPreampChannel(channel: channel, db: $0)
-                    }
-                }
-                .frame(width: 100, alignment: .leading)
-
-                Slider(value: $localPreamp, in: -60...10) { editing in
-                    isDragging = editing
-                    if !editing {
-                        vm.setPreampChannel(channel: channel, db: localPreamp)
-                    }
-                }
-                .onChange(of: localPreamp) { val in
-                    if isDragging {
-                        vm.sendPreampChannelToDevice(channel: channel, db: val)
-                        if let mirror = vm.linkedPartner(of: channel) {
-                            // Update other channel's @Published value so its view updates
-                            let rounded = (val * 10).rounded() / 10
-                            vm.preampDB[mirror] = rounded == -0.0 ? 0.0 : rounded
-                        }
-                    }
-                }
-                .onAppear { localPreamp = vm.preampDB[channel] }
-                .onChange(of: vm.preampDB) { newArr in
-                    if !isDragging { localPreamp = newArr[channel] }
-                }
-                .onRightClick {
-                    localPreamp = 0
-                    vm.setPreampChannel(channel: channel, db: 0)
-                }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity)
-        }
-        .frame(height: 60)
-        .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
-        .cornerRadius(10)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.gray.opacity(0.2), lineWidth: 1))
-    }
 }
 
 // MARK: - Filter List
@@ -1848,6 +1647,9 @@ struct FilterListView: View {
     /// on a click of the number, and follow a graph drag live.
     var graphSelection: PeqGraphSelection? = nil
     var liveReadouts: PeqLiveReadouts? = nil
+    /// Whether a band is shared with linked channels, or nil when there is no choice to offer.
+    var bandLinked: ((Int) -> Bool?)? = nil
+    var onBandLink: ((Int, Bool) -> Void)? = nil
 
     var body: some View {
         // ScrollView contains the full list of rows.  Header and footer are
@@ -1875,6 +1677,11 @@ struct FilterListView: View {
                             liveReadouts: index < PeqLiveReadouts.bands ? liveReadouts : nil,
                             isBandActive: { bands.indices.contains($0) && bands[$0].type != .flat }
                         )
+                        .contextMenu {
+                            if let linked = bandLinked?(index) {
+                                Button(linked ? "Unlink This Band" : "Link This Band") { onBandLink?(index, !linked) }
+                            }
+                        }
                     }
                 }
                 .background {

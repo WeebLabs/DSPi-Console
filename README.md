@@ -35,6 +35,7 @@ This README is the user guide for Console. It explains every part of the app and
   - [Filter Types](#filter-types)
   - [Crossover Bands](#crossover-bands)
   - [Linkwitz Transform](#linkwitz-transform)
+  - [Linking Channels](#linking-channels)
   - [Copying Channel Settings](#copying-channel-settings)
   - [Value Fields and Sliders](#value-fields-and-sliders)
 - [The Response Graph](#the-response-graph)
@@ -243,9 +244,9 @@ Each row shows the channel's name, a live level meter in the channel's colour, a
 
 **Meters and clipping.** When a channel clips, a small red marker appears at the right end of its meter. It clears itself 10 seconds after the last clip. The meter of a muted output is drawn faded.
 
-**Linked inputs.** When an input pair is linked (see [Input Channel Pages](#input-channel-pages)), both rows highlight together.
+**Linked channels.** Opening a channel, or pointing at its row, faintly highlights the channels linked with it. See [Linking Channels](#linking-channels).
 
-**Curve visibility.** Opening a channel page shows only that channel's curve (and its linked partner's). Returning to the Dashboard restores whichever curves you had shown there.
+**Curve visibility.** Opening a channel page shows only that channel's curve and those of the channels linked with it. Returning to the Dashboard restores whichever curves you had shown there.
 
 ### Quick-Access Buttons
 
@@ -327,14 +328,7 @@ Each input channel has 10 parametric EQ (PEQ) bands. Each output channel has 10 
 
 The header card of an input page holds three controls.
 
-**Link** (for example **Link 1/2** or **Link 3/4**) joins an input to its neighbour as a stereo pair. It appears only when both inputs of the pair are live.
-- While a pair is linked, any preamp change or filter edit on one channel is copied to the other. That includes band edits, bypass, clearing and pasting. Opening either channel shows both curves.
-- If the two channels already have different filters or trims when you link them, Console asks which one to keep. Choose **Keep IN1** or **Keep IN2** (or whichever pair you are linking) to copy that channel's settings onto the other, or **Cancel**. Copying overwrites the other channel.
-- Inputs 1 and 2 are linked by default. Console remembers links for each device. A link is paused, but not forgotten, while fewer inputs are active.
-
-**Preamp** sets the input gain before the filters, from -60 dB to +10 dB, in 0.1 dB steps. Drag the slider or type a value. Right-click the slider to reset it to 0 dB. If you boost with EQ, lower the preamp by a similar amount so loud passages don't clip.
-
-**Clear PEQ** (or **Clear 1/2 PEQ** on a linked pair) sets every PEQ band on the input to Off at once. It does not ask for confirmation.
+**Clear PEQ** sets every PEQ band on the input to Off at once, and the shared bands of any input [linked](#linking-channels) with it. It does not ask for confirmation.
 
 Below the header is the [band list](#the-band-list).
 
@@ -349,7 +343,7 @@ The settings card of an output page holds, from left to right:
    - The **dB** field sets the level at which that input feeds this output. You can set it before connecting. Right-click it to reset it to 0 dB.
    - **INV** inverts the polarity of that input on this output. It turns orange when active.
 2. **GAIN**: the output level, from -60 dB to +10 dB in 0.1 dB steps. Right-click the slider to reset it to 0 dB.
-3. **DELAY**: delays this output so that speakers at different distances arrive at your ears together. The range is 0 to 42 ms on the RP2040 and 0 to 85 ms on the RP2350. Delay is applied in whole milliseconds. Sound travels about 34 cm (13.5 inches) per millisecond, so delay the nearer speaker by its distance difference divided by that figure. Right-click the slider to reset it to 0.
+3. **DELAY**: delays this output so that speakers at different distances arrive at your ears together. The range is 0 to 21 ms on the RP2040 and 0 to 42 ms on the RP2350. At a 96 kHz sample rate the device can delay only half as long, so values above 10 ms (RP2040) or 21 ms (RP2350) have no further effect. Delay is applied in whole milliseconds. Sound travels about 34 cm (13.5 inches) per millisecond, so delay the nearer speaker by its distance difference divided by that figure. Right-click the slider to reset it to 0.
 4. **Mute**: the speaker icon mutes the output. It turns red with a slash while muted.
 5. **Output limiter**: the gauge icon under the mute button. See [Output Limiter](#output-limiter).
 
@@ -450,6 +444,31 @@ When a band is set to **Linkwitz Transform**, its FREQ column shows a sliders ic
 
 When you first switch a band to Linkwitz Transform, the target starts equal to the driver values, so it has no effect until you change fp or Qp.
 
+### Linking Channels
+
+A link makes channels share settings, so changing one changes the others. The DSPi does this itself, so knobs, remotes and other apps behave the same. Links are saved with the preset. Inputs 1 and 2 are linked in a new preset.
+
+The link control sits above the response graph on a channel page. It reads **Linked** with a blue icon, or **Link** in grey. An orange icon means some shared settings don't match.
+
+**To link channels**, click **Link**, then **Link with** the stereo partner, or tick other channels and click **Link**. A link holds inputs or outputs, never both.
+
+**To change a link**, click **Linked**.
+
+| Setting | What it does |
+|---|---|
+| **Name** | Names the link, up to 15 characters. Control Surfaces shows this name. |
+| **Channels** | Adds or removes channels. |
+| **EQ** | Shares the PEQ bands. Click a band's number to keep that band separate. |
+| **Crossover**, **Mute** | Shared exactly. Outputs only. |
+| **Preamp** or **Gain**, and **Delay** | Shared as a move or as a value. With **Keep differences between channels** on, the channels move together and stop when the first one reaches its limit. With it off, they all have the same value. Delay is for outputs only and is off in a new link. |
+| **Limiter** | Puts the link's outputs in one limiter link group. See [Output Limiter](#output-limiter). |
+| **Unlink** | Removes the link. Every channel keeps its current settings. |
+
+- **Moving one channel alone.** Hold Option when you start dragging a preamp, gain or delay slider on the channel page. This works while the link keeps differences.
+- **One band alone.** Right-click a band in the band list and choose **Unlink This Band**.
+- **Settings that differ.** If channels must share a setting but differ, Console asks which channel to keep and copies its settings to the others.
+- **Several links.** A channel can be in several links, but each setting follows only one. Console offers to move a setting that another link already shares. The **+** button adds a link. There are 12 in each preset.
+
 ### Copying Channel Settings
 
 You can copy one channel's settings and paste them onto another. This uses Console's own clipboard, not the Mac clipboard.
@@ -462,7 +481,7 @@ You can copy one channel's settings and paste them onto another. This uses Conso
 | An input | Its 10 PEQ bands. The preamp is not copied. |
 | An output | Its PEQ bands, crossover bands, gain, delay and mute. |
 
-Pasting always replaces all 10 PEQ bands. Pasting onto a linked input also updates its partner. Crossover, gain, delay and mute are pasted only when both source and destination are outputs.
+Pasting always replaces all 10 PEQ bands. Pasting onto a linked channel also updates the channels that share those settings. Crossover, gain, delay and mute are pasted only when both source and destination are outputs.
 
 The [Matrix Mixer](#matrix-mixer) column headers offer the same Copy and Paste Parameters commands.
 
@@ -488,7 +507,7 @@ The response graph at the top of the main window shows the frequency response of
 - The horizontal axis is frequency, on a logarithmic scale, labelled from 20 Hz to 20k (20 kHz). The vertical axis is level in dB. A brighter line marks 0 dB, which means no change.
 - Each visible channel is drawn in its own colour. When several channels have identical curves, Console draws them as one line with a colour gradient.
 - An output's curve includes its crossover and its output gain.
-- On a channel page, the selected channel is drawn as a solid curve with band dots (see [On-Graph Filter Editing](#on-graph-filter-editing)). Other visible channels, such as a linked partner, are drawn dashed.
+- On a channel page, the selected channel is drawn as a solid curve with band dots (see [On-Graph Filter Editing](#on-graph-filter-editing)). Other visible channels, such as linked ones, are drawn dashed and dimmer.
 - If **Phase Response** is on, the selected channel's phase is drawn as a dotted grey line, with the phase scale on the right edge.
 - If the spectrum display is on, the live audio spectrum is drawn behind the curves. See [Spectrum Display](#spectrum-display).
 - Without a connected device the grid stays but the curves fade out.
@@ -588,7 +607,7 @@ On-graph editing works when all of these are true:
 - The channel's curve is visible (its sidebar pill is not grey).
 - In the pop-out window, **Follow Channel Selection** is on.
 
-The graph edits the channel whose page is open. To edit another channel, click it in the sidebar. Only PEQ bands appear as dots. On output pages, crossover bands shape the curve but are edited in the [XO tab](#crossover-bands). On a linked input pair, every graph edit is copied to the partner channel.
+The graph edits the channel whose page is open. To edit another channel, click it in the sidebar. Only PEQ bands appear as dots. On output pages, crossover bands shape the curve but are edited in the [XO tab](#crossover-bands). On a linked channel, edits to shared bands also reach the channels linked with it.
 
 ### Hovering
 
@@ -1016,7 +1035,7 @@ The window resizes itself when the number of rows changes. With 8 inputs it can 
 |---|---|
 | **ENABLE** | Turns the output on (blue) or off (grey). Disabling unused outputs saves processing power. Disabled outputs are greyed in the matrix and hidden from the sidebar. |
 | **GAIN** | Output level, from -60 to +12 dB. This is the same value as GAIN on the output's channel page. |
-| **DELAY** | Output delay in milliseconds, up to 42 ms (RP2040) or 85 ms (RP2350). Applied in whole milliseconds. |
+| **DELAY** | Output delay in milliseconds, up to 21 ms (RP2040) or 42 ms (RP2350). Applied in whole milliseconds. |
 | **MUTE** | Mutes the output (red speaker) or unmutes it. |
 
 **The PDM subwoofer output shares a processor core** with the higher-numbered outputs: outputs 3 to 8 on the RP2350, or 3 and 4 on the RP2040. Only one side can run at a time. Enabling one side shows a warning that the other will be disabled. Choose **Enable PDM** or **Disable PDM** to confirm, or **Cancel**. An orange ENABLE button, or orange rings in the PDM column, mark where a conflict would occur.
@@ -1612,9 +1631,12 @@ One control can drive several channels as a unit. For example, you could mute a 
 
 Click **Channels** and tick the ones you want. The list stays open while you choose, and shows only the channels the function can affect. **All** and **None** change the whole list, and the **Pair** checkbox beside a row selects or clears both of its channels. When the function takes inputs and outputs, **Inputs** and **Outputs** select only that kind. At least one channel is needed to apply.
 
+[Linked](#linking-channels) channels appear as one row when their link shares the setting the control changes, because the DSPi moves them together. Ticking that row stores every channel in it, so the control still reaches them all in a preset without the link. Outputs in one limiter link group appear the same way for limiter settings.
+
 Inputs have no crossover bands, so the **Band** menu lists them only while every selected channel is an output.
 
 - Step controls (encoders and buttons) move every channel from its own value, so the balance between them is kept.
+- A knob, or a button that sets a value, moves linked channels that keep their differences by their average.
 - A knob moves the channels' average unless **Match Channels Exactly** is on (see [Options and Wiring Sense](#options-and-wiring-sense)).
 - Changing the function keeps the channels that still fit, and the card names any it removed.
 

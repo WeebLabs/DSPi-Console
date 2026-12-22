@@ -347,6 +347,7 @@ struct BodePlotView: View {
                         BodeLineShape(magnitudes: mags, dbTop: dbTop, dbBottom: dbBottom, minFreq: minFreq, maxFreq: maxFreq)
                             .stroke(entries[0].color, style: style)
                     }
+                    .opacity(anyActive ? 1 : 0.6)
                     .animation(.spring(response: 0.2, dampingFraction: 0.8), value: mags)
                 } else {
                     // Multiple overlapping channels - gradient
@@ -370,6 +371,7 @@ struct BodePlotView: View {
                         BodeLineShape(magnitudes: mags, dbTop: dbTop, dbBottom: dbBottom, minFreq: minFreq, maxFreq: maxFreq)
                             .stroke(gradient, style: StrokeStyle(lineWidth: lineWidth * 1.25, dash: dashPattern))
                     }
+                    .opacity(anyActive ? 1 : 0.6)
                     .animation(.spring(response: 0.2, dampingFraction: 0.8), value: mags)
                 }
             }

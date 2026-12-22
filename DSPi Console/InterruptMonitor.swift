@@ -624,6 +624,11 @@ private enum ParamOffsetDecoder {
             }
         }
 
+        if sz == ChannelLink.size, off >= BULK_LINKS_OFFSET, let link = ChannelLink(payload) {
+            let value = link.isActive ? "channels \(csTargetList(link.channels)) settings 0x\(String(link.settings.rawValue, radix: 16))" : "empty"
+            return ("links[\((off - BULK_LINKS_OFFSET) / ChannelLink.size)]", value)
+        }
+
         // Fallback — unknown offset
         return (String(format: "offset=0x%04X size=%d", off, sz), fmtHex(payload))
     }

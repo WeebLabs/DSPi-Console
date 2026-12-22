@@ -3970,7 +3970,7 @@ struct ControlSurfacesSettingsTab: View {
             let aux = nd.targetKind == CS_TARGET_AUX
             settingRow(title: aux ? "Auxiliary Output" : "Channels",
                        detail: aux ? "Which auxiliary output \(subject) affects."
-                                   : vm.csChannelLayout.collapsedNames(targets, nd) { targetName(nd, $0) }
+                                   : vm.csChannelLayout.collapsedNames(targets, nd, noun: Int(noun), band: Int(band)) { targetName(nd, $0) }
                                        ?? "Which channels \(subject) affects.",
                        icon: "square.stack.3d.up") {
                 channelPicker(nd, noun: Int(noun), targets: targets, band: band) {
@@ -5450,7 +5450,12 @@ struct ControlSurfacesSettingsTab: View {
         // shape of control: ADJUST is the only action where matching differs
         // from moving together, and any/all needs an on/off condition.
         if b.targets.nonzeroBitCount > 1 {
-            if action == CS_ACT_ADJUST && kind == CS_KIND_CONTINUOUS {
+            // Matching one link would only erase its differences.  A flag already
+            // set stays reachable so it can be turned off.
+            let oneLink = nounDesc(Int(b.noun)).map {
+                vm.csChannelLayout.isOneLink(b.targets, $0, noun: Int(b.noun), band: Int(b.index))
+            } ?? false
+            if action == CS_ACT_ADJUST && kind == CS_KIND_CONTINUOUS && (!oneLink || b.flags & CS_FLAG_MATCH_ABS != 0) {
                 flagToggle(slot, CS_FLAG_MATCH_ABS,
                            title: "Match Channels Exactly",
                            detail: "Drive every channel to the same value. Off keeps the offsets between them, moving their average to the knob.",
@@ -6729,7 +6734,7 @@ struct ControlSurfacesSettingsTab: View {
         if !page.label.isEmpty, CsPageLabel.drawsTitle(Int(page.noun)) { return page.label }
         let noun = nounName(Int(page.noun), forType: CS_TYPE_NONE)
         guard let nd = nounDesc(Int(page.noun)), nd.isTargeted else { return noun }
-        let channels = vm.csChannelLayout.summary(page.targets, nd) { targetName(nd, $0) }
+        let channels = vm.csChannelLayout.summary(page.targets, nd, noun: Int(page.noun), band: Int(page.index)) { targetName(nd, $0) }
         if nd.hasBand { return "\(channels) \(bandName(Int(page.index))) \(noun)" }
         return "\(channels) \(noun)"
     }
@@ -6940,7 +6945,7 @@ struct ControlSurfacesSettingsTab: View {
     @ViewBuilder
     private func displayPageChannelDetail(_ page: CsDisplayPage) -> some View {
         if let nd = nounDesc(Int(page.noun)), nd.isTargeted {
-            let names = vm.csChannelLayout.collapsedNames(page.targets, nd) { targetName(nd, $0) }
+            let names = vm.csChannelLayout.collapsedNames(page.targets, nd, noun: Int(page.noun), band: Int(page.index)) { targetName(nd, $0) }
             let hidden = vm.csChannelLayout.inputsHideCrossover(page.targets, nd, noun: Int(page.noun))
             let lines = [names, hidden ? Self.crossoverNeedsOutputs : nil].compactMap { $0 }
             if !lines.isEmpty {
@@ -7420,7 +7425,7 @@ struct ControlSurfacesSettingsTab: View {
     /// " (Output 1)" / " (All Outputs, Band 3)" suffix for a targeted summary.
     private func targetSuffix(noun: UInt8, targets: UInt16, band: UInt8) -> String {
         guard let nd = nounDesc(Int(noun)), nd.isTargeted else { return "" }
-        var s = " (" + vm.csChannelLayout.summary(targets, nd) { targetName(nd, $0) }
+        var s = " (" + vm.csChannelLayout.summary(targets, nd, noun: Int(noun), band: Int(band)) { targetName(nd, $0) }
         if nd.hasBand { s += ", \(bandName(Int(band)))" }
         return s + ")"
     }

@@ -17,8 +17,8 @@ final class AdatWireTests: XCTestCase {
 
     /// WireAdatConfig (8 bytes) sits between the crossovers and psybass.
     func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 38)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 5920)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 39)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 6208)
         XCTAssertEqual(BULK_ADAT_OFFSET, 5508)
         XCTAssertEqual(BULK_ADAT_OFFSET + 8, BULK_PSYBASS_OFFSET)
         // It sits immediately after the crossover section (crossovers[16][4]).

@@ -288,7 +288,7 @@ struct MatrixMixerView: View {
                     CompactDelayField(delay: Binding(
                         get: { vm.outputDelayMS[idx] },
                         set: { vm.setOutputDelay(output: idx, ms: $0) }
-                    ), maxDelay: vm.platformName == "RP2040" ? 42 : 85)
+                    ), maxDelay: vm.maxOutputDelay)
                     .frame(width: columnWidth, height: 30)
                     .opacity(vm.outputEnabled[idx] ? 1.0 : 0.3)
                 }
@@ -531,7 +531,7 @@ struct CompactGainField: View {
 
 struct CompactDelayField: View {
     @Binding var delay: Float
-    var maxDelay: Float = 85
+    let maxDelay: Float
     @State private var text: String = ""
     @FocusState private var isFocused: Bool
 

@@ -81,7 +81,7 @@ enum VC {
         static let OUTPUT_CONFIG_SAVE = VendorCommand(0x0221)
         /// Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written. SET.
         static let FACTORY_RESET = VendorCommand(0x0230)
-        /// WireBulkParams V38; a SET must be the whole struct. GET and SET.
+        /// WireBulkParams V39; a SET must be the whole struct. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
         /// WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order. GET and SET.
         static let ALL_PARAMS_CHUNK = VendorCommand(0x0241)
@@ -632,6 +632,19 @@ enum VC {
         static let BT_APTX_STATUS = VendorCommand(0x0D5B)
     }
 
+    /// Channel links and single-channel moves within a link.
+    enum LINK {
+        static let page: UInt8 = 0x0E
+        /// One link, wValue 0-11: u16 channels, u8 settings, u8 keep differences, u16 EQ bands, u16 zero, 16-byte name; no channels clears it, VC_ERR_STATE when another link holds a setting. GET and SET.
+        static let ENTRY = VendorCommand(0x0E10)
+        /// Copy the identical settings of link wValue from channel u8 to its other channels. SET.
+        static let MATCH = VendorCommand(0x0E11)
+        /// Trim or gain of one channel, f32 dB, leaving its link behind; VC_ERR_STATE when the link holds gain identical. GET and SET.
+        static let CHANNEL_GAIN = VendorCommand(0x0E20)
+        /// Delay of one output, f32 ms, leaving its link behind; VC_ERR_STATE when the link holds delay identical. GET and SET.
+        static let CHANNEL_DELAY = VendorCommand(0x0E21)
+    }
+
     /// Bench and diagnostic commands with no stability promise.
     enum DIAG {
         static let page: UInt8 = 0xF0
@@ -759,6 +772,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x0B, name: "XPORT", revision: 1),
         VendorPageInfo(number: 0x0C, name: "CLOCK", revision: 1),
         VendorPageInfo(number: 0x0D, name: "RADIO", revision: 4),
+        VendorPageInfo(number: 0x0E, name: "LINK", revision: 1),
         VendorPageInfo(number: 0xF0, name: "DIAG", revision: 1),
     ]
 
@@ -886,7 +900,7 @@ extension VendorCommandRegistry {
                           flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS, pageName: "STORE", name: "ALL_PARAMS",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(5920), setMin: 0, setMax: 0,
+                          getLength: .fixed(6208), setMin: 0, setMax: 0,
                           flags: [.bulk, .deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS_CHUNK, pageName: "STORE", name: "ALL_PARAMS_CHUNK",
                           hasGet: true, hasSet: true, address: .offset,
@@ -1872,6 +1886,22 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(32), setMin: 0, setMax: 0,
                           flags: [], build: "defined(DSPI_RADIO) && defined(DSPI_BT_APTX)"),
+        VendorCommandInfo(command: VC.LINK.ENTRY, pageName: "LINK", name: "ENTRY",
+                          hasGet: true, hasSet: true, address: .index,
+                          getLength: .fixed(24), setMin: 24, setMax: 24,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.LINK.MATCH, pageName: "LINK", name: "MATCH",
+                          hasGet: false, hasSet: true, address: .index,
+                          getLength: .none, setMin: 1, setMax: 1,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.LINK.CHANNEL_GAIN, pageName: "LINK", name: "CHANNEL_GAIN",
+                          hasGet: true, hasSet: true, address: .channel,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.LINK.CHANNEL_DELAY, pageName: "LINK", name: "CHANNEL_DELAY",
+                          hasGet: true, hasSet: true, address: .output,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.DIAG.CLOCK_DIAG, pageName: "DIAG", name: "CLOCK_DIAG",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .variable, setMin: 0, setMax: 0,

@@ -123,11 +123,14 @@ final class CommandRouter {
     /// structure, pins, storage, radio, measurement and diagnostics keep every write.
     static func coalescesRepeats(_ request: LinkCmdRequest) -> Bool {
         guard request.direction == .set, !request.payload.isEmpty,
-              coalescingPages.contains(UInt8(truncatingIfNeeded: request.commandID >> 8)),
+              coalescingPages.contains(UInt8(truncatingIfNeeded: request.commandID >> 8))
+                || coalescingLinkCommands.contains(request.commandID),
               let info = VendorCommandRegistry.info(for: VendorCommand(request.commandID)) else { return false }
         return info.flags.isDisjoint(with: [.bulk, .flash, .restart, .keepalive, .usbOnly, .setUsbOnly, .wiredOnly])
     }
     static let coalescingPages: Set<UInt8> = [VC.ROUTE.page, VC.FILTER.page, VC.DYN.page, VC.FX.page, VC.CS.page]
+    /// The LINK page's values.  Its other commands edit the link table, where order matters.
+    static let coalescingLinkCommands: Set<UInt16> = [VC.LINK.CHANNEL_GAIN.id, VC.LINK.CHANNEL_DELAY.id]
 
     /// Bulk commands (the registry's BULK flag) get the longer timeout and,
     /// for a full set or get, are the ones a lock is really meant to protect.

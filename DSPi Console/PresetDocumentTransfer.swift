@@ -40,7 +40,13 @@ extension PresetDocument {
         doc.global.userVolumeDb = vm.userVolumeDB
         doc.global.inputSource = vm.inputSource
         doc.global.lgSoundSyncEnabled = vm.lgSoundSyncEnabled
-        doc.global.inputPairLinked = (0..<DSPViewModel.inputPairCount).map { vm.isInputPairLinked($0) }
+        doc.global.inputPairLinked = (0..<PresetDocument.GlobalBlock.inputPairCount).map {
+            2 * $0 + 1 < vm.chOut1
+                && vm.channelLinks.link(for: .eq, channel: 2 * $0)?.channels == csTargetMask([2 * $0, 2 * $0 + 1])
+        }
+        doc.global.links = vm.channelLinks.active.map {
+            PresetDocument.LinkBlock(vm.channelLinks[$0], inputCount: vm.chOut1)
+        }
 
         // Feature blocks
         doc.loudness.enabled = vm.loudnessEnabled
@@ -508,15 +514,10 @@ enum PresetDocumentApply {
                                    report: PresetApplyReport, ioOwnsStarts: Bool) -> [Step] {
         var steps: [Step] = []
 
-        // PEQ link state first: a linked input pair mirrors every filter and
-        // preamp write to its partner, so applying it after the channels would
-        // let the device's *current* link state rewrite what we just pushed.
-        steps.append(Step(blocking: false) {
-            for pair in 0..<DSPViewModel.inputPairCount {
-                let linked = pair < doc.global.inputPairLinked.count ? doc.global.inputPairLinked[pair] : false
-                if vm.isInputPairLinked(pair) != linked { vm.setInputPairLinked(pair, linked) }
-            }
-        })
+        // No links while the channels are written: the device would carry each
+        // value on to the linked channels.  The document's links come last.
+        steps.append(Step(blocking: false) { vm.setChannelLinks(ChannelLinkTable()) })
+        steps.append(Step(blocking: true) { DSPViewModel.waitForLinkWrites() })
 
         // Output enables.  None is pin-checked, so no ordering is needed.
         steps.append(Step(blocking: false) {
@@ -531,15 +532,7 @@ enum PresetDocumentApply {
             guard let block = byRef[.input(input)] else { continue }
             steps.append(Step(blocking: false) {
                 applyChannel(block, ref: .input(input), vm: vm, report: report)
-
-                // A linked pair's preamp write mirrors onto its partner, so
-                // writing both halves would let the second one undo the first.
-                // Write the lower half only; the mirror gives the pair the one
-                // value a link means it has.
-                let partner = vm.linkedPartner(of: input)
-                if partner == nil || partner! > input {
-                    vm.setPreampChannel(channel: input, db: preamp(doc, input: input))
-                }
+                vm.setPreampChannel(channel: input, db: preamp(doc, input: input))
             })
         }
         for output in 0..<vm.numOutputChannels {
@@ -548,6 +541,11 @@ enum PresetDocumentApply {
                 applyChannel(block, ref: .output(output), vm: vm, report: report)
             })
         }
+
+        steps.append(Step(blocking: false) {
+            vm.setChannelLinks(doc.linkTable(inputCount: vm.chOut1, outputCount: vm.numOutputChannels))
+        })
+        steps.append(Step(blocking: true) { DSPViewModel.waitForLinkWrites() })
 
         steps.append(Step(blocking: false) { applyMatrix(doc, vm: vm, report: report) })
         steps.append(Step(blocking: false) { applyFeatureBlocks(doc, vm: vm, report: report, setSource: !ioOwnsStarts) })
@@ -617,7 +615,7 @@ enum PresetDocumentApply {
                 vm.setOutputMute(output: output, muted: block.muted)
             }
             // Additive field: a document written by a build (or a platform) that
-            // doesn't carry the post-matrix delay leaves it alone.
+            // doesn't carry it has the output's delay in `delayMs` above.
             if let delay = block.outputDelayMs { vm.setOutputDelay(output: output, ms: delay) }
         }
 
@@ -687,7 +685,7 @@ enum PresetDocumentApply {
     private static func applyFeatureBlocks(_ doc: PresetDocument, vm: DSPViewModel,
                                            report: PresetApplyReport, setSource: Bool) {
         // Master EQ bypass and input source.  (The per-input preamps are applied
-        // with their channels, and the PEQ links earlier still - see audioSteps.)
+        // with their channels - see audioSteps.)
         vm.setBypass(doc.global.bypass)
 
         if !setSource {

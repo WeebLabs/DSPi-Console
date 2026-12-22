@@ -114,6 +114,7 @@ struct PresetSnapshot: Equatable {
     let channelFilters: [Int: [SnapshotFilterParams]]
     let crossoverFilters: [Int: [SnapshotFilterParams]]
     let channelNames: [String]
+    var channelLinks = ChannelLinkTable()
     // Output configuration (the IO block governed by outputConfigMode).  Always
     // captured; the diff gates these on outputConfigMode == WITH_PRESET.
     let outputPins: [UInt8]
@@ -182,6 +183,10 @@ extension PresetSnapshot {
     static func diff(from old: PresetSnapshot, to new: PresetSnapshot, channelNames: [String],
                      sourceTitle: (Int) -> String = PresetSnapshot.builtInSourceTitle) -> PresetDiff {
         var changes = [PresetDiff.Change]()
+
+        if old.channelLinks != new.channelLinks {
+            changes.append(.init(category: "Links", description: "Channel links changed"))
+        }
 
         // Global — per-channel preamp (inputs 0/1 are USB L/R; 2-7 are the 7.1
         // surround inputs in RP2350 8-channel mode).
@@ -446,7 +451,12 @@ extension PresetSnapshot {
 
         // Channel Delays
         let allDelayKeys = Set(old.channelDelays.keys).union(new.channelDelays.keys)
+        let firstOutput = new.platformName == "RP2040" ? BASE_MATRIX_INPUTS : MAX_MATRIX_INPUTS
         for ch in allDelayKeys.sorted() {
+            // An output's delay is listed with its other changes below.
+            let output = ch - firstOutput
+            if old.outputDelayMS.indices.contains(output), new.outputDelayMS.indices.contains(output),
+               old.outputDelayMS[output] != new.outputDelayMS[output] { continue }
             let oldVal = old.channelDelays[ch] ?? 0
             let newVal = new.channelDelays[ch] ?? 0
             if oldVal != newVal {

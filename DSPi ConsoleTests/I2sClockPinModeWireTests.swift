@@ -21,8 +21,8 @@ final class I2sClockPinModeWireTests: XCTestCase {
     /// (+8 mode, +9 slave BCK); the wire version and total size are unchanged
     /// (spec §5).
     func testWireOffsets() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 38)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 5920)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 39)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 6208)
         XCTAssertEqual(BULK_I2S_CLOCK_PIN_MODE_OFFSET, BULK_I2S_OFFSET + 8)
         XCTAssertEqual(BULK_I2S_BCK_PIN_SLAVE_OFFSET, BULK_I2S_OFFSET + 9)
         // Both stay inside the 16-byte I2S config section (before the next one).

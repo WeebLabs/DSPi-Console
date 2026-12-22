@@ -68,6 +68,7 @@ struct ContentView: View {
     @EnvironmentObject var onboarding: OnboardingCoordinator
     @State private var selection: SidebarSelection = .overview
     @State private var renamingChannel: Int? = nil  // channelNames index
+    @State private var hoveredChannel: Int?
 
     /// At higher input-channel counts the sidebar gets crowded, so tighten
     /// each row's height to keep all inputs plus outputs comfortably visible.
@@ -170,6 +171,17 @@ struct ContentView: View {
         if renamingChannel != nil { commitRename() }
         renameText = vm.channelNames[channelIdx]
         renamingChannel = channelIdx
+    }
+
+    /// Rows sharing a link with the open channel, or with the one under the pointer.
+    private var linkHighlight: Set<Int> {
+        guard let channel = hoveredChannel ?? vm.activeEqChannel else { return [] }
+        return Set(csTargetList(vm.channelLinks.partners(of: channel)))
+    }
+
+    private func hoverChannel(_ channel: Int, _ inside: Bool) {
+        // Rows hand the pointer over in either order, so only the current one clears it.
+        if inside { hoveredChannel = channel } else if hoveredChannel == channel { hoveredChannel = nil }
     }
 
     /// Show/hide one channel's curve on the frequency response graph.  The
@@ -376,20 +388,11 @@ struct ContentView: View {
                     // Show exactly the live active input count (2/4/6/8).  Each
                     // input is a first-class EQ channel (index == channel index).
                     ForEach(0..<vm.numMatrixInputs, id: \.self) { ch in
-                        // Both rows of a linked pair highlight together if
-                        // either is selected.  The right pane still tracks the
-                        // actually-clicked channel.
-                        let rowSelected: Bool = {
-                            if selection == .input(ch) { return true }
-                            if let partner = vm.linkedPartner(of: ch) {
-                                return selection == .input(partner)
-                            }
-                            return false
-                        }()
                         ChannelRow(channelIndex: ch,
                                   color: MatrixInput.color(for: ch),
                                   descriptor: "IN\(ch + 1)",
-                                  isSelected: rowSelected,
+                                  isSelected: selection == .input(ch),
+                                  isLinked: linkHighlight.contains(ch),
                                   name: vm.inputChannelName(ch),
                                   meters: vm.meters,
                                   isRenaming: renamingChannel == ch,
@@ -398,13 +401,11 @@ struct ContentView: View {
                                   onCommitRename: { commitRename() },
                                   isCurveVisible: vm.channelVisibility[ch] ?? true,
                                   onToggleCurve: { toggleCurve(ch) })
+                            .onHover { hoverChannel(ch, $0) }
                             .onOptionClick { startRename(ch) }
                             .onTapGesture {
                                 if renamingChannel != nil { commitRename() }
-                                // Deselect on any row the current page already
-                                // covers: with Link L/R on that page is the
-                                // stereo pair's, so either row closes it.
-                                if rowSelected {
+                                if selection == .input(ch) {
                                     selection = .overview
                                     vm.updateSelection(to: nil)
                                 } else {
@@ -430,6 +431,7 @@ struct ContentView: View {
                     ForEach(MatrixOutput.visible(for: vm.platformName, slotTypes: vm.outputSlotTypes).filter { vm.outputEnabled[$0.index] }, id: \.index) { out in
                         let eqCh = vm.eqChannel(forOutput: out.index)
                         OutputRow(output: out, isSelected: selection == .output(out.index),
+                                  isLinked: linkHighlight.contains(eqCh),
                                   name: vm.channelNames[eqCh],
                                   isMuted: vm.isOutputInactive(out.index),
                                   meters: vm.meters,
@@ -440,6 +442,7 @@ struct ContentView: View {
                                   chIdx: eqCh,
                                   isCurveVisible: vm.channelVisibility[eqCh] ?? true,
                                   onToggleCurve: { toggleCurve(eqCh) })
+                            .onHover { hoverChannel(eqCh, $0) }
                             .onOptionClick { startRename(eqCh) }
                             .onTapGesture {
                                 if renamingChannel != nil { commitRename() }
@@ -806,8 +809,9 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 // Graph + connection status
                 VStack(alignment: .leading, spacing: 0) {
-                    // Header: graph title (or pop-out close button) on
-                    // the left, connection status on the right.  Master
+                    // Header: the channel's link control (the graph title on
+                    // the overview), after the pop-out close button when there
+                    // is one, and connection status on the right.  Master
                     // volume now lives in the sidebar slider as a mode
                     // option, so it's no longer surfaced here.
                     HStack {
@@ -820,7 +824,11 @@ struct ContentView: View {
                             .buttonStyle(.plain)
                             .help("Close pop-out window")
                             .transition(.opacity)
-                        } else {
+                        }
+                        if let channel = vm.activeEqChannel {
+                            ChannelLinkControl(vm: vm, channel: channel)
+                                .padding(.leading, graphWindowController.isVisible ? 8 : 0)
+                        } else if !graphWindowController.isVisible {
                             Text("Filter Response").font(.headline)
                                 .transition(.opacity)
                         }
@@ -852,8 +860,6 @@ struct ContentView: View {
                 VStack {
                     switch selection {
                     case .input(let ch):
-                        // Edits mirror onto the other half of a linked pair.
-                        let mirrorLink = vm.linkedPartner(of: ch)
                         VStack(spacing: 16) {
                             // The analyser taps inputs after their own PEQ, so
                             // these bars show the effect of the filters in the
@@ -864,10 +870,7 @@ struct ContentView: View {
                             InputChannelHeader(
                                 channel: ch,
                                 vm: vm,
-                                onClearPEQ: {
-                                    vm.clearChannelPEQ(ch)
-                                    if let m = mirrorLink { vm.clearChannelPEQ(m) }
-                                }
+                                onClearPEQ: { vm.clearChannelPEQ(ch) }
                             )
                             .padding(.horizontal)
 
@@ -878,19 +881,15 @@ struct ContentView: View {
                                 bypassSupported: vm.firmwareSupportsBandBypass,
                                 onUpdate: { band, params in
                                     vm.setFilter(ch: ch, band: band, p: params)
-                                    if let m = mirrorLink {
-                                        vm.setFilter(ch: m, band: band, p: params)
-                                    }
                                 },
                                 onBypassToggle: { band, bypass in
                                     vm.setBandBypass(ch: ch, band: band, bypass: bypass)
-                                    if let m = mirrorLink {
-                                        vm.setBandBypass(ch: m, band: band, bypass: bypass)
-                                    }
                                 },
                                 onClear: nil,  // handled by InputChannelHeader's Clear button
                                 graphSelection: vm.peqSelection,
-                                liveReadouts: vm.peqLive
+                                liveReadouts: vm.peqLive,
+                                bandLinked: { vm.bandLinkState(ch, band: $0) },
+                                onBandLink: { vm.setBandLinked(ch, band: $0, $1) }
                             )
                         }
 
@@ -1179,7 +1178,7 @@ struct OutputChannelDetail: View {
                     get: { vm.outputMuted[outputIndex] },
                     set: { vm.setOutputMute(output: outputIndex, muted: $0) }
                 ),
-                maxDelay: vm.platformName == "RP2040" ? 42 : 85,
+                maxDelay: vm.maxOutputDelay,
                 onGainDrag: { vm.sendOutputGainToDevice(output: outputIndex, db: $0) },
                 onDelayDrag: { vm.sendOutputDelayToDevice(output: outputIndex, ms: $0) }
             )
@@ -1201,7 +1200,9 @@ struct OutputChannelDetail: View {
                     },
                     onClear: { vm.clearPEQBands(ch: eqChannel) },
                     graphSelection: vm.peqSelection,
-                    liveReadouts: vm.peqLive
+                    liveReadouts: vm.peqLive,
+                    bandLinked: { vm.bandLinkState(eqChannel, band: $0) },
+                    onBandLink: { vm.setBandLinked(eqChannel, band: $0, $1) }
                 )
             case .crossover:
                 FilterListView(

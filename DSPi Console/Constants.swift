@@ -606,17 +606,17 @@ let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restore
 // Bulk parameters (STORE.ALL_PARAMS): one flat WireBulkParams image, sized for
 // RP2350 on both platforms; RP2040 zero-pads the entries it lacks.  Only this
 // exact version is accepted.  Layout: firmware bulk_params.h.
-/// V38 dropped the PDM sub output (8 / 4 outputs, 4 / 2 pin outputs) and grew
-/// the pin section to 16 bytes with the PWM right pins and quality levels.
-let WIRE_FORMAT_VERSION: Int            = 38
-let BULK_PARAMS_SIZE: UInt16            = 5920
+/// V39 appended the channel links (BULK_LINKS_OFFSET).  V38 dropped the PDM sub
+/// output (8 / 4 outputs, 4 / 2 pin outputs) and grew the pin section to 16 bytes with the PWM right pins and quality levels.
+let WIRE_FORMAT_VERSION: Int            = 39
+let BULK_PARAMS_SIZE: UInt16            = 6208
 
 /// Wire array dimensions (RP2350 counts; the header carries the live ones).
 let WIRE_MAX_OUTPUT_CHANNELS: Int       = 8
 let WIRE_MAX_CHANNELS: Int              = 16
 let WIRE_MAX_PIN_OUTPUTS: Int           = 4
 
-// --- V38 absolute section offsets ---
+// --- V39 absolute section offsets ---
 let BULK_GLOBAL_OFFSET: Int             = 16
 let BULK_CROSSFEED_OFFSET: Int          = 32
 let BULK_DELAYS_OFFSET: Int             = 64    // float delay_ms[16]
@@ -870,6 +870,8 @@ let PARAM_SRC_BLE: UInt8               = 11
 // Change-notification source tag for parameter changes a physical control
 // makes (spec §7.3); mirrors the firmware ParamSource enum.
 let PARAM_SRC_GPIO: UInt8              = 5
+/// A change the firmware made on its own, such as a linked channel following another.
+let PARAM_SRC_INTERNAL: UInt8          = 6
 
 // Request codes (0x84-0x87, 0x8B-0x8F, 0x9D-0x9E).  Capability format version 17
 // (spec §"Wire reference" / §11): v2 grew the binding 16 -> 24 bytes, the

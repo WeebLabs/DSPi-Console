@@ -18,7 +18,7 @@ struct CsChannelPicker: View {
     var body: some View {
         Button { isOpen.toggle() } label: {
             HStack(spacing: 4) {
-                Text(layout.summary(targets, nd, name: name))
+                Text(layout.summary(targets, nd, noun: noun, band: band, name: name))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: 220)
@@ -36,7 +36,7 @@ struct CsChannelPicker: View {
         .fixedSize()
         .help(helpText)
         .accessibilityLabel("Channels")
-        .accessibilityValue(layout.summary(targets, nd, name: name))
+        .accessibilityValue(layout.summary(targets, nd, noun: noun, band: band, name: name))
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
             CsChannelChecklist(nd: nd, noun: noun, band: band, layout: layout, name: name,
                                targets: targets, onChange: onChange)
@@ -44,13 +44,14 @@ struct CsChannelPicker: View {
     }
 
     private var helpText: String {
-        let names = csTargetList(targets).map(name)
+        let names = csTargetList(layout.moved(targets, nd, noun: noun, band: band)).map(name)
         return names.isEmpty ? "Choose channels" : names.joined(separator: ", ")
     }
 }
 
 /// The popover's content: whole-set buttons, then the channels two to a row, each
-/// row a stereo pair with a checkbox of its own.
+/// row a stereo pair with a checkbox of its own.  Channels linked for this function
+/// are one row, because the device moves them together.
 struct CsChannelChecklist: View {
     let nd: CsNounDesc
     let noun: Int
@@ -85,6 +86,7 @@ struct CsChannelChecklist: View {
 
     var body: some View {
         let sections = self.sections
+        let linked = layout.linked(nd, noun: noun, band: band)
         let all = csTargetMask(sections.flatMap(\.channels))
         let column = columnWidth(sections.flatMap(\.channels))
         VStack(alignment: .leading, spacing: 10) {
@@ -106,14 +108,19 @@ struct CsChannelChecklist: View {
 
             ForEach(sections, id: \.title) { section in
                 VStack(alignment: .leading, spacing: 6) {
+                    let rows = rows(section.channels, linked)
                     HStack {
                         Text(section.title)
                         Spacer()
-                        Text("Pair").frame(width: Self.pairWidth)
+                        if rows.contains(where: { $0.link == nil && $0.channels.count == 2 }) {
+                            Text("Pair").frame(width: Self.pairWidth)
+                        }
                     }
                     .font(.caption)
                     .foregroundColor(.secondary)
-                    ForEach(pairs(section.channels), id: \.first) { pairRow($0, column: column) }
+                    ForEach(rows, id: \.channels.first) { row in
+                        if let link = row.link { linkRow(link) } else { pairRow(row.channels, column: column) }
+                    }
                 }
             }
 
@@ -128,8 +135,43 @@ struct CsChannelChecklist: View {
         .frame(width: 2 * column + Self.pairWidth + 2 * 8 + 28)
     }
 
-    private func pairs(_ channels: [Int]) -> [[Int]] {
-        stride(from: 0, to: channels.count, by: 2).map { Array(channels[$0..<min($0 + 2, channels.count)]) }
+    /// The section's rows in channel order; a link sits where its first channel would.
+    private func rows(_ channels: [Int], _ linked: [CsChannelLayout.Linked]) -> [(channels: [Int], link: CsChannelLayout.Linked?)] {
+        var rows: [(channels: [Int], link: CsChannelLayout.Linked?)] = []
+        for ch in channels {
+            if let link = linked.first(where: { $0.targets & csTargetMask([ch]) != 0 }) {
+                if csTargetList(link.targets).first == ch { rows.append(([ch], link)) }
+            } else if let i = rows.firstIndex(where: { $0.link == nil && $0.channels[0] / 2 == ch / 2 }) {
+                rows[i].channels.append(ch)
+            } else {
+                rows.append(([ch], nil))
+            }
+        }
+        return rows
+    }
+
+    /// Ticked when any of its channels is chosen, since that one moves the rest.
+    /// Ticking it stores them all, so the control still works where they are not linked.
+    private func linkRow(_ link: CsChannelLayout.Linked) -> some View {
+        let names = csTargetList(link.targets).map(name).joined(separator: ", ")
+        return Toggle(isOn: Binding(
+            get: { targets & link.targets != 0 },
+            set: { onChange($0 ? targets | link.targets : targets & ~link.targets) })) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(link.name.isEmpty ? names : link.name).lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "link")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(.secondary)
+                        .accessibilityLabel("Linked")
+                }
+                if !link.name.isEmpty {
+                    Text(names).font(.caption).foregroundColor(.secondary).lineLimit(1).truncationMode(.tail)
+                }
+            }
+        }
+        .toggleStyle(.checkbox)
+        .help("Linked: \(names)")
     }
 
     private func pairRow(_ pair: [Int], column: CGFloat) -> some View {

@@ -114,27 +114,17 @@ protocol PeqGraphEditorHost: AnyObject {
 }
 
 extension DSPViewModel: PeqGraphEditorHost {
-    /// Commits graph edits to the model and device, mirrored onto the other
-    /// half of a linked input pair as the band list does.
+    /// Commits graph edits to the model and device.
     func commitGraphBands(ch: Int, _ changes: [(band: Int, params: FilterParams)]) {
-        let mirror = linkedPartner(of: ch)
-        for change in changes {
-            setFilter(ch: ch, band: change.band, p: change.params)
-            if let mirror { setFilter(ch: mirror, band: change.band, p: change.params) }
-        }
+        for change in changes { setFilter(ch: ch, band: change.band, p: change.params) }
     }
 
-    /// Drag-time device writes for the graph, mirrored like the commit.
     func sendGraphBandsToDevice(ch: Int, _ changes: [(band: Int, params: FilterParams)]) {
-        let mirror = linkedPartner(of: ch)
-        for change in changes {
-            sendFilterToDevice(ch: ch, band: change.band, p: change.params)
-            if let mirror { sendFilterToDevice(ch: mirror, band: change.band, p: change.params) }
-        }
+        noteLinkDrag()
+        for change in changes { sendFilterToDevice(ch: ch, band: change.band, p: change.params) }
     }
 
     func setGraphBandBypass(ch: Int, band: Int, bypass: Bool) {
         setBandBypass(ch: ch, band: band, bypass: bypass)
-        if let mirror = linkedPartner(of: ch) { setBandBypass(ch: mirror, band: band, bypass: bypass) }
     }
 }

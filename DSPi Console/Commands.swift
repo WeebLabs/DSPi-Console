@@ -288,14 +288,10 @@ extension DSPViewModel {
     func sendPreampChannelToDevice(channel: Int, db: Float) {
         var val = (db * 10).rounded() / 10
         if val == -0.0 { val = 0.0 }
+        noteLinkDrag()
         let data = Data(bytes: &val, count: 4)
-        // A linked pair gets one per-channel write each; never the legacy
-        // old all-channel SET_PREAMP, which would clobber the trims of the
-        // inputs outside this pair.
-        transport.send(VC.ROUTE.PREAMP, value: UInt16(channel), data: data)
-        if let partner = linkedPartner(of: channel) {
-            transport.send(VC.ROUTE.PREAMP, value: UInt16(partner), data: data)
-        }
+        transport.send(movesAlone(channel, .gain) ? VC.LINK.CHANNEL_GAIN : VC.ROUTE.PREAMP,
+                       value: UInt16(channel), data: data)
     }
 
     func sendMasterVolumeToDevice(_ db: Float) {
@@ -327,16 +323,23 @@ extension DSPViewModel {
         var val = (db * 10).rounded() / 10
         if val == -0.0 { val = 0.0 }
         guard outputGainPreview.gains[output] != val else { return }
-        outputGainPreview.gains[output] = val
+        for (ch, gain) in linkedGains(output + chOut1, val) { outputGainPreview.gains[ch - chOut1] = gain }
+        noteLinkDrag()
         let data = Data(bytes: &val, count: 4)
-        transport.send(VC.ROUTE.OUTPUT_GAIN, value: UInt16(output), data: data)
+        if movesAlone(output + chOut1, .gain) {
+            transport.send(VC.LINK.CHANNEL_GAIN, value: UInt16(output + chOut1), data: data)
+        } else {
+            transport.send(VC.ROUTE.OUTPUT_GAIN, value: UInt16(output), data: data)
+        }
     }
 
     func sendOutputDelayToDevice(output: Int, ms: Float) {
-        var val = ms.rounded()
+        var val = min(max(ms.rounded(), 0), maxOutputDelay)
         if val == -0.0 { val = 0.0 }
+        noteLinkDrag()
         let data = Data(bytes: &val, count: 4)
-        transport.send(VC.ROUTE.OUTPUT_DELAY, value: UInt16(output), data: data)
+        transport.send(movesAlone(output + chOut1, .delay) ? VC.LINK.CHANNEL_DELAY : VC.ROUTE.OUTPUT_DELAY,
+                       value: UInt16(output), data: data)
     }
 
     func setFilter(ch: Int, band: Int, p: FilterParams) {
@@ -348,9 +351,13 @@ extension DSPViewModel {
         // same grid applies there.
         p.gain = (p.gain * 1000).rounded() / 1000
         if p.gain == -0.0 { p.gain = 0.0 }
-        channelData[ch]?[band] = p
+        linkDragEnd = nil
         bandWriter.write(address: Self.filterBandAddress(ch: ch, band: band), record: Self.filterBandRecord(p))
-        recomputeMagnitudes(for: ch)
+        // The device gives linked channels the same band; show it at once.
+        for c in csTargetList(channelLinks.members(ch, .eq, band: band)) where channelData[c]?.indices.contains(band) == true {
+            channelData[c]?[band] = p
+            recomputeMagnitudes(for: c)
+        }
     }
 
     /// Drag-time band write: the device follows, the model does not publish.
@@ -391,10 +398,11 @@ extension DSPViewModel {
     func setBandBypass(ch: Int, band: Int, bypass: Bool) {
         // Update local cache immediately so the UI is responsive; the
         // notification echo from the firmware will re-confirm.
-        if var bands = channelData[ch], band < bands.count {
+        for c in csTargetList(channelLinks.members(ch, .eq, band: band)) {
+            guard var bands = channelData[c], band < bands.count else { continue }
             bands[band].bypass = bypass
-            channelData[ch] = bands
-            recomputeMagnitudes(for: ch)
+            channelData[c] = bands
+            recomputeMagnitudes(for: c)
         }
 
         bandWriter.writeBypass(address: Self.filterBandAddress(ch: ch, band: band), bypass: bypass)
@@ -421,10 +429,11 @@ extension DSPViewModel {
         // round-trip but normalize so saved snapshots compare cleanly.
         p.gain = 0
         if p.q <= 0 { p.q = 0.707 }
-        if var bands = xoverData[ch], localBand < bands.count {
+        for c in csTargetList(channelLinks.members(ch, .crossover)) {
+            guard var bands = xoverData[c], localBand < bands.count else { continue }
             bands[localBand] = p
-            xoverData[ch] = bands
-            recomputeMagnitudes(for: ch)
+            xoverData[c] = bands
+            recomputeMagnitudes(for: c)
         }
 
         bandWriter.write(address: Self.filterBandAddress(ch: ch, band: wireBand),
@@ -438,10 +447,11 @@ extension DSPViewModel {
               localBand >= 0,
               localBand < DSPViewModel.crossoverBandsPerChannel else { return }
         let wireBand = DSPViewModel.crossoverWireBand(localBand)
-        if var bands = xoverData[ch], localBand < bands.count {
+        for c in csTargetList(channelLinks.members(ch, .crossover)) {
+            guard var bands = xoverData[c], localBand < bands.count else { continue }
             bands[localBand].bypass = bypass
-            xoverData[ch] = bands
-            recomputeMagnitudes(for: ch)
+            xoverData[c] = bands
+            recomputeMagnitudes(for: c)
         }
         bandWriter.writeBypass(address: Self.filterBandAddress(ch: ch, band: wireBand), bypass: bypass)
     }
@@ -469,6 +479,8 @@ extension DSPViewModel {
     }
 
     func setDelay(ch: Int, ms: Float) {
+        // An output has one delay, whichever command sets it.
+        if ch >= chOut1 { return setOutputDelay(output: ch - chOut1, ms: ms) }
         var val = ms.rounded()
         if val == -0.0 { val = 0.0 }
         self.channelDelays[ch] = val
@@ -481,16 +493,14 @@ extension DSPViewModel {
     func setPreampChannel(channel: Int, db: Float) {
         var val = (db * 10).rounded() / 10
         if val == -0.0 { val = 0.0 }
-        self.preampDB[channel] = val
-        let data = Data(bytes: &val, count: 4)
-        // A linked pair gets one per-channel write each; never the legacy
-        // old all-channel SET_PREAMP, which would clobber the trims of the
-        // inputs outside this pair.
-        transport.send(VC.ROUTE.PREAMP, value: UInt16(channel), data: data)
-        if let partner = linkedPartner(of: channel) {
-            self.preampDB[partner] = val
-            transport.send(VC.ROUTE.PREAMP, value: UInt16(partner), data: data)
+        linkDragEnd = nil
+        let alone = movesAlone(channel, .gain)
+        for (ch, db) in linkedGains(channel, val) {
+            preampDB[ch] = db
+            heldLinkChanges[BULK_PREAMP_OFFSET + ch * 4] = nil   // from mid-drag
         }
+        let data = Data(bytes: &val, count: 4)
+        transport.send(alone ? VC.LINK.CHANNEL_GAIN : VC.ROUTE.PREAMP, value: UInt16(channel), data: data)
     }
 
     // MARK: - Master Volume
@@ -710,18 +720,6 @@ extension DSPViewModel {
         recomputeMagnitudes(for: 1)
     }
     
-    /// Copy every PEQ band and the input trim from one input onto the other.
-    /// Linking a pair only mirrors future edits, so this is how a mismatched
-    /// pair is reconciled at the moment it's linked.  `setFilter` carries the
-    /// per-band bypass flag, so bypassed bands travel too.  Call before setting
-    /// the link bit: the writes are one-way and must not mirror back.
-    func syncInputPair(from source: Int, to dest: Int) {
-        for (band, p) in (channelData[source] ?? []).enumerated() {
-            setFilter(ch: dest, band: band, p: p)
-        }
-        setPreampChannel(channel: dest, db: preampValue(source))
-    }
-
     /// Reset all 10 PEQ bands of a single channel to flat.
     func clearChannelPEQ(_ ch: Int) {
         let defaultFilter = FilterParams(type: .flat, freq: 1000, q: 0.707, gain: 0)
@@ -1806,18 +1804,27 @@ extension DSPViewModel {
     func setOutputGain(output: Int, db: Float) {
         var val = (db * 10).rounded() / 10
         if val == -0.0 { val = 0.0 }
-        outputGainDB[output] = val
-        // A drag's preview hands over to the committed value in the same pass,
-        // so the curve does not flick back to the pre-drag gain.
-        if outputGainPreview.gains[output] != nil { outputGainPreview.gains[output] = nil }
+        linkDragEnd = nil
+        let alone = movesAlone(output + chOut1, .gain)
+        for (ch, db) in linkedGains(output + chOut1, val) {
+            outputGainDB[ch - chOut1] = db
+            heldLinkChanges[BULK_OUTPUTS_OFFSET + (ch - chOut1) * 12 + 4] = nil   // from mid-drag
+        }
+        // A drag's preview hands over to the committed values in the same pass,
+        // so the curves do not flick back to the pre-drag gain.
+        if !outputGainPreview.gains.isEmpty { outputGainPreview.gains.removeAll() }
         let data = Data(bytes: &val, count: 4)
-        transport.send(VC.ROUTE.OUTPUT_GAIN, value: UInt16(output), data: data)
+        if alone {
+            transport.send(VC.LINK.CHANNEL_GAIN, value: UInt16(output + chOut1), data: data)
+        } else {
+            transport.send(VC.ROUTE.OUTPUT_GAIN, value: UInt16(output), data: data)
+        }
     }
 
     // MARK: - Per-Output Mute
 
     func setOutputMute(output: Int, muted: Bool) {
-        outputMuted[output] = muted
+        for ch in csTargetList(channelLinks.members(output + chOut1, .mute)) { outputMuted[ch - chOut1] = muted }
         var val: UInt8 = muted ? 1 : 0
         let data = Data(bytes: &val, count: 1)
         transport.send(VC.ROUTE.OUTPUT_MUTE, value: UInt16(output), data: data)
@@ -1826,11 +1833,17 @@ extension DSPViewModel {
     // MARK: - Per-Output Delay
 
     func setOutputDelay(output: Int, ms: Float) {
-        var val = ms.rounded()
+        var val = min(max(ms.rounded(), 0), maxOutputDelay)
         if val == -0.0 { val = 0.0 }
-        outputDelayMS[output] = val
+        linkDragEnd = nil
+        let alone = movesAlone(output + chOut1, .delay)
+        for (out, ms) in linkedDelays(output, val) {
+            applyLinkDelay(out, ms)
+            heldLinkChanges[BULK_OUTPUTS_OFFSET + out * 12 + 8] = nil   // from mid-drag
+            heldLinkChanges[BULK_DELAYS_OFFSET + (out + chOut1) * 4] = nil
+        }
         let data = Data(bytes: &val, count: 4)
-        transport.send(VC.ROUTE.OUTPUT_DELAY, value: UInt16(output), data: data)
+        transport.send(alone ? VC.LINK.CHANNEL_DELAY : VC.ROUTE.OUTPUT_DELAY, value: UInt16(output), data: data)
     }
 
     // MARK: - Pin Configuration
@@ -3762,6 +3775,9 @@ extension DSPViewModel {
 
         // --- AC-3 / DTS decode settings (8 bytes) ---
         let decodeCfg = DecodeConfig.fromBulk(data, at: BULK_DECODE_OFFSET)
+        let bulkLinks = ChannelLinkTable((0..<ChannelLinkTable.count).map {
+            ChannelLink(data, at: BULK_LINKS_OFFSET + $0 * ChannelLink.size) ?? ChannelLink()
+        })
 
         // --- Subharmonic Synthesizer (WireSubharmParams, 36 bytes) ---
         // `solo` is deliberately not on the wire, so it is not parsed here and a
@@ -4002,7 +4018,15 @@ extension DSPViewModel {
             }
 
             self.recomputeAllMagnitudes()
+            self.heldLinkChanges.removeAll()
+            if self.channelLinks != bulkLinks {
+                self.channelLinks = bulkLinks
+                self.refreshLinkedVisibility()
+            }
             self.updateSavedSnapshot()
+            // After the snapshot, so a link moved out of the app's settings shows as
+            // a change to save.
+            self.adoptStoredPairLinks()
         }
 
         return true
@@ -4713,6 +4737,8 @@ extension DSPViewModel {
         if sz == 1 && applyNotifiedDecodeParam(offset: off, payload: payload) {
             return
         }
+
+        if applyNotifiedLinkable(offset: off, size: sz, payload: payload) { return }
 
         // Not an offset we decode here.  Re-read the whole block instead, on a
         // longer delay than the preset path uses: a pot bound to one of these

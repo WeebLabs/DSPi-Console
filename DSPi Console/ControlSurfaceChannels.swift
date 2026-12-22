@@ -6,6 +6,10 @@ import Foundation
 struct CsChannelLayout: Equatable {
     var inputCount: Int
     var outputCount: Int
+    /// The preset's channel links and each output's limiter group (0 for none):
+    /// channels that share the setting a function changes are one choice.
+    var links = ChannelLinkTable()
+    var limiterGroups: [Int] = []
 
     static let peqBands = Array(0..<10)
     static let crossoverBands = Array(20..<(20 + WIRE_MAX_XOVER_BANDS))
@@ -71,6 +75,56 @@ struct CsChannelLayout: Equatable {
         return targets & ~allowed == 0 ? nil : "A selected channel does not fit this function"
     }
 
+    // MARK: Linked channels
+
+    /// Channels one choice stands for, as targets of the function's own kind.
+    struct Linked: Equatable {
+        var targets: UInt16
+        /// The link's name, empty when the user gave none.
+        var name: String
+    }
+
+    /// The channel-link setting a function changes, or nil.
+    static func linkSetting(noun: Int, band: Int) -> LinkSettings? {
+        switch noun {
+        case CS_NOUN_PREAMP, CS_NOUN_OUTPUT_GAIN: return .gain
+        case CS_NOUN_OUTPUT_MUTE:                 return .mute
+        case CS_NOUN_OUTPUT_DELAY:                return .delay
+        case CS_NOUN_FILTER_FREQ, CS_NOUN_FILTER_GAIN, CS_NOUN_FILTER_Q, CS_NOUN_FILTER_TYPE, CS_NOUN_FILTER_BYPASS:
+            return crossoverBands.contains(band) ? .crossover : .eq
+        default: return nil
+        }
+    }
+
+    /// The targets that share what this function changes, two or more to a group.
+    func linked(_ nd: CsNounDesc, noun: Int, band: Int) -> [Linked] {
+        let offered = csTargetMask(choices(nd, noun: noun, band: band))
+        var groups: [Linked] = []
+        if let setting = Self.linkSetting(noun: noun, band: band) {
+            // Targets that number outputs from zero sit below the DSP channels by the input count.
+            let shift = nd.targetKind == CS_TARGET_OUTPUT_CH ? inputCount : 0
+            for i in links.active where links[i].shares(setting, band: band) {
+                groups.append(Linked(targets: csTargetMask(links[i].list.map { $0 - shift }) & offered, name: links[i].name))
+            }
+        } else if noun == CS_NOUN_LIMITER || noun == CS_NOUN_LIMITER_THRESHOLD || noun == CS_NOUN_LIMITER_RELEASE {
+            for group in 1...4 {
+                let outputs = limiterGroups.indices.filter { limiterGroups[$0] == group }
+                groups.append(Linked(targets: csTargetMask(outputs) & offered, name: "Limiter \(limiterLinkGroupName(group))"))
+            }
+        }
+        return groups.filter { $0.targets.nonzeroBitCount > 1 }
+    }
+
+    /// `targets` with the rest of every group it touches: the channels that move.
+    func moved(_ targets: UInt16, _ nd: CsNounDesc, noun: Int, band: Int) -> UInt16 {
+        linked(nd, noun: noun, band: band).reduce(targets) { $1.targets & targets != 0 ? $0 | $1.targets : $0 }
+    }
+
+    /// True when everything selected is one link.
+    func isOneLink(_ targets: UInt16, _ nd: CsNounDesc, noun: Int, band: Int) -> Bool {
+        targets != 0 && linked(nd, noun: noun, band: band).contains { targets & ~$0.targets == 0 }
+    }
+
     // MARK: Changing the function
 
     /// The selection after a control's function changes: what still fits, a
@@ -94,7 +148,9 @@ struct CsChannelLayout: Equatable {
         }
         guard nd.isTargeted else { return (0, 0, []) }
         // A control new to channels starts on the first one, like every other field's default.
-        if kept == 0, dropped.isEmpty, old?.isTargeted != true, targetCount(nd) > 0 { kept = 1 }
+        if kept == 0, dropped.isEmpty, old?.isTargeted != true, targetCount(nd) > 0 {
+            kept = moved(1, nd, noun: noun, band: 0)
+        }
         guard nd.hasBand else { return (kept, 0, dropped) }
         let bands = bands(nd, noun: noun, targets: kept)
         return (kept, bands.contains(band) ? band : (bands.first ?? 0), dropped)
@@ -104,7 +160,10 @@ struct CsChannelLayout: Equatable {
 
     /// Short text for a closed picker and for summaries: names while they fit,
     /// "All Outputs" for a whole set, else a count (`collapsedNames` has the list).
-    func summary(_ targets: UInt16, _ nd: CsNounDesc, name: (Int) -> String) -> String {
+    /// Linked channels read as their link.
+    func summary(_ selected: UInt16, _ nd: CsNounDesc, noun: Int = 0, band: Int = 0,
+                 name: (Int) -> String) -> String {
+        let targets = moved(selected, nd, noun: noun, band: band)
         let list = csTargetList(targets)
         if nd.targetKind == CS_TARGET_AUX {
             return list.isEmpty ? "No Auxiliary Output" : list.map(name).joined(separator: ", ")
@@ -124,19 +183,27 @@ struct CsChannelLayout: Equatable {
                 if targets == csTargetMask(channels.filter { $0 >= inputCount }) { return "All Outputs" }
             }
         }
-        let names = list.map(name).joined(separator: ", ")
-        return list.count == 1 || (list.count <= 3 && names.count <= Self.summaryLimit)
+        let groups = linked(nd, noun: noun, band: band).filter { !$0.name.isEmpty && $0.targets & targets != 0 }
+        let items = list.compactMap { t -> String? in
+            guard let group = groups.first(where: { $0.targets & csTargetMask([t]) != 0 }) else { return name(t) }
+            return csTargetList(group.targets).first == t ? group.name : nil
+        }
+        let names = items.joined(separator: ", ")
+        return items.count == 1 || (items.count <= 3 && names.count <= Self.summaryLimit)
             ? names : "\(list.count) Channels"
     }
 
     /// Longest list of names a closed picker shows whole; beyond it, a count.
     static let summaryLimit = 28
 
-    /// The selected names when `summary` shows only a count, else nil.
-    func collapsedNames(_ targets: UInt16, _ nd: CsNounDesc, name: (Int) -> String) -> String? {
-        let list = csTargetList(targets)
-        guard nd.targetKind != CS_TARGET_AUX, summary(targets, nd, name: name) == "\(list.count) Channels" else { return nil }
-        return list.map(name).joined(separator: ", ")
+    /// The channel names when `summary` shows a count or a link's name instead, else nil.
+    func collapsedNames(_ selected: UInt16, _ nd: CsNounDesc, noun: Int = 0, band: Int = 0,
+                        name: (Int) -> String) -> String? {
+        let list = csTargetList(moved(selected, nd, noun: noun, band: band))
+        let names = list.map(name).joined(separator: ", ")
+        let summary = summary(selected, nd, noun: noun, band: band, name: name)
+        guard nd.targetKind != CS_TARGET_AUX, !list.isEmpty, summary != names, !summary.hasPrefix("All ") else { return nil }
+        return names
     }
 
     /// True when a selected input is what keeps the crossover bands off the band list.

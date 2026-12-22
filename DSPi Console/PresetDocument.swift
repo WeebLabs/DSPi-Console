@@ -132,10 +132,12 @@ struct PresetDocument: Codable {
         /// settings and not with the IO block.
         var inputSource: Int = INPUT_SOURCE_USB
         var lgSoundSyncEnabled = false
-        /// Per-input-pair PEQ link state (pairs 0..3).  App-side only - the
-        /// firmware has no notion of it, but losing it on import would be
-        /// surprising.
-        var inputPairLinked: [Bool] = Array(repeating: false, count: DSPViewModel.inputPairCount)
+        /// Which adjacent input pairs share EQ (pairs 0..3).  All a file from before
+        /// `links` can say, and still written for apps that read only this.
+        var inputPairLinked: [Bool] = Array(repeating: false, count: Self.inputPairCount)
+        static let inputPairCount = MAX_MATRIX_INPUTS / 2
+        /// additive: the preset's channel links.  nil in files older than linking.
+        var links: [LinkBlock]?
 
         init() {}
 
@@ -147,8 +149,93 @@ struct PresetDocument: Codable {
             userVolumeDb = c.value(.userVolumeDb, 0)
             inputSource = c.value(.inputSource, INPUT_SOURCE_USB)
             lgSoundSyncEnabled = c.value(.lgSoundSyncEnabled, false)
-            inputPairLinked = c.value(.inputPairLinked, Array(repeating: false, count: DSPViewModel.inputPairCount))
+            inputPairLinked = c.value(.inputPairLinked, Array(repeating: false, count: Self.inputPairCount))
+            links = c.value(.links, nil)
         }
+    }
+
+    /// One channel link.  Exactly one of `inputs` and `outputs` is filled.
+    struct LinkBlock: Codable, Equatable {
+        var name = ""
+        var inputs: [Int] = []
+        var outputs: [Int] = []
+        var eq = false
+        /// Linked EQ bands, 0-based; empty without `eq`.
+        var eqBands: [Int] = []
+        var crossover = false
+        var gain = false
+        var mute = false
+        var delay = false
+        var keepGainDifferences = false
+        var keepDelayDifferences = false
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            name = c.value(.name, "")
+            inputs = c.value(.inputs, [])
+            outputs = c.value(.outputs, [])
+            eq = c.value(.eq, false)
+            eqBands = c.value(.eqBands, [])
+            crossover = c.value(.crossover, false)
+            gain = c.value(.gain, false)
+            mute = c.value(.mute, false)
+            delay = c.value(.delay, false)
+            keepGainDifferences = c.value(.keepGainDifferences, false)
+            keepDelayDifferences = c.value(.keepDelayDifferences, false)
+        }
+
+        init(_ link: ChannelLink, inputCount: Int) {
+            name = link.name
+            inputs = link.list.filter { $0 < inputCount }
+            outputs = link.list.filter { $0 >= inputCount }.map { $0 - inputCount }
+            eq = link.settings.contains(.eq)
+            eqBands = csTargetList(link.eqBands)
+            crossover = link.settings.contains(.crossover)
+            gain = link.settings.contains(.gain)
+            mute = link.settings.contains(.mute)
+            delay = link.settings.contains(.delay)
+            keepGainDifferences = link.keep.contains(.gain)
+            keepDelayDifferences = link.keep.contains(.delay)
+        }
+
+        /// The link on a device with these channels.  Inactive when fewer than two remain.
+        func link(inputCount: Int, outputCount: Int) -> ChannelLink {
+            var link = ChannelLink()
+            link.name = csTruncated(name, bytes: ChannelLink.nameSize - 1)
+            let ins = inputs.filter { (0..<inputCount).contains($0) }
+            let outs = outputs.filter { (0..<outputCount).contains($0) }.map { $0 + inputCount }
+            link.channels = csTargetMask(ins.isEmpty ? outs : ins)
+            if eq { link.settings.insert(.eq); link.eqBands = csTargetMask(eqBands) & ChannelLink.allBands }
+            if crossover { link.settings.insert(.crossover) }
+            if gain { link.settings.insert(.gain) }
+            if mute { link.settings.insert(.mute) }
+            if delay { link.settings.insert(.delay) }
+            if keepGainDifferences { link.keep.insert(.gain) }
+            if keepDelayDifferences { link.keep.insert(.delay) }
+            if !ins.isEmpty { link.settings.formIntersection(.inputs) }
+            link.tidy()
+            return link
+        }
+    }
+
+    /// The links this document describes, for a device with these channels.
+    func linkTable(inputCount: Int, outputCount: Int) -> ChannelLinkTable {
+        var table = ChannelLinkTable()
+        guard let blocks = global.links else {
+            for (pair, linked) in global.inputPairLinked.enumerated() where linked && 2 * pair + 1 < inputCount {
+                guard let i = table.freeIndex else { break }
+                table[i] = table.starting(csTargetMask([2 * pair, 2 * pair + 1]), input: true)
+            }
+            return table
+        }
+        for block in blocks {
+            let link = block.link(inputCount: inputCount, outputCount: outputCount)
+            guard link.isActive, let i = table.freeIndex, table.conflicts(link, at: i).links.isEmpty else { continue }
+            table[i] = link
+        }
+        return table
     }
 
     // MARK: - Feature blocks

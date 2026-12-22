@@ -60,8 +60,8 @@ final class PwmWireTests: XCTestCase {
 
     /// WirePinConfig is num, pins[4], pins_r[4], pwm_levels[4], reserved[3]: 16 bytes.
     func testPinsSectionLayout() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 38)
-        XCTAssertEqual(Int(BULK_PARAMS_SIZE), 5920)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 39)
+        XCTAssertEqual(Int(BULK_PARAMS_SIZE), 6208)
         XCTAssertEqual(BULK_PINS_OFFSET, 736)
         XCTAssertEqual(BULK_PINS_R_OFFSET, 741)
         XCTAssertEqual(BULK_PWM_LEVELS_OFFSET, 745)
