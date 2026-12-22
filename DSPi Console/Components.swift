@@ -2637,7 +2637,9 @@ struct ValueField: View {
                     .opacity(0)
                     .padding(4)
 
+                // A Form keeps room for even an empty label, which wrapped longer numbers.
                 TextField("", text: $text)
+                    .labelsHidden()
                     .textFieldStyle(.plain)
                     .font(.system(.body).monospacedDigit())
                     .foregroundColor(isFocused ? .accentColor : .primary)

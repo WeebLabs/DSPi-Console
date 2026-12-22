@@ -480,10 +480,8 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         // Overview leads the group: it is the read-only summary of what every
         // page below it has claimed.
         ("System",      [.overview, .spdifInput, .outputAssignment, .i2sConfig, .globalParams]),
-        // Everything the user drives the device *with*: the panel they wire, the
-        // bus an external MCU talks over, and macros, which many controls can
-        // reference and no one control owns.
-        ("Control",     [.controlSurfaces, .controlInterfaces, .wireless, .macros, .auxOutputs]),
+        // Everything the user drives the device *with*, or that drives it for them.
+        ("Control",     [.macros, .wireless, .controlSurfaces, .controlInterfaces, .auxOutputs]),
     ]
 }
 
@@ -3227,8 +3225,8 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    private static let automationsHelp = "An automation runs a short list of steps for you. Under When, choose what starts it: a DTS signal arriving, Bluetooth connecting, a level falling. Under Only If, choose what must also be true. With no events it runs from a button, switch or remote key set to \"Run Automation\".\n\nOne automation runs at a time. One that starts by itself waits its turn, and one you start by hand takes over from whatever is running. A setting that an automation changes does not start another one, but what follows from it can, such as a signal locking.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert."
-    private static let manualAutomationsHelp = "An automation runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Set a button, switch, or remote key to \"Run Automation\" to start one.\n\nEach step can wait before it runs, and can change several channels at once. One automation runs at a time - starting another cancels the first at its current step.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert. Starting one by itself needs newer firmware."
+    private static let automationsHelp = "An automation runs a short list of actions for you. Triggers start it: a DTS signal arriving, Bluetooth connecting, a level falling. Conditions are checked at that moment, and if one is not true it does not run. With or without triggers, a button, switch or remote key set to \"Run Automation\" can start it too.\n\nOne automation runs at a time. One that starts by itself waits its turn, and one you start by hand takes over from whatever is running. A setting that an automation changes does not start another one, but what follows from it can, such as a signal locking.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert."
+    private static let manualAutomationsHelp = "An automation runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Set a button, switch, or remote key to \"Run Automation\" to start one.\n\nEach action can wait before it runs, and can change several channels at once. One automation runs at a time - starting another cancels the first at its current action.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert. Starting one by itself needs newer firmware."
 
     var body: some View {
         Form {
@@ -4099,7 +4097,7 @@ struct ControlSurfacesSettingsTab: View {
             Toggle(isOn: Binding(get: { vm.csAutoStatus.isArmed }, set: { setArmed($0) })) {
                 settingLabel(title: "Automatic Runs",
                              detail: vm.csAutoStatus.isArmed
-                                 ? "Automations start by themselves when their events happen."
+                                 ? "Automations start by themselves when they are triggered."
                                  : "Paused. Automations run only from a button, a remote key or Run.",
                              icon: "bolt")
             }
@@ -4273,23 +4271,8 @@ struct ControlSurfacesSettingsTab: View {
                 ForEach(cardIDs("step", Array(0..<Int(macroDrafts[m].stepCount)))) { key in
                     macroStepRows(m, key.index)
                 }
-                HStack {
-                    Button {
-                        let n = Int(macroDrafts[m].stepCount)
-                        guard n < vm.csMacroStepCount else { return }
-                        macroDrafts[m].steps[n] = defaultMacroStep()
-                        macroDrafts[m].stepCount = UInt8(n + 1)
-                    } label: {
-                        Label("Add Step", systemImage: "plus")
-                    }
-                    .disabled(Int(macroDrafts[m].stepCount) >= vm.csMacroStepCount)
-                    Spacer()
-                    if Int(macroDrafts[m].stepCount) >= vm.csMacroStepCount {
-                        Text("An automation holds up to \(vm.csMacroStepCount) steps.")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                }
+                // The Actions heading carries this button when the card has one.
+                if !vm.csAutomationsSupported { addStepButton(m) }
             }
 
             if expanded || dirty || applyingMacro == m || macroMessages[m] != nil {
@@ -4359,7 +4342,7 @@ struct ControlSurfacesSettingsTab: View {
             macroStepTargetRows(m, s)
             macroStepOperandRows(m, s)
             settingRow(title: "Wait Before",
-                       detail: "Delay after the previous step before this one runs.",
+                       detail: "Delay after the previous action before this one runs.",
                        icon: "clock") {
                 ValueField(label: "s", value: csDecodeStepDelay(macroDrafts[m].steps[s].preDelay),
                            width: 64, scrollStep: 0.1, minValue: 0, maxDecimals: 2) { v in
@@ -4370,12 +4353,12 @@ struct ControlSurfacesSettingsTab: View {
         .padding(.vertical, 4)
     }
 
-    /// "Step 2: choose at least one channel" for the first step that cannot be
+    /// "Action 2: choose at least one channel" for the first step that cannot be
     /// applied, or nil.
     private func macroProblem(_ macro: CsMacro) -> String? {
         for (i, st) in macro.activeSteps.enumerated() where st.isConfigured {
             if let p = channelProblem(noun: st.noun, targets: st.targets, band: st.index) {
-                return "Step \(i + 1): \(p.prefix(1).lowercased() + p.dropFirst())"
+                return "Action \(i + 1): \(p.prefix(1).lowercased() + p.dropFirst())"
             }
         }
         return nil
@@ -4393,74 +4376,104 @@ struct ControlSurfacesSettingsTab: View {
     @ViewBuilder
     private func triggerRows(_ m: Int) -> some View {
         let t = triggerDrafts[m]
-        groupHeading("When", detail: whenDetail(t))
+        editorHeading("Triggers", detail: triggersDetail(t)) { addTermMenu(m, .events) }
         ForEach(cardIDs("event", Array(0..<t.eventCount))) { termRows(m, .events, $0.index) }
-        addTermRow(m, .events)
         if t.eventCount > 0 { eventOptionRows(m) }
-        groupHeading("Only If", detail: onlyIfDetail(t))
+        editorHeading("Conditions", detail: conditionsDetail(t)) { addTermMenu(m, .conditions) }
         ForEach(cardIDs("condition", Array(0..<t.conditionCount))) { termRows(m, .conditions, $0.index) }
-        addTermRow(m, .conditions)
         if t.conditionCount > 0 {
             triggerToggle(m, CS_AUTO_FLAG_GATE_MANUAL, title: "Check for Manual Runs Too",
                           detail: "Also refuse a button, remote key or Run when these are not true.", icon: "hand.raised")
             if t.conditionsUnused {
-                warningLine("Nothing checks these. Add an event, or turn on Check for Manual Runs Too.")
+                warningLine("Nothing checks these. Add a trigger, or turn on Check for Manual Runs Too.")
             }
         }
-        groupHeading("Do", detail: doDetail(m))
+        editorHeading("Actions", detail: actionsDetail(m)) {
+            addStepButton(m, inHeading: true).buttonStyle(.bordered)
+        }
     }
 
-    private func whenDetail(_ t: CsAutoTrigger) -> String {
-        if t.eventCount == 0 { return "Nothing starts this by itself. Run it from a button, a remote key or Run." }
-        if t.eventCount == 1 { return "Starts once each time this becomes true." }
+    private func addStepButton(_ m: Int, inHeading: Bool = false) -> some View {
+        let isFull = Int(macroDrafts[m].stepCount) >= vm.csMacroStepCount
+        return Button {
+            let n = Int(macroDrafts[m].stepCount)
+            guard n < vm.csMacroStepCount else { return }
+            macroDrafts[m].steps[n] = defaultMacroStep()
+            macroDrafts[m].stepCount = UInt8(n + 1)
+        } label: {
+            if inHeading { headingAddLabel } else { Label("Add Action", systemImage: "plus") }
+        }
+        .disabled(isFull)
+        .accessibilityLabel("Add Action")
+        .help(isFull ? "An automation holds up to \(vm.csMacroStepCount) actions" : inHeading ? "Add Action" : "")
+    }
+
+    private var headingAddLabel: some View {
+        HStack(spacing: 4) { Image(systemName: "plus"); Text("Add") }
+    }
+
+    /// A part's name, a few words on what it does, and its add button, all on one line.
+    private func editorHeading<Add: View>(_ title: String, detail: String, @ViewBuilder add: () -> Add) -> some View {
+        HStack(spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+                Text(detail).font(.caption).foregroundColor(.secondary)
+            }
+            Spacer(minLength: 8)
+            add()
+        }
+    }
+
+    private func triggersDetail(_ t: CsAutoTrigger) -> String {
+        if t.eventCount == 0 { return "Optional. What starts it by itself." }
+        if t.eventCount == 1 { return "Starts each time this becomes true." }
         return t.flags & CS_AUTO_FLAG_ALL_EVENTS != 0
-            ? "Starts once each time these all become true together."
-            : "Starts each time any one of these becomes true."
+            ? "Starts when all of these are true."
+            : "Any one of these starts it."
     }
 
-    private func onlyIfDetail(_ t: CsAutoTrigger) -> String {
-        if t.conditionCount == 0 { return "Optional. Things that must also be true at the moment it starts." }
-        return t.conditionCount == 1 ? "Must be true at the moment it starts. If not, it does not run."
-                                     : "Must all be true at the moment it starts. If not, it does not run."
+    private func conditionsDetail(_ t: CsAutoTrigger) -> String {
+        if t.conditionCount == 0 { return "Optional. Checked when triggered." }
+        return t.conditionCount == 1 ? "Checked when triggered. Must be true." : "Checked when triggered. All must be true."
     }
 
     /// An automatic run holds the one sequencer for as long as its waits last.
-    private func doDetail(_ m: Int) -> String {
+    private func actionsDetail(_ m: Int) -> String {
         let total = macroDrafts[m].activeSteps.reduce(Float(0)) { $0 + csDecodeStepDelay($1.preDelay) }
         return total > 10 && triggerDrafts[m].isEnabled
-            ? "Steps run in order. Other automations wait \(fmtDelaySeconds(total)) for this one to finish."
-            : "Steps run in order."
+            ? "Run in order. Other automations wait \(fmtDelaySeconds(total))."
+            : "Run in order."
     }
 
     @ViewBuilder
     private func eventOptionRows(_ m: Int) -> some View {
         let t = triggerDrafts[m]
         if t.eventCount > 1 {
-            settingRow(title: "Start On", detail: "Whether one event is enough.", icon: "line.3.horizontal.decrease") {
+            settingRow(title: "Start On", detail: "Whether one trigger is enough.", icon: "line.3.horizontal.decrease") {
                 Picker("", selection: Binding(
                     get: { triggerDrafts[m].flags & CS_AUTO_FLAG_ALL_EVENTS != 0 },
                     set: { triggerDrafts[m].setFlag(CS_AUTO_FLAG_ALL_EVENTS, $0) })) {
-                    Text("Any event").tag(false)
-                    Text("All events together").tag(true)
+                    Text("Any trigger").tag(false)
+                    Text("All triggers together").tag(true)
                 }
                 .labelsHidden()
                 .fixedSize()
             }
         }
-        settingRow(title: "Must Last", detail: "How long an event has to stay true before it counts.",
+        settingRow(title: "Must Last", detail: "How long a trigger has to stay true before it counts.",
                    icon: "hourglass") {
             ValueField(label: "s", value: csDecodeStepDelay(t.holdOff), width: 64, scrollStep: 0.1,
                        minValue: 0, maxDecimals: 2) { triggerDrafts[m].holdOff = csEncodeStepDelay($0) }
         }
-        settingRow(title: "Reset After", detail: "How long an event has to be over before it can count again.",
+        settingRow(title: "Reset After", detail: "How long a trigger has to be over before it can count again.",
                    icon: "arrow.counterclockwise") {
             ValueField(label: "s", value: t.releaseSeconds, width: 64, scrollStep: 0.1,
                        minValue: 0.01, maxDecimals: 2) { triggerDrafts[m].releaseSeconds = $0 }
         }
         triggerToggle(m, CS_AUTO_FLAG_FIRE_AT_BOOT, title: "Run at Power-On",
-                      detail: "Also start if an event is already true when the DSPi powers on.", icon: "power")
+                      detail: "Also start if a trigger is already true when the DSPi powers on.", icon: "power")
         triggerToggle(m, CS_AUTO_FLAG_ENABLED, title: "Start by Itself",
-                      detail: "Turn off to keep these events without acting on them.", icon: "bolt")
+                      detail: "Turn off to keep these triggers without acting on them.", icon: "bolt")
     }
 
     private func triggerToggle(_ m: Int, _ flag: UInt8, title: String, detail: String, icon: String) -> some View {
@@ -4473,23 +4486,19 @@ struct ControlSurfacesSettingsTab: View {
 
     /// Picking the function is the first step of adding, so a term never starts
     /// out as something the user did not choose.
-    private func addTermRow(_ m: Int, _ part: CsAutoTrigger.Part) -> some View {
+    private func addTermMenu(_ m: Int, _ part: CsAutoTrigger.Part) -> some View {
         let isEvent = part == .events
-        let count = isEvent ? triggerDrafts[m].eventCount : triggerDrafts[m].conditionCount
-        let limit = isEvent ? CS_AUTO_MAX_EVENTS : CS_AUTO_MAX_CONDITIONS
-        return HStack {
-            termNounMenu(current: nil, label: Label(isEvent ? "Add Event" : "Add Condition", systemImage: "plus")) { noun in
-                triggerDrafts[m].add(part, defaultTerm(noun: noun))
-            }
-            .buttonStyle(.bordered)
-            .disabled(count >= limit)
-            Spacer()
-            if count >= limit {
-                Text("An automation holds up to \(limit) \(isEvent ? "events" : "conditions").")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
+        let isFull = isEvent ? triggerDrafts[m].eventCount >= CS_AUTO_MAX_EVENTS
+                             : triggerDrafts[m].conditionCount >= CS_AUTO_MAX_CONDITIONS
+        let title = isEvent ? "Add Trigger" : "Add Condition"
+        return termNounMenu(current: nil, label: headingAddLabel) { noun in
+            triggerDrafts[m].add(part, defaultTerm(noun: noun))
         }
+        .menuIndicator(.hidden)
+        .buttonStyle(.bordered)
+        .disabled(isFull)
+        .accessibilityLabel(title)
+        .help(isFull ? "An automation holds up to \(isEvent ? CS_AUTO_MAX_EVENTS : CS_AUTO_MAX_CONDITIONS) \(isEvent ? "triggers" : "conditions")" : title)
     }
 
     private func termNounMenu<L: View>(current: Int?, label: L, pick: @escaping (Int) -> Void) -> some View {
@@ -4532,11 +4541,11 @@ struct ControlSurfacesSettingsTab: View {
                     Image(systemName: "minus.circle").font(.system(size: 11))
                 }
                 .buttonStyle(.borderless).foregroundColor(.secondary)
-                .help(part == .events ? "Remove this event" : "Remove this condition")
-                .accessibilityLabel(part == .events ? "Remove event \(i + 1)" : "Remove condition \(i + 1)")
+                .help(part == .events ? "Remove this trigger" : "Remove this condition")
+                .accessibilityLabel(part == .events ? "Remove trigger \(i + 1)" : "Remove condition \(i + 1)")
             }
             settingRow(title: part == .events ? "Watch" : "Check",
-                       detail: part == .events ? "What this event waits for." : "What this condition reads.",
+                       detail: part == .events ? "What this trigger waits for." : "What this condition reads.",
                        icon: "eye") {
                 termNounMenu(current: Int(term.noun), label: Text(nounName(Int(term.noun), forType: CS_TYPE_LED))) { noun in
                     guard noun != Int(term.noun) else { return }
@@ -4546,7 +4555,7 @@ struct ControlSurfacesSettingsTab: View {
                 }
             }
             channelRows(noun: term.noun, targets: term.targets, band: term.index, row: row,
-                        subject: part == .events ? "this event" : "this condition",
+                        subject: part == .events ? "this trigger" : "this condition",
                         unassigned: live.isConfigured && storedWithoutChannels(noun: live.noun, targets: live.targets),
                         verb: "reads") { targets, band in
                 var next = triggerDrafts[m].terms(part)[i]
@@ -4666,9 +4675,9 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    /// "Event 2: choose at least one channel" for the first term that cannot be applied, or nil.
+    /// "Trigger 2: choose at least one channel" for the first term that cannot be applied, or nil.
     private func triggerProblem(_ t: CsAutoTrigger) -> String? {
-        for (part, name) in [(CsAutoTrigger.Part.events, "Event"), (.conditions, "Condition")] {
+        for (part, name) in [(CsAutoTrigger.Part.events, "Trigger"), (.conditions, "Condition")] {
             for (i, term) in t.terms(part).enumerated() where term.isConfigured {
                 if let p = channelProblem(noun: term.noun, targets: term.targets, band: term.index) {
                     return "\(name) \(i + 1): \(p.prefix(1).lowercased() + p.dropFirst())"
@@ -4719,7 +4728,7 @@ struct ControlSurfacesSettingsTab: View {
     @ViewBuilder
     private func macroStepNounRow(_ m: Int, _ s: Int) -> some View {
         let nouns = macroStepNouns()
-        settingRow(title: "Change", detail: "Which function this step changes.", icon: "slider.horizontal.3") {
+        settingRow(title: "Change", detail: "Which function this action changes.", icon: "slider.horizontal.3") {
             Picker("", selection: Binding(
                 get: { Int(macroDrafts[m].steps[s].noun) },
                 set: { newNoun in
@@ -4746,7 +4755,7 @@ struct ControlSurfacesSettingsTab: View {
         let noun = Int(macroDrafts[m].steps[s].noun)
         let acts = macroStepActions(noun)
         if acts.count > 1 {
-            settingRow(title: "How", detail: "What this step does to it.", icon: "hand.tap") {
+            settingRow(title: "How", detail: "What this action does to it.", icon: "hand.tap") {
                 Picker("", selection: Binding(
                     get: { Int(macroDrafts[m].steps[s].action) },
                     set: { newAction in
@@ -4769,7 +4778,7 @@ struct ControlSurfacesSettingsTab: View {
     private func macroStepTargetRows(_ m: Int, _ s: Int) -> some View {
         let step = macroDrafts[m].steps[s]
         channelRows(noun: step.noun, targets: step.targets, band: step.index,
-                    row: .step(macro: m, step: s), subject: "this step",
+                    row: .step(macro: m, step: s), subject: "this action",
                     unassigned: storedWithoutChannels(noun: vm.csMacros[m].steps[s].noun,
                                                       targets: vm.csMacros[m].steps[s].targets)) { targets, band in
             macroDrafts[m].steps[s].targets = targets
@@ -4790,7 +4799,7 @@ struct ControlSurfacesSettingsTab: View {
                 let lo = csDecodeValue(nd?.minQ8 ?? 0, unit: unit)
                 let hi = csDecodeValue(nd?.maxQ8 ?? 0, unit: unit)
                 settingRow(title: "Set To",
-                           detail: "The value this step applies (\(fmtUnit(lo, unit)) to \(fmtUnit(hi, unit))).",
+                           detail: "The value this action applies (\(fmtUnit(lo, unit)) to \(fmtUnit(hi, unit))).",
                            icon: "target") {
                     ValueField(label: csUnitSymbol(unit),
                                value: csDecodeValue(macroDrafts[m].steps[s].value, unit: unit),
@@ -4800,7 +4809,7 @@ struct ControlSurfacesSettingsTab: View {
                     }
                 }
             } else if kind == CS_KIND_BOOL {
-                settingRow(title: "Set To", detail: "The state this step applies.", icon: "switch.2") {
+                settingRow(title: "Set To", detail: "The state this action applies.", icon: "switch.2") {
                     Picker("", selection: Binding(
                         get: { macroDrafts[m].steps[s].value != 0 },
                         set: { macroDrafts[m].steps[s].value = $0 ? 1 : 0 })) {
@@ -4811,7 +4820,7 @@ struct ControlSurfacesSettingsTab: View {
                     .fixedSize()
                 }
             } else {
-                settingRow(title: "Set To", detail: "The selection this step applies.", icon: "list.number") {
+                settingRow(title: "Set To", detail: "The selection this action applies.", icon: "list.number") {
                     Picker("", selection: Binding(
                         get: { Int(macroDrafts[m].steps[s].value) },
                         set: { macroDrafts[m].steps[s].value = Int16($0) })) {
@@ -5015,12 +5024,12 @@ struct ControlSurfacesSettingsTab: View {
     private func macroSummary(_ macro: CsMacro, running: Bool) -> String {
         if running {
             let step = Int(vm.csExtStatus.macroStep) + 1
-            return "Running - step \(step) of \(macro.stepCount)."
+            return "Running - action \(step) of \(macro.stepCount)."
         }
         let n = Int(macro.stepCount)
-        guard n > 0 else { return "No steps yet." }
+        guard n > 0 else { return "No actions yet." }
         let total = macro.activeSteps.reduce(Float(0)) { $0 + csDecodeStepDelay($1.preDelay) }
-        let base = "\(n) step\(n == 1 ? "" : "s")"
+        let base = "\(n) action\(n == 1 ? "" : "s")"
         return total > 0 ? "\(base), \(fmtDelaySeconds(total)) total" : base
     }
 
@@ -8088,16 +8097,16 @@ struct ControlSurfacesSettingsTab: View {
         case CS_STATUS_FLASH_ERROR:     return ("The device could not write to flash", true)
         case CS_STATUS_IR_IN_USE:       return ("Another slot already holds the IR receiver (one per device)", true)
         case CS_STATUS_NO_IR:           return ("Add an IR receiver before learning a remote button", true)
-        case CS_STATUS_INVALID_MACRO:   return ("The automation or its step count isn't valid", true)
-        case CS_STATUS_INVALID_STEP:    return ("A step of the automation isn't valid", true)
+        case CS_STATUS_INVALID_MACRO:   return ("The automation or its number of actions isn't valid", true)
+        case CS_STATUS_INVALID_STEP:    return ("An action of the automation isn't valid", true)
         case CS_STATUS_DISPLAY_IN_USE:  return ("Another slot already holds the display (one per device)", true)
         case CS_STATUS_PIN_NOT_I2C:     return ("SDA and SCL must be an even/odd GPIO pair on the same I2C bus", true)
         case CS_STATUS_I2C_IN_USE:      return ("That I2C bus belongs to the I2C control interface", true)
         case CS_STATUS_INVALID_PAGE:    return ("That display page isn't valid", true)
         case CS_STATUS_INVALID_AUX:     return ("The target isn't an auxiliary output, or a level control needs a dimmable one", true)
-        case CS_STATUS_INVALID_TRIGGER: return ("An event or condition isn't valid on this device", true)
-        case CS_STATUS_CONDITION_FALSE: return ("Not run: what is set under Only If is not met right now", true)
-        case CS_STATUS_WIRED_ONLY:      return ("One of its steps can only be used over USB. Connect the DSPi by USB and try again", true)
+        case CS_STATUS_INVALID_TRIGGER: return ("A trigger or condition isn't valid on this device", true)
+        case CS_STATUS_CONDITION_FALSE: return ("Not run: its conditions are not met right now", true)
+        case CS_STATUS_WIRED_ONLY:      return ("One of its actions can only be used over USB. Connect the DSPi by USB and try again", true)
         default:                        return ("Failed to apply the change", true)
         }
     }

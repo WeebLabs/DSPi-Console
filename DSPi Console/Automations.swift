@@ -247,9 +247,9 @@ extension DSPViewModel {
             if status != PIN_CONFIG_SUCCESS { refused.insert(i) }
         }
         for (i, t) in triggers.enumerated() {
-            let name = "Events and conditions of automation \(i + 1)"
+            let name = "Triggers and conditions of automation \(i + 1)"
             if refused.contains(i) {
-                if t.isConfigured { skip("\(name) (its steps were refused)") }
+                if t.isConfigured { skip("\(name) (its actions were refused)") }
                 setCsAutoTrigger(i, trigger: CsAutoTrigger())
             } else if i >= oldTriggers.count || oldTriggers[i] != t {
                 let status = setCsAutoTrigger(i, trigger: t)

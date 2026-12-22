@@ -70,9 +70,28 @@ final class AutomationsSnapshotTests: XCTestCase {
 
     func testEditor() {
         fill()
-        write("automations-editor", expanded: [0], height: 1500)
-        write("automations-editor-two-events", expanded: [1], height: 1500)
+        write("automations-editor", expanded: [0], height: 1300)
+        write("automations-editor-two-events", expanded: [1], height: 1300)
         write("automations-editor-manual", expanded: [2], height: 900)
+    }
+
+    /// Lines that must wrap, the "and" join, unused conditions, waits and a step with no channel.
+    func testEditorLongLines() {
+        let vm = AppState.shared.viewModel
+        var m = CsMacro(name: "Everything", stepCount: 5)
+        m.steps[0] = CsMacroStep(noun: UInt8(CS_NOUN_OUTPUT_GAIN), action: UInt8(CS_ACT_SET), targets: 0x00FF, value: -12 * 256, preDelay: 6000)
+        m.steps[1] = CsMacroStep(noun: UInt8(CS_NOUN_FILTER_FREQ), action: UInt8(CS_ACT_INC), index: 3, targets: 0x0003)
+        m.steps[2] = CsMacroStep(noun: UInt8(CS_NOUN_PRESET), action: UInt8(CS_ACT_INC), flags: CS_FLAG_WRAP)
+        m.steps[3] = CsMacroStep(noun: UInt8(CS_NOUN_USER_MUTE), action: UInt8(CS_ACT_TOGGLE))
+        m.steps[4] = CsMacroStep(noun: UInt8(CS_NOUN_OUTPUT_MUTE), action: UInt8(CS_ACT_SET), value: 1)
+        vm.csMacros[0] = m
+        vm.csAutoTriggers[0].add(.events, term(CS_NOUN_LEVEL, CS_AUTO_OP_LT, -45 * 256, targets: 0x0F0F))
+        vm.csAutoTriggers[0].add(.events, term(CS_NOUN_BT_CONNECTED, CS_AUTO_OP_EQ, 1))
+        vm.csAutoTriggers[0].add(.events, term(CS_NOUN_INPUT_SOURCE, CS_AUTO_OP_NE, 1))
+        vm.csAutoTriggers[0].setFlag(CS_AUTO_FLAG_ALL_EVENTS, true)
+        vm.csAutoTriggers[0].add(.conditions, term(CS_NOUN_USER_MUTE, CS_AUTO_OP_EQ, 0))
+        vm.csAutoTriggers[0].add(.conditions, term(CS_NOUN_PRESET, CS_AUTO_OP_EQ, 1))
+        write("automations-editor-long", expanded: [0], height: 2300)
     }
 
     /// Firmware before caps v28 has the steps alone.

@@ -243,19 +243,19 @@ struct CsRestorePlan {
             }
             var macro = CsMacro(name: m.name, stepCount: UInt8(min(m.stepCount, caps.maxMacroSteps)))
             if m.stepCount > caps.maxMacroSteps {
-                plan.skip("\(name): steps after \(caps.maxMacroSteps) (this device allows \(caps.maxMacroSteps))")
+                plan.skip("\(name): actions after \(caps.maxMacroSteps) (this device allows \(caps.maxMacroSteps))")
             }
             for s in 0..<min(Int(macro.stepCount), m.steps.count) where m.steps[s].record.isConfigured {
                 var step = m.steps[s].record
                 var problem = Int(step.noun) == CS_NOUN_MACRO ? "an automation cannot run another automation"
                     : nounProblem(step.noun, step.action)
                 if problem == nil {
-                    let fitted = fit(m.steps[s], noun: step.noun, band: step.index, name: "\(name) step \(s + 1)")
+                    let fitted = fit(m.steps[s], noun: step.noun, band: step.index, name: "\(name) action \(s + 1)")
                     problem = fitted.problem
                     step.targets = fitted.targets
                 }
                 if let problem {
-                    plan.skip("\(name): step \(s + 1) was left empty (\(problem))")
+                    plan.skip("\(name): action \(s + 1) was left empty (\(problem))")
                 } else {
                     macro.steps[s] = step
                 }
@@ -268,7 +268,7 @@ struct CsRestorePlan {
         if caps.automationsSupported {
             plan.triggers = Array(repeating: CsAutoTrigger(), count: caps.maxMacros)
             for (i, t) in saved.triggers.enumerated() where t.trigger.isConfigured {
-                let name = "Events and conditions of automation \(i + 1)"
+                let name = "Triggers and conditions of automation \(i + 1)"
                 guard i < caps.maxMacros else {
                     plan.skip("\(name) (this device has \(caps.maxMacros) automations)")
                     continue
@@ -287,12 +287,12 @@ struct CsRestorePlan {
                         trigger.setTerm(part, n, term)
                     }
                 }
-                place(.events, t.events, "event")
+                place(.events, t.events, "trigger")
                 place(.conditions, t.conditions, "condition")
                 if let problem { plan.skip("\(name) (\(problem))") } else { plan.triggers[i] = trigger }
             }
         } else if saved.triggers.contains(where: \.trigger.isConfigured) {
-            plan.skip("Events and conditions of automations (not supported by this firmware)")
+            plan.skip("Triggers and conditions of automations (not supported by this firmware)")
         }
 
         // Display

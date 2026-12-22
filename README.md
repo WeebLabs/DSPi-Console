@@ -1340,7 +1340,7 @@ The sidebar groups the pages:
 | **Application** | [About](#about), [Advanced](#advanced), [Networking](#dspi-link) |
 | **Display** | [Graphing](#graphing), [Spectrum Analyser](#spectrum-analyser-settings) |
 | **System** | [Overview](#pin-overview), [Inputs](#inputs), [Outputs](#outputs), [I2S Configuration](#i2s-configuration), [Global Parameters](#global-parameters) |
-| **Control** | [Control Surfaces](#control-surfaces), [Control Interfaces](#control-interfaces), [Automations](#automations), [Auxiliary Outputs](#auxiliary-outputs) |
+| **Control** | [Automations](#automations), Wireless, [Control Surfaces](#control-surfaces), [Control Interfaces](#control-interfaces), [Auxiliary Outputs](#auxiliary-outputs) |
 
 A page appears only when the connected device supports it. The **Back** and **Forward** arrows in the title bar move through the pages you have visited, like a web browser. Settings reopens on the last page you used.
 
@@ -1540,7 +1540,7 @@ Control Surfaces let you wire physical controls to spare GPIO pins on the board 
 Control Surfaces live in the **Control** group of the [Settings](#settings) window, across three pages:
 
 - **Control Surfaces** holds your controls, the IR remote and the display.
-- **[Automations](#automations)** holds sequences of changes, started by one press or by an event.
+- **[Automations](#automations)** holds sequences of changes, started by one press or by a trigger.
 - **[Auxiliary Outputs](#auxiliary-outputs)** holds pins that switch or dim external equipment.
 
 The pages appear when the connected firmware supports them. The lists of functions, actions and limits come from the device itself, so what you see always matches your firmware. The wiring is a board setting: it is stored on the device, survives preset changes and survives a factory reset.
@@ -1753,25 +1753,27 @@ An automation runs a short sequence of changes. It can start from a single press
 ![Automations](Images/macros.png)
 
 1. Open **Control > Automations** and click **Add Automation**. Give it a name.
-2. Under **When**, click **Add Event** and choose what starts it. Leave this empty for one you start by hand.
-3. Under **Only If**, click **Add Condition** for anything that must also be true at that moment. This is optional.
-4. Under **Do**, click **Add Step** for each change. An automation holds up to 8 steps. For each step, set:
+2. Click **Add** beside **Triggers** and choose what starts it by itself. This is optional, and you can start any automation by hand, with or without triggers.
+3. Click **Add** beside **Conditions** for anything that must also be true at that moment. This is optional.
+4. Click **Add** beside **Actions** for each change. On older firmware, click **Add Action** instead. An automation holds up to 8 actions. For each action, set:
    - **Change**: the function to change.
    - **How**: Set value, Toggle, Increase or Next, Decrease or Previous, or Trigger.
    - the channels and band if needed, and the value (**Set To** or **Step Size**)
-   - **Wait Before**: a pause after the previous step, up to 655 seconds.
-   Use the arrows to reorder steps and the minus button to remove one.
+   - **Wait Before**: a pause after the previous action, up to 655 seconds.
+   Use the arrows to reorder actions and the minus button to remove one.
 5. Click **Apply**, then **Save** in the save bar.
 
-**When** and **Only If** need firmware 1.1.7 or later. On older firmware an automation has only its steps. Each holds up to three entries, and an entry reads one function: a state, a selection, or a level that is at least or below a threshold. An event starts the automation once, at the moment it becomes true. With more than one event, **Start On** chooses whether any of them is enough or all must be true together.
+**Triggers** and **Conditions** need firmware 1.1.7 or later. On older firmware an automation has only its actions. Each section holds up to three entries, and an entry reads one function: a state, a selection, or a level that is at least or below a threshold.
+
+A trigger starts the automation once, at the moment it becomes true. With more than one trigger, any of them is enough, unless **Start On** is set to **All triggers together**. A condition never starts anything. It is checked at the moment a trigger fires, and all conditions must be true or the automation does not run.
 
 | Setting | What it does |
 | --- | --- |
-| **Must Last** | How long an event has to stay true before it counts. This ignores short dropouts. |
-| **Reset After** | How long an event has to be over before it can count again. |
-| **Run at Power-On** | Also starts if an event is already true when the board powers on. |
-| **Start by Itself** | Turn off to keep the events without acting on them. |
-| **Check for Manual Runs Too** | Applies **Only If** to buttons, remote keys and **Run** as well. |
+| **Must Last** | How long a trigger has to stay true before it counts. This ignores short dropouts. |
+| **Reset After** | How long a trigger has to be over before it can count again. |
+| **Run at Power-On** | Also starts if a trigger is already true when the board powers on. |
+| **Start by Itself** | Turn off to keep the triggers without acting on them. |
+| **Check for Manual Runs Too** | Applies the conditions to buttons, remote keys and **Run** as well. |
 
 **Automatic Runs**, at the top of the page, pauses every automation that starts by itself. It takes effect at once, and **Save** keeps it. You can also bind it to a switch or button, under **Tools**.
 
@@ -1818,10 +1820,10 @@ When the device can't apply a change, the card shows one of these messages:
 | Another slot already holds the IR receiver / the display (one per device) | Only one of each is allowed. |
 | Add an IR receiver before learning a remote button | Add and apply the receiver first. |
 | No channels are selected | Choose the channels it should affect, then apply. This can follow a firmware update, when a control used a channel group that was empty. |
-| The automation or its step count isn't valid / A step of the automation isn't valid | Check the automation's steps. |
-| An event or condition isn't valid on this device | Choose another function or value for it. |
-| Not run: what is set under Only If is not met right now | Wait until it is true, or turn off **Check for Manual Runs Too**. |
-| One of its steps can only be used over USB | Connect the board by USB, then try again. |
+| The automation or its number of actions isn't valid / An action of the automation isn't valid | Check the automation's actions. |
+| A trigger or condition isn't valid on this device | Choose another function or value for it. |
+| Not run: its conditions are not met right now | Wait until they are true, or turn off **Check for Manual Runs Too**. |
+| One of its actions can only be used over USB | Connect the board by USB, then try again. |
 | SDA and SCL must be an even/odd GPIO pair on the same I2C bus | Choose a listed pin pair. |
 | That I2C bus belongs to the I2C control interface | Move the display or the [control interface](#control-interfaces). |
 | That display page isn't valid | Choose another value for the page. |
