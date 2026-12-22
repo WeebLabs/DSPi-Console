@@ -4726,7 +4726,7 @@ struct ControlSurfacesSettingsTab: View {
     @ViewBuilder
     private func macroStepNounRow(_ m: Int, _ s: Int) -> some View {
         let current = Int(macroDrafts[m].steps[s].noun)
-        settingRow(title: "Change", detail: "Which function this action changes.", icon: "slider.horizontal.3") {
+        settingRow(title: "Function", detail: "What this action controls.", icon: "slider.horizontal.3") {
             automationNounMenu(macroStepNouns(), forType: CS_TYPE_BUTTON, current: current,
                                label: Text(nounName(current, forType: CS_TYPE_BUTTON))) { newNoun in
                 var st = macroDrafts[m].steps[s]
@@ -4746,7 +4746,7 @@ struct ControlSurfacesSettingsTab: View {
         let noun = Int(macroDrafts[m].steps[s].noun)
         let acts = macroStepActions(noun)
         if acts.count > 1 {
-            settingRow(title: "How", detail: "What this action does to it.", icon: "hand.tap") {
+            settingRow(title: "Operation", detail: "What it does to the function.", icon: "hand.tap") {
                 Picker("", selection: Binding(
                     get: { Int(macroDrafts[m].steps[s].action) },
                     set: { newAction in
@@ -4789,8 +4789,8 @@ struct ControlSurfacesSettingsTab: View {
             if kind == CS_KIND_CONTINUOUS {
                 let lo = csDecodeValue(nd?.minQ8 ?? 0, unit: unit)
                 let hi = csDecodeValue(nd?.maxQ8 ?? 0, unit: unit)
-                settingRow(title: "Set To",
-                           detail: "The value this action applies (\(fmtUnit(lo, unit)) to \(fmtUnit(hi, unit))).",
+                settingRow(title: "Value",
+                           detail: "The value to set (\(fmtUnit(lo, unit)) to \(fmtUnit(hi, unit))).",
                            icon: "target") {
                     ValueField(label: csUnitSymbol(unit),
                                value: csDecodeValue(macroDrafts[m].steps[s].value, unit: unit),
@@ -4800,7 +4800,7 @@ struct ControlSurfacesSettingsTab: View {
                     }
                 }
             } else if kind == CS_KIND_BOOL {
-                settingRow(title: "Set To", detail: "The state this action applies.", icon: "switch.2") {
+                settingRow(title: "Value", detail: "The value to set.", icon: "switch.2") {
                     Picker("", selection: Binding(
                         get: { macroDrafts[m].steps[s].value != 0 },
                         set: { macroDrafts[m].steps[s].value = $0 ? 1 : 0 })) {
@@ -4811,7 +4811,7 @@ struct ControlSurfacesSettingsTab: View {
                     .fixedSize()
                 }
             } else {
-                settingRow(title: "Set To", detail: "The selection this action applies.", icon: "list.number") {
+                settingRow(title: "Value", detail: "The value to set.", icon: "list.number") {
                     Picker("", selection: Binding(
                         get: { Int(macroDrafts[m].steps[s].value) },
                         set: { macroDrafts[m].steps[s].value = Int16($0) })) {

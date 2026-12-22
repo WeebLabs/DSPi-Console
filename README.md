@@ -1756,9 +1756,9 @@ An automation runs a short sequence of changes. It can start from a single press
 2. Click **Add** beside **Triggers** and choose what starts it by itself. This is optional, and you can start any automation by hand, with or without triggers.
 3. Click **Add** beside **Conditions** for anything that must also be true at that moment. This is optional.
 4. Click **Add** beside **Actions** for each change. On older firmware, click **Add Action** instead. An automation holds up to 8 actions. For each action, set:
-   - **Change**: the function to change.
-   - **How**: Set value, Toggle, Increase or Next, Decrease or Previous, or Trigger.
-   - the channels and band if needed, and the value (**Set To** or **Step Size**)
+   - **Function**: what the action controls.
+   - **Operation**: Set value, Toggle, Increase or Next, Decrease or Previous, or Trigger.
+   - the channels and band if needed, and the **Value** or **Step Size**
    - **Wait Before**: a pause after the previous action, up to 655 seconds.
    Use the arrows to reorder actions and the minus button to remove one.
 5. Click **Apply**, then **Save** in the save bar.
