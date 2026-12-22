@@ -4379,7 +4379,7 @@ struct ControlSurfacesSettingsTab: View {
         editorHeading("Triggers", detail: triggersDetail(t)) { addTermMenu(m, .events) }
         ForEach(cardIDs("event", Array(0..<t.eventCount))) { termRows(m, .events, $0.index) }
         if t.eventCount > 0 { eventOptionRows(m) }
-        editorHeading("Conditions", detail: conditionsDetail(t)) { addTermMenu(m, .conditions) }
+        editorHeading("Conditions", detail: "Optional. Runs only if all of these are also true.") { addTermMenu(m, .conditions) }
         ForEach(cardIDs("condition", Array(0..<t.conditionCount))) { termRows(m, .conditions, $0.index) }
         if t.conditionCount > 0 {
             triggerToggle(m, CS_AUTO_FLAG_GATE_MANUAL, title: "Check for Manual Runs Too",
@@ -4425,16 +4425,9 @@ struct ControlSurfacesSettingsTab: View {
     }
 
     private func triggersDetail(_ t: CsAutoTrigger) -> String {
-        if t.eventCount == 0 { return "Optional. What starts it by itself." }
-        if t.eventCount == 1 { return "Starts each time this becomes true." }
-        return t.flags & CS_AUTO_FLAG_ALL_EVENTS != 0
-            ? "Starts when all of these are true."
-            : "Any one of these starts it."
-    }
-
-    private func conditionsDetail(_ t: CsAutoTrigger) -> String {
-        if t.conditionCount == 0 { return "Optional. Checked when triggered." }
-        return t.conditionCount == 1 ? "Checked when triggered. Must be true." : "Checked when triggered. All must be true."
+        t.eventCount > 1 && t.flags & CS_AUTO_FLAG_ALL_EVENTS != 0
+            ? "Optional. Runs when all of these are true together."
+            : "Optional. Runs when any of these become true."
     }
 
     /// An automatic run holds the one sequencer for as long as its waits last.
