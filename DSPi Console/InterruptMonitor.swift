@@ -239,6 +239,14 @@ struct InterruptEvent: Identifiable {
             }
             return "\(seqStr) v2.InputSources               valid=\(String(format: "0x%04X", m.valid)) selectable=\(String(format: "0x%04X", m.selectable))"
 
+        case NOTIFY_EVT_CS_AUTOMATION:
+            guard let e = CsAutoEvent(notification: Data(bytes)) else {
+                return "\(seqStr) v2.Automation (malformed: \(bytes.count) bytes)"
+            }
+            let what = e.reason.map { "\($0)" } ?? "reason \(bytes[5])"
+            return "\(seqStr) v2.Automation                 automation=\(e.automation + 1) \(what)"
+                + (bytes[6] == 0xFF ? "" : " event=\(bytes[6] + 1)")
+
         case NOTIFY_EVT_PIN_MAP_CHANGED:
             guard bytes.count >= 8 else { return "\(seqStr) v2.PinMapChanged (short: \(bytes.count) bytes)" }
             let gen = UInt32(bytes[4]) | UInt32(bytes[5]) << 8 | UInt32(bytes[6]) << 16 | UInt32(bytes[7]) << 24
@@ -789,6 +797,10 @@ class InterruptMonitor: ObservableObject {
     /// Fires on the main thread with each NOTIFY_EVT_INPUT_SOURCES packet.
     var onInputSources: ((_ packet: Data) -> Void)?
 
+    /// Fires on the main thread for every NOTIFY_EVT_CS_AUTOMATION: a run that
+    /// started, was dropped or was stopped by the breaker.
+    var onCsAutomation: ((_ event: CsAutoEvent) -> Void)?
+
     private let transport: any DeviceTransport
     private var subscription: AnyCancellable?
 
@@ -1021,6 +1033,10 @@ class InterruptMonitor: ObservableObject {
         if let handler = onInputSources, InputSourceMasks(notification: notification.packet) != nil {
             let packet = Data(bytes)
             DispatchQueue.main.async { handler(packet) }
+        }
+
+        if let handler = onCsAutomation, let event = CsAutoEvent(notification: notification.packet) {
+            DispatchQueue.main.async { handler(event) }
         }
 
         // Snapshot pause state on this thread — worst case we lose or add a

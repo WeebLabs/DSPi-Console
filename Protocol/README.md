@@ -10,7 +10,7 @@ for every vendor command the Console sends.
 - `legacy_map.json` maps each 1.1.6 opcode to its 1.1.7 command, and carries
   the result-code to `PIN_CONFIG_*` status mapping.
 
-Copied from the firmware at commit `871ca71`, for Control Surface channel masks and the aptX commands. `INPUT.SOURCES` sends a change event, `NOTIFY_EVT_INPUT_SOURCES` 0x16, that is not in this registry; Console defines it in `Constants.swift` from the firmware's `notify.h`.
+Copied from the firmware's `release/v1.1.7` branch after commit `13b8740`, with the automation commands `CS.AUTO_*`. Two events are not in this registry: `NOTIFY_EVT_INPUT_SOURCES` 0x16 and `NOTIFY_EVT_CS_AUTOMATION` 0x17. Console defines them in `Constants.swift` from the firmware's `notify.h`.
 
 A release must
 replace both files with the copies from the firmware tag whose UF2 images it

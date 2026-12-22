@@ -189,6 +189,9 @@ struct DeviceBackup: Codable {
         /// these.  Kept as read, and never written into a new backup.
         var groups: [String]?
         var macros: [String] = []
+        /// What starts each macro, by the same index.  Absent before CS_AUTOMATION_CAPS.
+        var automations: [String] = []
+        var automationsArmed: Bool?
         var displayConfig: String?
         var displayPages: [String] = []
 
@@ -202,6 +205,8 @@ struct DeviceBackup: Codable {
             irCommands = c.lenient(.irCommands, [])
             groups = c.lenient(.groups, nil)
             macros = c.lenient(.macros, [])
+            automations = c.lenient(.automations, [])
+            automationsArmed = c.lenient(.automationsArmed, nil)
             displayConfig = c.lenient(.displayConfig, nil)
             displayPages = c.lenient(.displayPages, [])
         }

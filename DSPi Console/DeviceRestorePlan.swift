@@ -93,6 +93,7 @@ struct CsRestoreCaps {
     var irSupported: Bool { maxIrCommands > 0 && typeCount > CS_TYPE_IR }
     var displaySupported: Bool { typeCount > CS_TYPE_DISPLAY }
     var auxSupported: Bool { typeCount > CS_TYPE_AUX_PWM }
+    var automationsSupported: Bool { maxMacros > 0 && capsVersion >= Int(CS_AUTOMATION_CAPS) }
 
     init(caps: CsCapsHeader, nouns: [CsNounDesc], displayMaxPages: UInt8, inputCount: Int, outputCount: Int) {
         capsVersion = Int(caps.capsVersion)
@@ -115,13 +116,15 @@ struct CsRestorePlan {
     var names: [String] = []
     var irCommands: [IrCommand] = []
     var macros: [CsMacro] = []
+    /// One per macro, or empty when the firmware has no automations.
+    var triggers: [CsAutoTrigger] = []
     var displayConfig: CsDisplayCfg?
     var displayPages: [CsDisplayPage] = []
     var skipped: [String] = []
 
     var configuredCount: Int {
         bindings.filter(\.isConfigured).count + irCommands.filter(\.isConfigured).count
-            + macros.filter(\.isConfigured).count
+            + macros.indices.filter { macros[$0].isConfigured || (triggers.indices.contains($0) && triggers[$0].isConfigured) }.count
             + displayPages.filter(\.isActive).count
     }
 
@@ -232,10 +235,10 @@ struct CsRestorePlan {
         // Macros
         plan.macros = Array(repeating: CsMacro(), count: caps.maxMacros)
         for (i, m) in saved.macros.enumerated() where m.isConfigured {
-            let name = m.name.isEmpty ? "Macro \(i + 1)" : "Macro \(i + 1) \"\(m.name)\""
+            let name = m.name.isEmpty ? "Automation \(i + 1)" : "Automation \(i + 1) \"\(m.name)\""
             guard i < caps.maxMacros, caps.maxMacroSteps > 0 else {
-                plan.skip(caps.maxMacros == 0 ? "Control surface macros (not supported by this firmware)"
-                                               : "\(name) (this device has \(caps.maxMacros) macros)")
+                plan.skip(caps.maxMacros == 0 ? "Automations (not supported by this firmware)"
+                                               : "\(name) (this device has \(caps.maxMacros) automations)")
                 continue
             }
             var macro = CsMacro(name: m.name, stepCount: UInt8(min(m.stepCount, caps.maxMacroSteps)))
@@ -244,7 +247,7 @@ struct CsRestorePlan {
             }
             for s in 0..<min(Int(macro.stepCount), m.steps.count) where m.steps[s].record.isConfigured {
                 var step = m.steps[s].record
-                var problem = Int(step.noun) == CS_NOUN_MACRO ? "a macro cannot run another macro"
+                var problem = Int(step.noun) == CS_NOUN_MACRO ? "an automation cannot run another automation"
                     : nounProblem(step.noun, step.action)
                 if problem == nil {
                     let fitted = fit(m.steps[s], noun: step.noun, band: step.index, name: "\(name) step \(s + 1)")
@@ -258,6 +261,38 @@ struct CsRestorePlan {
                 }
             }
             plan.macros[i] = macro
+        }
+
+        // Triggers.  One with a term that does not fit is left out whole, since the
+        // rest would start at other times.  A term may lose channels; that is reported.
+        if caps.automationsSupported {
+            plan.triggers = Array(repeating: CsAutoTrigger(), count: caps.maxMacros)
+            for (i, t) in saved.triggers.enumerated() where t.trigger.isConfigured {
+                let name = "Events and conditions of automation \(i + 1)"
+                guard i < caps.maxMacros else {
+                    plan.skip("\(name) (this device has \(caps.maxMacros) automations)")
+                    continue
+                }
+                var trigger = t.trigger
+                var problem: String?
+                func place(_ part: CsAutoTrigger.Part, _ terms: [CsSavedRecord<CsAutoTerm>], _ what: String) {
+                    for (n, raw) in terms.enumerated() where problem == nil && raw.record.isConfigured {
+                        var term = raw.record
+                        problem = termProblem(term, caps: caps)
+                        if problem == nil {
+                            let fitted = fit(raw, noun: term.noun, band: term.index, name: "\(name), \(what) \(n + 1)")
+                            problem = fitted.problem
+                            term.targets = fitted.targets
+                        }
+                        trigger.setTerm(part, n, term)
+                    }
+                }
+                place(.events, t.events, "event")
+                place(.conditions, t.conditions, "condition")
+                if let problem { plan.skip("\(name) (\(problem))") } else { plan.triggers[i] = trigger }
+            }
+        } else if saved.triggers.contains(where: \.trigger.isConfigured) {
+            plan.skip("Events and conditions of automations (not supported by this firmware)")
         }
 
         // Display
@@ -287,6 +322,22 @@ struct CsRestorePlan {
         return plan
     }
 
+    /// Why an event or condition cannot be written here, or nil.  Its channels are checked by `fit`.
+    private static func termProblem(_ t: CsAutoTerm, caps: CsRestoreCaps) -> String? {
+        guard CsCatalog.automationNouns(caps.nouns).contains(Int(t.noun)) else {
+            return "a function it reads is not available on this device"
+        }
+        let nd = caps.nouns[Int(t.noun)]
+        let value = Int(t.value)
+        let fits: Bool
+        switch nd.kind {
+        case CS_KIND_CONTINUOUS: fits = value >= Int(nd.minQ8) && value <= Int(nd.maxQ8)
+        case CS_KIND_ENUM:       fits = value >= 0 && value < Int(nd.enumCount)
+        default:                 fits = value == 0 || value == 1
+        }
+        return fits ? nil : "a value it compares with is not available on this device"
+    }
+
     /// Why a whole binding cannot be written here, or nil.
     private static func bindingProblem(_ b: CsBinding, caps: CsRestoreCaps,
                                        nounProblem: (UInt8, UInt8) -> String?) -> String? {
@@ -305,7 +356,7 @@ struct CsRestorePlan {
             }
             if let p = nounProblem(b.noun, b.action) { return p }
             if Int(b.noun) == CS_NOUN_MACRO, Int(b.value) >= caps.maxMacros {
-                return "the macro it runs is not available on this device"
+                return "the automation it runs is not available on this device"
             }
             return nil
         }

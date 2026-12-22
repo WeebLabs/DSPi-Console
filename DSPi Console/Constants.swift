@@ -109,6 +109,9 @@ let NOTIFY_EVT_DEVICE_NAME: UInt8 = 0x10
 let NOTIFY_EVT_PIN_MAP_CHANGED: UInt8 = 0x11
 /// INPUT.SOURCES masks changed; bytes 4 to 7 are the GET reply.  Never sent at boot.
 let NOTIFY_EVT_INPUT_SOURCES: UInt8 = 0x16
+/// An automation started, tripped or was refused; 8 bytes with the automation at 4,
+/// the CS_AUTO_REASON_* at 5 and the event term at 6 (automations_spec.md section 3).
+let NOTIFY_EVT_CS_AUTOMATION: UInt8 = 0x17
 
 /// Levels ride the wire as one byte in 0.5 dB steps, with 243 meaning 0 dBFS -
 /// six decibels of headroom above it, because upmix-derived rows and hot EQ can
@@ -899,7 +902,8 @@ let PARAM_SRC_INTERNAL: UInt8          = 6
 // OUTPUT_LATENCY enum noun 80.  v23-v26 add the radio nouns 81-106 and
 // CS_UNIT_KBPS.  v27 puts a channel mask in every record and a label on every
 // display page, on new command numbers; see
-// control_surfaces_channel_selection_plan.md.
+// control_surfaces_channel_selection_plan.md.  v28 adds the automation triggers
+// beside the macros and nouns 107-110; see automations_spec.md.
 
 // Macro commands (caps v9).  Same conventions as the rest of the feature: SETs
 // are deferred previews polled back through REQ_GET_CS_STATUS, and REQ_CS_SAVE /
@@ -942,6 +946,10 @@ let CS_STATUS_PIN_NOT_I2C: UInt8     = 0x23   // SDA/SCL are not a valid same-in
 let CS_STATUS_I2C_IN_USE: UInt8      = 0x24   // that I2C instance belongs to the control interface
 let CS_STATUS_INVALID_PAGE: UInt8    = 0x25   // display config or page record invalid
 let CS_STATUS_INVALID_AUX: UInt8     = 0x26   // target slot is not an aux output (or not a dimmable one for the level noun)
+let CS_STATUS_INVALID_TRIGGER: UInt8 = 0x27   // automation event, condition or flag invalid
+let CS_STATUS_CONDITION_FALSE: UInt8 = 0x28   // a gated manual run was refused by its conditions
+/// Not a device status: the SET itself was refused because the macro has a USB-only step.
+let CS_STATUS_WIRED_ONLY: UInt8 = 0xFE
 
 // Limits / sentinels (spec §2).
 let CS_MAX_BINDINGS: Int       = 16
@@ -960,6 +968,8 @@ let CS_LAST_SLOT_SAVE: UInt8   = 0xFF
 let CS_LAST_SLOT_IR_FLAG: UInt8 = 0x80
 /// `lastSlot` tag for a macro header or step outcome: 0x60 | macro.
 let CS_LAST_SLOT_MACRO_FLAG: UInt8 = 0x60
+/// `lastSlot` tag for an automation trigger outcome: 0x70 | automation.
+let CS_LAST_SLOT_AUTO_FLAG: UInt8 = 0x70
 /// `lastSlot` for the display: 0x50 bare for the config, 0x50 | page for a page.
 let CS_LAST_SLOT_DISPLAY_FLAG: UInt8 = 0x50
 
@@ -979,6 +989,33 @@ let CS_MACRO_LEN: UInt16        = 132
 let CS_MACRO_HEADER_LEN: UInt16 = 36
 let CS_MACRO_STEP_LEN: UInt16   = 12
 let CS_EXT_STATUS_LEN: UInt16   = 12
+
+// Automations (caps v28; automations_spec.md).  Automation n fires macro n, so
+// there are CS_MAX_MACROS of them.
+let CS_AUTOMATION_CAPS: UInt8   = 28
+let CS_AUTO_MAX_EVENTS: Int     = 3
+let CS_AUTO_MAX_CONDITIONS: Int = 3
+let CS_AUTO_TRIGGER_LEN: UInt16 = 54
+let CS_AUTO_STATUS_LEN: UInt16  = 24
+/// `CsAutoTerm.op`.  EQ and NE take bool and enum nouns, GE and LT continuous ones.
+let CS_AUTO_OP_NONE: UInt8 = 0
+let CS_AUTO_OP_EQ: UInt8   = 1
+let CS_AUTO_OP_NE: UInt8   = 2
+let CS_AUTO_OP_GE: UInt8   = 3
+let CS_AUTO_OP_LT: UInt8   = 4
+/// `CsAutoTrigger.flags`.  ENABLED is refused without at least one event.
+let CS_AUTO_FLAG_ENABLED: UInt8      = 0x01
+let CS_AUTO_FLAG_GATE_MANUAL: UInt8  = 0x02
+let CS_AUTO_FLAG_FIRE_AT_BOOT: UInt8 = 0x04
+let CS_AUTO_FLAG_ALL_EVENTS: UInt8   = 0x08
+/// The release delay the firmware uses for a stored 0.
+let CS_AUTO_RELEASE_DEFAULT_SECONDS: Float = 2
+/// The hold-off a new automation starts with, in 10 ms units.
+let CS_AUTO_HOLD_OFF_DEFAULT: UInt16 = 50
+/// CS.AUTO_ARM values.
+let CS_AUTO_ARM_OFF: UInt8   = 0
+let CS_AUTO_ARM_RESET: UInt8 = 2   // arm, and clear every breaker trip
+
 let CS_DISPLAY_CFG_LEN: UInt16      = 12   // the SET payload
 let CS_DISPLAY_PAGE_LEN: UInt16     = 24
 let CS_DISPLAY_STATUS_LEN: UInt16   = 8
@@ -1268,6 +1305,11 @@ let CS_NOUN_BT_SIGNAL: Int          = 103  // continuous dBm -100..-20 (CS_UNIT_
 let CS_NOUN_BT_BUFFER: Int          = 104  // continuous ms 1..500 (CS_UNIT_MS_LOG)
 let CS_NOUN_AIRPLAY_STREAM: Int     = 105  // text
 let CS_NOUN_AIRPLAY_BITRATE: Int    = 106  // continuous kbit/s 0..2000 (CS_UNIT_KBPS)
+// Caps v28.
+let CS_NOUN_SPDIF_FORMAT: Int       = 107  // enum, read-only: SPDIF_FORMAT_* of the active S/PDIF input
+let CS_NOUN_BT_CONNECTED: Int       = 108  // bool, read-only (radio builds)
+let CS_NOUN_PRESET_PREVIOUS: Int    = 109  // trigger: the last preset that differs from the active one
+let CS_NOUN_AUTOMATION_ARM: Int     = 110  // bool: the global arm switch
 /// `CS_NOUN_MACRO` live value while no macro is running (also
 /// `CsExtStatusPacket.macroRunning` when idle).
 let CS_MACRO_NONE: UInt8            = 0xFF

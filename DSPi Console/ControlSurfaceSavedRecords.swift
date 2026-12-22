@@ -21,10 +21,17 @@ struct CsSavedMacro {
     var isConfigured: Bool { stepCount > 0 || !name.isEmpty }
 }
 
+struct CsSavedTrigger {
+    var trigger: CsAutoTrigger      // terms as saved; the lists below carry their channels
+    var events: [CsSavedRecord<CsAutoTerm>]
+    var conditions: [CsSavedRecord<CsAutoTerm>]
+}
+
 struct CsSavedRecords {
     var bindings: [CsSavedRecord<CsBinding>] = []
     var irCommands: [CsSavedRecord<IrCommand>] = []
     var macros: [CsSavedMacro] = []
+    var triggers: [CsSavedTrigger] = []
     var displayPages: [CsSavedRecord<CsDisplayPage>] = []
 }
 
@@ -56,6 +63,13 @@ extension DeviceBackup.ControlSurfacesBlock {
             let m = Data(hex: $0).flatMap(CsMacro.fromData) ?? CsMacro()
             return CsSavedMacro(name: m.name, stepCount: Int(m.stepCount),
                                 steps: m.steps.map { CsSavedRecord(record: $0, targets: UInt32($0.targets)) })
+        }
+        out.triggers = automations.map {
+            let t = Data(hex: $0).flatMap(CsAutoTrigger.fromData) ?? CsAutoTrigger()
+            func terms(_ list: [CsAutoTerm]) -> [CsSavedRecord<CsAutoTerm>] {
+                list.map { CsSavedRecord(record: $0, targets: UInt32($0.targets)) }
+            }
+            return CsSavedTrigger(trigger: t, events: terms(t.events), conditions: terms(t.conditions))
         }
         return out
     }

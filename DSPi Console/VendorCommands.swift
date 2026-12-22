@@ -503,6 +503,12 @@ enum VC {
         static let MACRO_FIRE = VendorCommand(0x0A58)
         /// Stop the running macro. SET.
         static let MACRO_CANCEL = VendorCommand(0x0A59)
+        /// Events and conditions that fire one macro, live preview; all zero clears. GET and SET.
+        static let AUTO_TRIGGER = VendorCommand(0x0A5A)
+        /// Automation limits, queue, breaker trips, validity and run counts. GET.
+        static let AUTO_STATUS = VendorCommand(0x0A5B)
+        /// Arm switch: 0 off, 1 on, 2 on and clear breaker trips. GET and SET.
+        static let AUTO_ARM = VendorCommand(0x0A5C)
         /// Aux output on or off. GET and SET.
         static let AUX_STATE = VendorCommand(0x0A60)
         /// Aux PWM level, 8.8 percent, clamped to 100. GET and SET.
@@ -768,7 +774,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x07, name: "DYN", revision: 2),
         VendorPageInfo(number: 0x08, name: "FX", revision: 3),
         VendorPageInfo(number: 0x09, name: "MEAS", revision: 1),
-        VendorPageInfo(number: 0x0A, name: "CS", revision: 2),
+        VendorPageInfo(number: 0x0A, name: "CS", revision: 3),
         VendorPageInfo(number: 0x0B, name: "XPORT", revision: 1),
         VendorPageInfo(number: 0x0C, name: "CLOCK", revision: 1),
         VendorPageInfo(number: 0x0D, name: "RADIO", revision: 4),
@@ -1661,6 +1667,18 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.CS.MACRO_CANCEL, pageName: "CS", name: "MACRO_CANCEL",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.CS.AUTO_TRIGGER, pageName: "CS", name: "AUTO_TRIGGER",
+                          hasGet: true, hasSet: true, address: .csMacro,
+                          getLength: .fixed(54), setMin: 54, setMax: 54,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.CS.AUTO_STATUS, pageName: "CS", name: "AUTO_STATUS",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(24), setMin: 0, setMax: 0,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.CS.AUTO_ARM, pageName: "CS", name: "AUTO_ARM",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.CS.AUX_STATE, pageName: "CS", name: "AUX_STATE",
                           hasGet: true, hasSet: true, address: .csSlot,

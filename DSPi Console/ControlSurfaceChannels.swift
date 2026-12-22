@@ -237,7 +237,8 @@ enum CsPageLabel {
         "Tube", "Tube Drive", "Tube Type", "Tube Mix", "Limiter", "Lim Thr", "Lim Rel", "Lim Link", "Lim GR", "Save",
         "Latency", "BT Play", "BT Pause", "BT Stop", "BT Next", "BT Prev", "BT Toggle", "BT Title", "BT Artist", "BT Album",
         "BT Playing", "BT Progress", "Now Playing", "BT Track", "Wi-Fi", "IP Address", "Wi-Fi Signal", "Wi-Fi Link", "Wi-Fi Enable", "Bluetooth",
-        "AirPlay", "Bluetooth", "BT Bitrate", "BT Signal", "BT Buffer", "AirPlay", "AirPlay Bitrate",
+        "AirPlay", "Bluetooth", "BT Bitrate", "BT Signal", "BT Buffer", "AirPlay", "AirPlay Bitrate", "SPDIF Format", "BT Link", "Previous",
+        "Automations",
     ]
 
     static func nounLabel(_ noun: Int) -> String { nounLabels.indices.contains(noun) ? nounLabels[noun] : "?" }

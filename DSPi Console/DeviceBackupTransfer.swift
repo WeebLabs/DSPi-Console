@@ -271,6 +271,10 @@ enum DeviceStateCapture {
             let irCount = vm.csIrSupported ? min(Int(vm.csCaps.maxIrCommands), CS_MAX_IR_COMMANDS) : 0
             cs.irCommands = vm.csIrCommands.prefix(irCount).map { $0.toData().hexString }
             cs.macros = vm.csMacros.prefix(vm.csMacroCount).map { $0.fullData().hexString }
+            if vm.csAutomationsSupported {
+                cs.automations = vm.csAutoTriggers.prefix(vm.csMacroCount).map { $0.toData().hexString }
+                cs.automationsArmed = vm.csAutoStatus.isArmed
+            }
             if vm.csDisplaySupported {
                 cs.displayConfig = vm.csDisplayCfg.toData().hexString
                 cs.displayPages = vm.csDisplayPages.prefix(vm.csDisplayPageCount).map { $0.toData().hexString }
@@ -355,6 +359,7 @@ final class DeviceRestoreEngine {
     /// Bindings were cleared live and not yet saved, so an early stop reverts
     /// control surfaces to what flash holds.
     private var csTouched = false
+    private var automationsWereArmed = false
     /// Source settings refused with VC_ERR_STATE (turning off the current
     /// input), tried again after the presets, which may change the input.
     private var wirelessRetry: [DeviceBackup.WirelessBlock.SourceSettings] = []
@@ -515,9 +520,17 @@ final class DeviceRestoreEngine {
         let state = DeviceSteps.onMain {
             (cs: vm.controlSurfacesSupported ? vm.csBindings : [],
              ifaces: vm.controlInterfacesSupported, uart: vm.uartCtrlConfig, i2c: vm.i2cCtrlConfig,
-             mute: vm.dacHwMuteSupported ? vm.dacHwMuteConfig : nil)
+             mute: vm.dacHwMuteSupported ? vm.dacHwMuteConfig : nil,
+             automations: vm.csAutomationsSupported, armed: vm.csAutoStatus.isArmed)
         }
         if backup.controlSurfaces?.isReadable == true {
+            // Nothing may start by itself while its steps and events are replaced.
+            // A bound control moves the switch without a notification, so read it now.
+            automationsWereArmed = state.automations && vm.fetchCsAutoStatus()?.isArmed ?? state.armed
+            if automationsWereArmed {
+                csTouched = true
+                _ = vm.setCsAutoArm(CS_AUTO_ARM_OFF)
+            }
             for (slot, b) in state.cs.enumerated() where b.isConfigured {
                 csTouched = true
                 _ = vm.setCsBinding(slot: slot, binding: CsBinding())
@@ -817,7 +830,7 @@ final class DeviceRestoreEngine {
             (ok: vm.controlSurfacesSupported,
              caps: CsRestoreCaps(caps: vm.csCaps, nouns: vm.csNounDescs, displayMaxPages: vm.csDisplayMaxPages,
                                  inputCount: vm.chOut1, outputCount: vm.numOutputChannels),
-             names: vm.csNames, ir: vm.csIrCommands, macros: vm.csMacros,
+             names: vm.csNames, ir: vm.csIrCommands, macros: vm.csMacros, triggers: vm.csAutoTriggers,
              cfg: vm.csDisplayCfg, pages: vm.csDisplayPages)
         }
         guard block.isReadable else {
@@ -826,7 +839,7 @@ final class DeviceRestoreEngine {
         }
         guard cur.ok else {
             // Zero-filled hex is an empty record in either layout.
-            let records = block.bindings + block.irCommands + block.macros + block.displayPages
+            let records = block.bindings + block.irCommands + block.macros + block.automations + block.displayPages
             if records.contains(where: { $0.contains { $0 != "0" } }) {
                 report.skip("Control surfaces (not supported by this firmware)")
             }
@@ -852,9 +865,8 @@ final class DeviceRestoreEngine {
         // Containers (IR, display, aux outputs) first and macros next, since
         // the other records refer to them.
         writeBindings(containers: true)
-        for (i, m) in plan.macros.enumerated() where i >= cur.macros.count || cur.macros[i] != m {
-            check(vm.setCsMacro(i, macro: m), "Macro \(i + 1)")
-        }
+        vm.restoreCsAutomations(macros: plan.macros, triggers: plan.triggers,
+                                over: cur.macros, cur.triggers, check: check, skip: report.skip)
         writeBindings(containers: false)
         for (slot, name) in plan.names.enumerated() where slot >= cur.names.count || cur.names[slot] != name {
             check(vm.setCsName(slot: slot, name: name), "Name of control surface slot \(slot + 1)")
@@ -869,6 +881,10 @@ final class DeviceRestoreEngine {
             check(vm.setCsDisplayPage(i, page: page), "Display page \(i + 1)")
         }
         guard transport.generation == generation else { return }
+        if cur.caps.automationsSupported, block.automationsArmed ?? automationsWereArmed,
+           !vm.setCsAutoArm(CS_AUTO_ARM_RESET) {
+            report.skip("Automatic Runs was left off (the device refused the change)")
+        }
         let saved = vm.csSave()
         if saved == PIN_CONFIG_SUCCESS {
             csTouched = false
@@ -951,9 +967,12 @@ final class DeviceRestoreEngine {
         case CS_STATUS_INVALID_ACTION: return "action not allowed"
         case CS_STATUS_INVALID_VALUE:  return "a value is out of range"
         case CS_STATUS_INVALID_TARGET: return "a channel is not valid here"
-        case CS_STATUS_INVALID_MACRO:  return "macro not valid"
-        case CS_STATUS_INVALID_STEP:   return "a macro step is not valid"
+        case CS_STATUS_INVALID_MACRO:  return "automation not valid"
+        case CS_STATUS_INVALID_STEP:   return "a step of the automation is not valid"
         case CS_STATUS_INVALID_PAGE:   return "display page not valid"
+        case CS_STATUS_INVALID_AUX:    return "an auxiliary output is not valid here"
+        case CS_STATUS_INVALID_TRIGGER: return "an event or condition is not valid here"
+        case CS_STATUS_WIRED_ONLY:     return "one of its steps can only be set up over USB"
         case CS_STATUS_BUSY:           return "the device stayed busy"
         case CS_STATUS_FLASH_ERROR:    return "flash write failed"
         case 0xFF:                     return "no answer from the device"

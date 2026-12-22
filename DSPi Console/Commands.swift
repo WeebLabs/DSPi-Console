@@ -2831,6 +2831,17 @@ extension DSPViewModel {
         // Macros: both counts sit in the caps tail.
         for m in 0..<min(Int(caps.maxMacros), CS_MAX_MACROS) { fetchCsMacro(m) }
         if caps.maxMacros > 0 { fetchCsExtStatus() }
+        // Automation triggers (caps v28).  Cleared otherwise, so the last
+        // device's never show against this one's macros.
+        if caps.maxMacros > 0, caps.capsVersion >= CS_AUTOMATION_CAPS {
+            for m in 0..<min(Int(caps.maxMacros), CS_MAX_MACROS) { fetchCsAutoTrigger(m) }
+            fetchCsAutoStatus()
+        } else {
+            DispatchQueue.main.async {
+                self.csAutoTriggers = Array(repeating: CsAutoTrigger(), count: CS_MAX_MACROS)
+                self.csAutoStatus = CsAutoStatusPacket()
+            }
+        }
         // I2C display (caps v10).  The config GET carries the page limit, so it
         // has to land before the page loop.
         if caps.typeCount > UInt8(CS_TYPE_DISPLAY) {
@@ -2896,7 +2907,7 @@ extension DSPViewModel {
     /// `lastSlot == expectedSlot` and `lastStatus != CS_STATUS_PENDING`, or the
     /// ~500 ms budget (25 x 20 ms) runs out.  Returns the final status code
     /// (0xFF if no readback ever succeeded).  USB-only; blocks - call off-main.
-    private func pollCsDeferred(expectedSlot: UInt8) -> UInt8 {
+    func pollCsDeferred(expectedSlot: UInt8) -> UInt8 {
         let generation = transport.generation
         var result: UInt8 = CS_STATUS_PENDING
         for _ in 0..<25 {
@@ -3009,6 +3020,11 @@ extension DSPViewModel {
         // state; a device with fewer refuses the extra GETs.
         for m in 0..<CS_MAX_MACROS { fetchCsMacro(m) }
         fetchCsExtStatus()
+        // Triggers and the arm switch are covered by the same revert.
+        if DispatchQueue.main.sync(execute: { csAutomationsSupported }) {
+            for m in 0..<CS_MAX_MACROS { fetchCsAutoTrigger(m) }
+            fetchCsAutoStatus()
+        }
         // The display config and pages are covered by the same revert.
         let pages = fetchCsDisplayCfg()
         for i in 0..<min(Int(pages), CS_MAX_DISPLAY_PAGES) { fetchCsDisplayPage(i) }
@@ -3094,8 +3110,19 @@ extension DSPViewModel {
     func fetchCsExtStatus() -> CsExtStatusPacket? {
         guard let d = transport.getData(VC.CS.EXT_STATUS, length: CS_EXT_STATUS_LEN),
               let st = CsExtStatusPacket.fromData(d) else { return nil }
-        DispatchQueue.main.async { self.csExtStatus = st }
+        DispatchQueue.main.async { if self.csExtStatus != st { self.csExtStatus = st } }
         return st
+    }
+
+    /// A deferred SET and its result.  A SET refused at the command never reaches
+    /// CS.STATUS, which would still hold the last success under the same tag.
+    func setCsDeferred(_ command: VendorCommand, value: UInt16, data: Data, slot: UInt8) -> UInt8 {
+        switch transport.setAndWait(command, value: value, data: data) {
+        case .ok: return pollCsDeferred(expectedSlot: slot)
+        case .vcBusy: return CS_STATUS_BUSY
+        case .vcBlocked: return CS_STATUS_WIRED_ONLY
+        default: return 0xFF
+        }
     }
 
     /// Apply one macro step (live-only preview).  All-zero clears the step.
@@ -3104,15 +3131,15 @@ extension DSPViewModel {
     @discardableResult
     func setCsMacroStep(macro: Int, step: Int, value: CsMacroStep) -> UInt8 {
         let wValue = UInt16(step << 8) | UInt16(macro)
-        transport.send(VC.CS.MACRO_STEP, value: wValue, data: value.toData())
-        return pollCsDeferred(expectedSlot: CS_LAST_SLOT_MACRO_FLAG | UInt8(macro))
+        return setCsDeferred(VC.CS.MACRO_STEP, value: wValue, data: value.toData(),
+                             slot: CS_LAST_SLOT_MACRO_FLAG | UInt8(macro))
     }
 
     /// Apply one macro's name and step count (the 36-byte header).
     @discardableResult
     func setCsMacroHeader(_ index: Int, macro: CsMacro) -> UInt8 {
-        transport.send(VC.CS.MACRO_HEADER, value: UInt16(index), data: macro.headerData())
-        return pollCsDeferred(expectedSlot: CS_LAST_SLOT_MACRO_FLAG | UInt8(index))
+        return setCsDeferred(VC.CS.MACRO_HEADER, value: UInt16(index), data: macro.headerData(),
+                             slot: CS_LAST_SLOT_MACRO_FLAG | UInt8(index))
     }
 
     /// Apply a whole macro: every step first, then the header carrying the
@@ -3123,10 +3150,17 @@ extension DSPViewModel {
     @discardableResult
     func setCsMacro(_ index: Int, macro: CsMacro) -> UInt8 {
         var worst: UInt8 = PIN_CONFIG_SUCCESS
+        let generation = transport.generation
+        // The sequencer reads the live steps, so a run in progress would go on into the new ones.
+        if let st = fetchCsExtStatus(), Int(st.macroRunning) == index {
+            _ = transport.setAndWait(VC.CS.MACRO_CANCEL)
+        }
         for (s, step) in macro.steps.enumerated() where s < CS_MAX_MACRO_STEPS {
+            guard transport.generation == generation else { return 0xFF }
             let r = setCsMacroStep(macro: index, step: s, value: step)
             if r != PIN_CONFIG_SUCCESS && worst == PIN_CONFIG_SUCCESS { worst = r }
         }
+        guard transport.generation == generation else { return 0xFF }
         let r = setCsMacroHeader(index, macro: macro)
         if r != PIN_CONFIG_SUCCESS && worst == PIN_CONFIG_SUCCESS { worst = r }
         fetchCsMacro(index)
@@ -3148,7 +3182,10 @@ extension DSPViewModel {
         switch status {
         case .ok: return PIN_CONFIG_SUCCESS
         case .vcBusy: return CS_STATUS_BUSY          // a revert is running
-        default: return CS_STATUS_INVALID_MACRO
+        case .vcState: return CS_STATUS_CONDITION_FALSE   // its conditions apply to manual runs
+        case .vcBlocked: return CS_STATUS_WIRED_ONLY
+        case .vcValue: return CS_STATUS_INVALID_MACRO
+        default: return 0xFF
         }
     }
 

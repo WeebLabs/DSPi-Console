@@ -1826,6 +1826,12 @@ class DSPViewModel: ObservableObject {
     var csMacroCount: Int { min(Int(csCaps.maxMacros), CS_MAX_MACROS) }
     var csMacroStepCount: Int { min(Int(csCaps.maxMacroSteps), CS_MAX_MACRO_STEPS) }
 
+    // Automation triggers (caps v28), one per macro and under the same preview.
+    // The status carries the arm switch, which is part of that config as well.
+    @Published var csAutoTriggers: [CsAutoTrigger] = Array(repeating: CsAutoTrigger(), count: CS_MAX_MACROS)
+    @Published var csAutoStatus = CsAutoStatusPacket()
+    var csAutomationsSupported: Bool { csMacrosSupported && csCaps.capsVersion >= CS_AUTOMATION_CAPS }
+
     // I2C display (caps v10).  One display per device; its component lives in
     // the ordinary binding table, while what it shows is this config plus a
     // page table, both device-global and under the same Save / Revert.
@@ -1890,9 +1896,9 @@ class DSPViewModel: ObservableObject {
 
     /// Display name for a macro slot, falling back to its index when unnamed.
     func csMacroName(_ index: Int) -> String {
-        guard csMacros.indices.contains(index) else { return "Macro \(index + 1)" }
+        guard csMacros.indices.contains(index) else { return "Automation \(index + 1)" }
         let n = csMacros[index].name
-        return n.isEmpty ? "Macro \(index + 1)" : n
+        return n.isEmpty ? "Automation \(index + 1)" : n
     }
     /// The live Control Surfaces config as of the last moment the device
     /// reported it clean (matching flash): the connect load, a Save, or a
@@ -1906,6 +1912,8 @@ class DSPViewModel: ObservableObject {
     private var csCleanIrCommands: [IrCommand]? = nil
     private var csCleanNames: [String]? = nil
     private var csCleanMacros: [CsMacro]? = nil
+    private var csCleanAutoTriggers: [CsAutoTrigger]? = nil
+    private var csCleanArmed: Bool? = nil
     private var csCleanDisplayCfg: CsDisplayCfg? = nil
     private var csCleanDisplayPages: [CsDisplayPage]? = nil
 
@@ -1919,6 +1927,7 @@ class DSPViewModel: ObservableObject {
         guard let cleanBindings = csCleanBindings, let cleanIr = csCleanIrCommands,
               let cleanNames = csCleanNames,
               let cleanMacros = csCleanMacros,
+              let cleanAutoTriggers = csCleanAutoTriggers, let cleanArmed = csCleanArmed,
               let cleanDisplayCfg = csCleanDisplayCfg,
               let cleanDisplayPages = csCleanDisplayPages else {
             return true   // no known-clean baseline: defer to the firmware flag
@@ -1927,6 +1936,7 @@ class DSPViewModel: ObservableObject {
         // them has to keep the banner up on its own.
         return csBindings != cleanBindings || csIrCommands != cleanIr || csNames != cleanNames
             || csMacros != cleanMacros
+            || csAutoTriggers != cleanAutoTriggers || csAutoStatus.isArmed != cleanArmed
             || csDisplayCfg != cleanDisplayCfg || csDisplayPages != cleanDisplayPages
     }
 
@@ -1938,6 +1948,8 @@ class DSPViewModel: ObservableObject {
         csCleanIrCommands = csIrCommands
         csCleanNames = csNames
         csCleanMacros = csMacros
+        csCleanAutoTriggers = csAutoTriggers
+        csCleanArmed = csAutoStatus.isArmed
         csCleanDisplayCfg = csDisplayCfg
         csCleanDisplayPages = csDisplayPages
     }
@@ -2726,6 +2738,16 @@ class DSPViewModel: ObservableObject {
 
         AppState.shared.interruptMonitor.onInputSources = { [weak self] packet in
             self?.applyInputSourcesEvent(packet)
+        }
+
+        // Only the status is re-read: the packet says that an automation ran, not
+        // what the queue and counts are now.
+        AppState.shared.interruptMonitor.onCsAutomation = { [weak self] _ in
+            guard let self, self.csAutomationsSupported else { return }
+            DispatchQueue.global(qos: .utility).async {
+                self.fetchCsAutoStatus()
+                self.fetchCsExtStatus()
+            }
         }
 
         AppState.shared.interruptMonitor.onPinMapChanged = { [weak self] generation in

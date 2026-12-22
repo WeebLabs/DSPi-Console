@@ -59,11 +59,11 @@ enum CsCatalog {
                                CS_NOUN_LIMITER_LINK, CS_NOUN_LIMITER_GR],
                        strip: ["Limiter"], enableNoun: CS_NOUN_LIMITER),
         CsNounCategory(name: "Device",
-                       nouns: [CS_NOUN_PRESET, CS_NOUN_PRESET_RELOAD, CS_NOUN_PRESET_SAVE, CS_NOUN_INPUT_SOURCE,
-                               CS_NOUN_LG_SYNC, CS_NOUN_OUTPUT_LATENCY]),
+                       nouns: [CS_NOUN_PRESET, CS_NOUN_PRESET_PREVIOUS, CS_NOUN_PRESET_RELOAD, CS_NOUN_PRESET_SAVE,
+                               CS_NOUN_INPUT_SOURCE, CS_NOUN_LG_SYNC, CS_NOUN_OUTPUT_LATENCY]),
         CsNounCategory(name: "Bluetooth",
                        nouns: [CS_NOUN_BT_ENABLE, CS_NOUN_BT_PLAY_PAUSE, CS_NOUN_BT_PLAY, CS_NOUN_BT_PAUSE,
-                               CS_NOUN_BT_STOP, CS_NOUN_BT_NEXT, CS_NOUN_BT_PREV, CS_NOUN_BT_PLAYING,
+                               CS_NOUN_BT_STOP, CS_NOUN_BT_NEXT, CS_NOUN_BT_PREV, CS_NOUN_BT_CONNECTED, CS_NOUN_BT_PLAYING,
                                CS_NOUN_BT_PROGRESS, CS_NOUN_BT_NOW_PLAYING, CS_NOUN_BT_TRACK,
                                CS_NOUN_BT_TITLE, CS_NOUN_BT_ARTIST, CS_NOUN_BT_ALBUM,
                                CS_NOUN_BT_STREAM, CS_NOUN_BT_BITRATE, CS_NOUN_BT_SIGNAL,
@@ -83,7 +83,7 @@ enum CsCatalog {
                        nouns: [CS_NOUN_EQ_BYPASS, CS_NOUN_FILTER_FREQ, CS_NOUN_FILTER_GAIN,
                                CS_NOUN_FILTER_Q, CS_NOUN_FILTER_TYPE, CS_NOUN_FILTER_BYPASS],
                        strip: ["Filter"]),
-        CsNounCategory(name: "Tools", nouns: [CS_NOUN_MACRO, CS_NOUN_SIGGEN,
+        CsNounCategory(name: "Tools", nouns: [CS_NOUN_MACRO, CS_NOUN_AUTOMATION_ARM, CS_NOUN_SIGGEN,
                                               CS_NOUN_DAC_MUTE_TEST, CS_NOUN_CLIP]),
         CsNounCategory(name: "Display",
                        nouns: [CS_NOUN_DISPLAY_PAGE, CS_NOUN_PAGE_VALUE, CS_NOUN_DISPLAY_EDIT],
@@ -93,7 +93,7 @@ enum CsCatalog {
                        strip: ["Aux"], enableNoun: CS_NOUN_AUX),
         CsNounCategory(name: "Status",
                        nouns: [CS_NOUN_CPU_LOAD, CS_NOUN_CLIP_CH, CS_NOUN_LEVEL, CS_NOUN_INPUT_LEVEL_MAX,
-                               CS_NOUN_SPDIF_LOCK, CS_NOUN_SAMPLE_RATE,
+                               CS_NOUN_SPDIF_LOCK, CS_NOUN_SPDIF_FORMAT, CS_NOUN_SAMPLE_RATE,
                                CS_NOUN_USB_STREAMING, CS_NOUN_ADAT_ACTIVE, CS_NOUN_LG_PRESENT,
                                CS_NOUN_LG_MUTED]),
     ]
@@ -201,7 +201,7 @@ enum CsCatalog {
         case CS_NOUN_LOUDNESS_SPL:       return "Loudness Reference SPL"
         case CS_NOUN_LOUDNESS_INTENSITY: return "Loudness Intensity"
         case CS_NOUN_INPUT_LEVEL_MAX:    return "Input Signal Level"
-        case CS_NOUN_MACRO:              return indicator ? "Running Macro" : "Macro"
+        case CS_NOUN_MACRO:              return indicator ? "Running Automation" : "Run Automation"
         case CS_NOUN_CPU_LOAD:           return "CPU Load"
         case CS_NOUN_DISPLAY_PAGE:       return "Show Page"
         case CS_NOUN_DISPLAY_EDIT:       return "Allow Editing"
@@ -237,6 +237,11 @@ enum CsCatalog {
         case CS_NOUN_BT_BUFFER:          return "Bluetooth Buffer"
         case CS_NOUN_AIRPLAY_STREAM:     return "AirPlay Stream"
         case CS_NOUN_AIRPLAY_BITRATE:    return "AirPlay Bitrate"
+        case CS_NOUN_SPDIF_FORMAT:       return "S/PDIF Format"
+        case CS_NOUN_BT_CONNECTED:       return "Bluetooth Connected"
+        case CS_NOUN_PRESET_PREVIOUS:    return "Previous Preset"
+        // Not "Automations": beside "Run Automation" in one menu it would read as the same thing.
+        case CS_NOUN_AUTOMATION_ARM:     return "Automatic Runs"
         default:                         return "Parameter \(noun)"
         }
     }
@@ -258,6 +263,20 @@ enum CsCatalog {
     /// Nouns a control or macro step with the given action mask can drive.
     static func bindableNouns(_ descs: [CsNounDesc], actions mask: UInt16) -> [Int] {
         descs.indices.filter { descs[$0].isBindable && (descs[$0].actions & mask) != 0 }
+    }
+
+    /// Nouns an automation can watch: those an indicator can show, less the running
+    /// macro, which the firmware refuses in a term.
+    static func automationNouns(_ descs: [CsNounDesc]) -> [Int] {
+        let readable = CS_ACT_BIT(CS_ACT_IND_EQUALS) | CS_ACT_BIT(CS_ACT_IND_ABOVE) | CS_ACT_BIT(CS_ACT_IND_LEVEL)
+        return bindableNouns(descs, actions: readable).filter { $0 != CS_NOUN_MACRO }
+    }
+
+    /// `groups(of:)` with the families automations are usually about first.
+    static func automationGroups(of valid: [Int]) -> [(cat: CsNounCategory, nouns: [Int])] {
+        let first = ["Status", "Device", "Bluetooth", "Wi-Fi", "AirPlay", "Volume & Mute"]
+        let all = groups(of: valid)
+        return first.compactMap { name in all.first { $0.cat.name == name } } + all.filter { !first.contains($0.cat.name) }
     }
 
     /// Nouns a display page can show: every displayable noun but the three

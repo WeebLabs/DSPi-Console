@@ -540,7 +540,85 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertEqual(plan.macros.count, 1)
         XCTAssertEqual(plan.macros[0].stepCount, 4)
         XCTAssertFalse(plan.macros[0].steps[4].isConfigured)
-        XCTAssertTrue(plan.skipped.contains { $0.contains("Macro 2") })
+        XCTAssertTrue(plan.skipped.contains { $0.contains("Automation 2") })
+    }
+
+    // MARK: Automation triggers
+
+    /// Mute as a bool, output level as a 16-channel level, S/PDIF format as a four-way choice.
+    private func automationCaps(version: UInt8 = CS_AUTOMATION_CAPS, inputs: Int = 8, outputs: Int = 8,
+                                macros: UInt8 = 8) -> CsRestoreCaps {
+        var c = caps(version: version, nounCount: 111, macros: macros, inputs: inputs, outputs: outputs)
+        for n in c.nouns.indices { c.nouns[n].kind = CS_KIND_BOOL }
+        c.nouns[CS_NOUN_LEVEL].kind = CS_KIND_CONTINUOUS
+        c.nouns[CS_NOUN_LEVEL].minQ8 = -60 * 256
+        c.nouns[CS_NOUN_LEVEL].targetKind = CS_TARGET_DSP_CH
+        c.nouns[CS_NOUN_LEVEL].targetCount = UInt8(inputs + outputs)
+        c.nouns[CS_NOUN_SPDIF_FORMAT].kind = CS_KIND_ENUM
+        c.nouns[CS_NOUN_SPDIF_FORMAT].enumCount = 4
+        return c
+    }
+
+    private func automationTrigger(level targets: UInt16 = 0x0300, format: Int16 = 2) -> CsAutoTrigger {
+        var t = CsAutoTrigger()
+        t.add(.events, CsAutoTerm(noun: UInt8(CS_NOUN_SPDIF_FORMAT), op: CS_AUTO_OP_EQ, value: format))
+        t.add(.conditions, CsAutoTerm(noun: UInt8(CS_NOUN_LEVEL), op: CS_AUTO_OP_LT, flags: CS_FLAG_REQUIRE_ALL,
+                                      targets: targets, value: -40 * 256))
+        return t
+    }
+
+    func testTriggersRoundTripAndRestoreLosslessly() throws {
+        var block = newBlock()
+        block.capsVersion = Int(CS_AUTOMATION_CAPS)
+        block.automations = [CsAutoTrigger().toData().hexString, automationTrigger().toData().hexString]
+        block.automationsArmed = false
+        var b = sampleBackup()
+        b.controlSurfaces = block
+        let back = try XCTUnwrap(DeviceBackupFile.decode(DeviceBackupFile.encode(b)).controlSurfaces)
+        XCTAssertEqual(back.automationsArmed, false)
+        let plan = CsRestorePlan.make(back, for: automationCaps())
+        XCTAssertEqual(plan.skipped, [])
+        XCTAssertEqual(plan.triggers.count, 8)
+        XCTAssertEqual(plan.triggers[1], automationTrigger())
+        XCTAssertFalse(plan.triggers[0].isConfigured)
+        XCTAssertEqual(plan.configuredCount, 1)
+    }
+
+    /// Output channels move with the input count, and "every channel" goes with the second one.
+    func testTriggerChannelsFollowTheDevice() {
+        var block = newBlock()
+        block.automations = [automationTrigger(level: 0x8100).toData().hexString]
+        let plan = CsRestorePlan.make(block, for: automationCaps(inputs: 2, outputs: 4), savedInputCount: 8)
+        XCTAssertEqual(plan.triggers[0].conditions[0].targets, 1 << 2)
+        XCTAssertEqual(plan.triggers[0].conditions[0].flags, 0)
+        XCTAssertTrue(plan.skipped.contains { $0.contains("Out 8") }, "\(plan.skipped)")
+    }
+
+    func testTriggerThatDoesNotFitIsLeftOutWhole() {
+        for bad in [automationTrigger(level: 0), automationTrigger(format: 4)] {
+            var block = newBlock()
+            block.automations = [bad.toData().hexString]
+            let plan = CsRestorePlan.make(block, for: automationCaps())
+            XCTAssertFalse(plan.triggers[0].isConfigured)
+            XCTAssertEqual(plan.skipped.count, 1, "\(plan.skipped)")
+        }
+        var noFormat = automationCaps()
+        noFormat.nouns[CS_NOUN_SPDIF_FORMAT].actions = 0
+        var block = newBlock()
+        block.automations = [automationTrigger().toData().hexString]
+        XCTAssertFalse(CsRestorePlan.make(block, for: noFormat).triggers[0].isConfigured)
+    }
+
+    func testTriggersAndOlderFirmwareOrFiles() {
+        var block = newBlock()
+        block.automations = [automationTrigger().toData().hexString]
+        let old = CsRestorePlan.make(block, for: automationCaps(version: CS_CHANNEL_MASK_CAPS))
+        XCTAssertTrue(old.triggers.isEmpty)
+        XCTAssertEqual(old.skipped.count, 1)
+        // A file from before automations clears what the device has.
+        let cleared = CsRestorePlan.make(newBlock(), for: automationCaps())
+        XCTAssertEqual(cleared.triggers, Array(repeating: CsAutoTrigger(), count: 8))
+        XCTAssertEqual(cleared.skipped, [])
     }
 
     func testNoDisplaySupportSkipsTheDisplay() {

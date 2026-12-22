@@ -248,11 +248,11 @@ enum OnboardingCatalogue {
             { $0.controlSurfacesSupported }),
         jit("control-interfaces", "Control Interfaces",
             "Lets another device drive the DSPi over UART or I2C - a microcontroller, a home automation box, anything that can send bytes. Changes here are prepared and then applied together, so a half-typed setting never reaches the hardware."),
-        jit("macros", "Macros",
-            "One control, several actions. A macro runs a short list of steps in order, with optional delays, so a single button press can change volume, switch a preset and mute an output together.",
+        jit("macros", "Automations",
+            "Several changes at once, from one button press. With firmware 1.1.7 or later an automation can also start by itself: choose what starts it, what must also be true, and the steps to run, such as loading a preset when a DTS signal arrives.",
             { $0.controlSurfacesSupported }),
         jit("aux-outputs", "Auxiliary Outputs",
-            "A GPIO the DSPi switches or dims for you and never reads itself: an amplifier trigger, a speaker relay, a panel lamp, a fan. Add one here on a spare pin, then point a button, knob, remote key or macro at it from the Control Surfaces page.",
+            "A GPIO the DSPi switches or dims for you and never reads itself: an amplifier trigger, a speaker relay, a panel lamp, a fan. Add one here on a spare pin, then point a button, knob, remote key or automation at it from the Control Surfaces page.",
             { $0.csAuxSupported }),
         // Attached to the Outputs page, so the copy leads with the output and
         // names where the input half lives rather than describing a control

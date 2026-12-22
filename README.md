@@ -110,7 +110,7 @@ This README is the user guide for Console. It explains every part of the app and
   - [LED Delays and Brightness](#led-delays-and-brightness)
   - [IR Remote](#ir-remote)
   - [Display](#display)
-  - [Macros](#macros)
+  - [Automations](#automations)
   - [Auxiliary Outputs](#auxiliary-outputs)
   - [Control Surface Messages](#control-surface-messages)
 - [Firmware Updates](#firmware-updates)
@@ -824,7 +824,7 @@ Changes you make in Console take effect immediately but are not stored until you
 | Hardware configuration: pins, output types, clocks, input configuration, ADAT, output limiters | The preset **or** the board, depending on the Hardware Configuration mode | Preset save, or the Settings **Save** bar, or **File > Save Output Configuration** |
 | Startup preset, volume and hardware modes, DAC mute | The board | Settings **Save** bar |
 | Control interfaces | The board | **Apply** on each interface |
-| Control surfaces, macros, aux outputs | The board | Settings **Save** bar |
+| Control surfaces, automations, aux outputs | The board | Settings **Save** bar |
 | Graph, spectrum and display preferences | Your Mac | Automatic |
 
 Board-level settings survive a change of preset.
@@ -1340,7 +1340,7 @@ The sidebar groups the pages:
 | **Application** | [About](#about), [Advanced](#advanced), [Networking](#dspi-link) |
 | **Display** | [Graphing](#graphing), [Spectrum Analyser](#spectrum-analyser-settings) |
 | **System** | [Overview](#pin-overview), [Inputs](#inputs), [Outputs](#outputs), [I2S Configuration](#i2s-configuration), [Global Parameters](#global-parameters) |
-| **Control** | [Control Surfaces](#control-surfaces), [Control Interfaces](#control-interfaces), [Macros](#macros), [Auxiliary Outputs](#auxiliary-outputs) |
+| **Control** | [Control Surfaces](#control-surfaces), [Control Interfaces](#control-interfaces), [Automations](#automations), [Auxiliary Outputs](#auxiliary-outputs) |
 
 A page appears only when the connected device supports it. The **Back** and **Forward** arrows in the title bar move through the pages you have visited, like a web browser. Settings reopens on the last page you used.
 
@@ -1540,7 +1540,7 @@ Control Surfaces let you wire physical controls to spare GPIO pins on the board 
 Control Surfaces live in the **Control** group of the [Settings](#settings) window, across three pages:
 
 - **Control Surfaces** holds your controls, the IR remote and the display.
-- **[Macros](#macros)** holds sequences of changes fired by one press.
+- **[Automations](#automations)** holds sequences of changes, started by one press or by an event.
 - **[Auxiliary Outputs](#auxiliary-outputs)** holds pins that switch or dim external equipment.
 
 The pages appear when the connected firmware supports them. The lists of functions, actions and limits come from the device itself, so what you see always matches your firmware. The wiring is a board setting: it is stored on the device, survives preset changes and survives a factory reset.
@@ -1617,13 +1617,13 @@ The functions available on current firmware are:
 | **Subharmonic Synth** | On/off, band levels (24-36, 36-56, 56-80 Hz), LF Boost, Selectivity (All material, Percussive or Sustained; a list showing 0, 1 and 2 means them in that order), Selectivity Depth, Selectivity Hold, Sub Ceiling, Pair Link, Solo |
 | **Tube Modeller** | On/off, Type, Drive, Mix |
 | **Upmixer** (RP2350) | On/off, Centre Mode, Surround Mode, Strength, Width, Presence |
-| **Device** | Preset, Reload Preset, Save Preset, Input Source, LG Sound Sync, Target Latency |
+| **Device** | Preset, Previous Preset, Reload Preset, Save Preset, Input Source, LG Sound Sync, Target Latency |
 | **Channels** | Input Preamp, Output Gain, Output Mute, Output Enable, Output Delay |
 | **Filters** | EQ Bypass, Frequency, Gain, Q, Type, Bypass (per band) |
-| **Tools** | Macro, Signal Generator, Test DAC Mute, Clear Clipping |
+| **Tools** | Run Automation, Automatic Runs, Signal Generator, Test DAC Mute, Clear Clipping |
 | **Display** | Show Page, Browse/Adjust, Allow Editing |
 | **Auxiliary Outputs** | On/off, Level |
-| **Status** (LEDs only) | CPU Load, Channel Clipping, Channel Level, Input Signal Level, S/PDIF Lock, Sample Rate, USB Streaming, ADAT Active, LG Source Present, LG Muted |
+| **Status** (LEDs, displays and automations) | CPU Load, Channel Clipping, Channel Level, Input Signal Level, S/PDIF Lock, S/PDIF Format, Sample Rate, USB Streaming, ADAT Active, LG Source Present, LG Muted |
 
 ### Choosing Channels
 
@@ -1640,7 +1640,7 @@ Inputs have no crossover bands, so the **Band** menu lists them only while every
 - A knob moves the channels' average unless **Match Channels Exactly** is on (see [Options and Wiring Sense](#options-and-wiring-sense)).
 - Changing the function keeps the channels that still fit, and the card names any it removed.
 
-Remote buttons, macro steps and display pages choose channels in the same way. An auxiliary output is always chosen singly.
+Remote buttons, automations and display pages choose channels in the same way. An auxiliary output is always chosen singly.
 
 ### Actions and Values
 
@@ -1746,22 +1746,38 @@ You can add one small I2C screen to show values such as the volume, input or pre
 - Bind one to **Allow Editing** to arm editing.
 - An LED can show which page is on screen or whether editing is armed.
 
-### Macros
+### Automations
 
-A macro runs a short sequence of changes from a single press. For example, it could select an input and load a preset, switch between speaker sets, or mute after a delay.
+An automation runs a short sequence of changes. It can start from a single press, or by itself when something happens. For example, it could load a preset when a DTS signal arrives, switch input when Bluetooth connects, or mute after a delay.
 
-![Macros](Images/macros.png)
+![Automations](Images/macros.png)
 
-1. Open **Control > Macros** and click **Add Macro**. Give it a name.
-2. Click **Add Step** for each change. A macro holds up to 8 steps. For each step, set:
+1. Open **Control > Automations** and click **Add Automation**. Give it a name.
+2. Under **When**, click **Add Event** and choose what starts it. Leave this empty for one you start by hand.
+3. Under **Only If**, click **Add Condition** for anything that must also be true at that moment. This is optional.
+4. Under **Do**, click **Add Step** for each change. An automation holds up to 8 steps. For each step, set:
    - **Change**: the function to change.
    - **How**: Set value, Toggle, Increase or Next, Decrease or Previous, or Trigger.
    - the channels and band if needed, and the value (**Set To** or **Step Size**)
    - **Wait Before**: a pause after the previous step, up to 655 seconds.
    Use the arrows to reorder steps and the minus button to remove one.
-3. Click **Apply**, then **Save** in the save bar.
+5. Click **Apply**, then **Save** in the save bar.
 
-**To fire a macro**, bind a push button or remote button to **Tools > Macro**, with the action **Set value** and **Set To** the macro's name. An LED bound to **Running Macro** lights while that macro runs. **Run** on the macro card runs the saved version immediately, for testing, and **Stop** halts it. Only one macro runs at a time; starting another cancels the first.
+**When** and **Only If** need firmware 1.1.7 or later. On older firmware an automation has only its steps. Each holds up to three entries, and an entry reads one function: a state, a selection, or a level that is at least or below a threshold. An event starts the automation once, at the moment it becomes true. With more than one event, **Start On** chooses whether any of them is enough or all must be true together.
+
+| Setting | What it does |
+| --- | --- |
+| **Must Last** | How long an event has to stay true before it counts. This ignores short dropouts. |
+| **Reset After** | How long an event has to be over before it can count again. |
+| **Run at Power-On** | Also starts if an event is already true when the board powers on. |
+| **Start by Itself** | Turn off to keep the events without acting on them. |
+| **Check for Manual Runs Too** | Applies **Only If** to buttons, remote keys and **Run** as well. |
+
+**Automatic Runs**, at the top of the page, pauses every automation that starts by itself. It takes effect at once, and **Save** keeps it. You can also bind it to a switch or button, under **Tools**.
+
+**To start an automation by hand**, bind a push button or remote button to **Tools > Run Automation**, with the action **Set value** and **Set To** the automation's name. An LED bound to **Running Automation** lights while that automation runs. **Run** on the card runs the applied version immediately, for testing, and **Stop** halts it.
+
+Only one automation runs at a time. One you start by hand cancels whatever is running, and one that starts by itself waits its turn. A setting that an automation changes does not start another one, but what follows from it can, such as a signal locking. The board stops an automation that keeps starting itself, and **Resume** on its card lets it start again.
 
 ### Auxiliary Outputs
 
@@ -1780,7 +1796,7 @@ Click **Add Output** and choose **On/Off Output** or **Dimmable Output**. Auxili
 - **At Power-On**: what the output does at start-up.
   - **Fixed**: the output starts on or off (**Starts On**), at a **Starting Level** for dimmable outputs. Leave it off for anything that should never wake with the device, such as an amplifier trigger.
   - **As Last Saved**: the output returns to its switch and level as they were at the last Save.
-- **Driven By** lists the controls, remote keys and macros that use this output.
+- **Driven By** lists the controls, remote keys and automations that use this output.
 
 To control an auxiliary output, add a button, switch or remote key on the Control Surfaces page. Choose **Auxiliary Outputs > On/off** (or **Level** for an encoder or knob on a dimmable output), then pick the output in **Auxiliary Output**.
 
@@ -1802,7 +1818,10 @@ When the device can't apply a change, the card shows one of these messages:
 | Another slot already holds the IR receiver / the display (one per device) | Only one of each is allowed. |
 | Add an IR receiver before learning a remote button | Add and apply the receiver first. |
 | No channels are selected | Choose the channels it should affect, then apply. This can follow a firmware update, when a control used a channel group that was empty. |
-| Invalid macro or step count / A macro step isn't valid | Check the macro's steps. |
+| The automation or its step count isn't valid / A step of the automation isn't valid | Check the automation's steps. |
+| An event or condition isn't valid on this device | Choose another function or value for it. |
+| Not run: what is set under Only If is not met right now | Wait until it is true, or turn off **Check for Manual Runs Too**. |
+| One of its steps can only be used over USB | Connect the board by USB, then try again. |
 | SDA and SCL must be an even/odd GPIO pair on the same I2C bus | Choose a listed pin pair. |
 | That I2C bus belongs to the I2C control interface | Move the display or the [control interface](#control-interfaces). |
 | That display page isn't valid | Choose another value for the page. |

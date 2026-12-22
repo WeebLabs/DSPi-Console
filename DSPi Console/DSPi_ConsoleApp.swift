@@ -390,7 +390,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .controlInterfaces: return "Control Interfaces"
         case .wireless:         return "Wireless"
         case .controlSurfaces:  return "Control Surfaces"
-        case .macros:           return "Macros"
+        case .macros:           return "Automations"
         case .auxOutputs:       return "Auxiliary Outputs"
         }
     }
@@ -411,7 +411,7 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .controlInterfaces: return "cpu"
         case .wireless:         return "wifi"
         case .controlSurfaces:  return "dial.medium"
-        case .macros:           return "list.number"
+        case .macros:           return "bolt.fill"
         case .auxOutputs:       return "power"
         }
     }
@@ -3140,10 +3140,14 @@ struct ControlSurfacesSettingsTab: View {
     @State private var expandedMacros: Set<Int> = []
     @State private var applyingMacro: Int? = nil
     @State private var macroMessages: [Int: (message: String, isError: Bool)] = [:]
+    /// The other half of each automation: what starts it (caps v28).
+    @State private var triggerDrafts: [CsAutoTrigger] = Array(repeating: CsAutoTrigger(), count: CS_MAX_MACROS)
+    @State private var armFailed = false
 
     /// One editor row that selects channels, as the key for what it dropped.
     private enum ChannelRow: Hashable {
         case slot(Int), ir(Int), step(macro: Int, step: Int), page(Int)
+        case term(macro: Int, part: CsAutoTrigger.Part, index: Int)
     }
     /// What changing a function last dropped from a row's channels, shown under
     /// its picker until the selection is edited or applied.
@@ -3178,6 +3182,12 @@ struct ControlSurfacesSettingsTab: View {
     enum Page { case controls, macros, aux }
     var section: Page = .controls
 
+    /// `expandedMacros` opens cards from the start, for the snapshot tests.
+    init(section: Page = .controls, expandedMacros: Set<Int> = []) {
+        self.section = section
+        _expandedMacros = State(initialValue: expandedMacros)
+    }
+
     /// Number of binding slots the device exposes (falls back to the wire max).
     private var slotCount: Int {
         let n = Int(vm.csCaps.maxBindings)
@@ -3201,20 +3211,24 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    /// The Macros page.
+    /// The Automations page.
     @ViewBuilder
     private var macrosPage: some View {
         if vm.csCaps.types.isEmpty {
             awaitingCapsSection
         } else {
+            if showsArmSwitch { armSection }
             macrosSection
             Section {
-                Text("A macro runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Bind a button, switch, or remote key to \"Macro\" to fire one.\n\nEach step can wait before it runs, and can change several channels at once. One macro runs at a time - firing another cancels the first at its current step.\n\nMacros are stored on the device alongside the controls and share their Save and Revert.")
+                Text(vm.csAutomationsSupported ? Self.automationsHelp : Self.manualAutomationsHelp)
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
         }
     }
+
+    private static let automationsHelp = "An automation runs a short list of steps for you. Under When, choose what starts it: a DTS signal arriving, Bluetooth connecting, a level falling. Under Only If, choose what must also be true. With no events it runs from a button, switch or remote key set to \"Run Automation\".\n\nOne automation runs at a time. One that starts by itself waits its turn, and one you start by hand takes over from whatever is running. A setting that an automation changes does not start another one, but what follows from it can, such as a signal locking.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert."
+    private static let manualAutomationsHelp = "An automation runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Set a button, switch, or remote key to \"Run Automation\" to start one.\n\nEach step can wait before it runs, and can change several channels at once. One automation runs at a time - starting another cancels the first at its current step.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert. Starting one by itself needs newer firmware."
 
     var body: some View {
         Form {
@@ -3246,6 +3260,7 @@ struct ControlSurfacesSettingsTab: View {
             seedDrafts()
             nameEdits.removeAll()
             slotMessages.removeAll()
+            macroMessages.removeAll()
             droppedChannels.removeAll()
             pageDrafts.removeAll()
         }
@@ -3280,6 +3295,11 @@ struct ControlSurfacesSettingsTab: View {
                 if applyingMacro != m && macroDrafts[m] == vm.csMacros[m] { macroDrafts[m] = newMacros[m] }
             }
         }
+        .onReceive(vm.$csAutoTriggers) { new in
+            for m in 0..<min(triggerDrafts.count, new.count) {
+                if applyingMacro != m && triggerDrafts[m] == vm.csAutoTriggers[m] { triggerDrafts[m] = new[m] }
+            }
+        }
         // Staged edits belong to the previously selected device - discard them
         // on a switch so Apply can't push one device's bindings, names, or IR
         // commands onto another. The clean drafts then follow the new device's
@@ -3289,6 +3309,7 @@ struct ControlSurfacesSettingsTab: View {
             slotMessages = [:]
             subMessages = [:]
             macroMessages = [:]
+            armFailed = false
             nameEdits = [:]
             droppedChannels = [:]
             pageDrafts = [:]
@@ -3302,6 +3323,20 @@ struct ControlSurfacesSettingsTab: View {
         // Save/Revert onto the same status channel (spec §3.2). Applies need no
         // such handling: they are bounded and release their own claim.
         .onDisappear { if section == .controls { cancelLearn() } }
+        // Run counts, the queue and a bound arm switch change without a notification.
+        .task(id: pollsAutomations) {
+            guard pollsAutomations else { return }
+            while !Task.isCancelled {
+                await withCheckedContinuation { cont in
+                    DispatchQueue.global(qos: .utility).async {
+                        vm.fetchCsAutoStatus()
+                        vm.fetchCsExtStatus()
+                        cont.resume()
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
         // Which page the panel has on screen is runtime state with no
         // notification behind it (a bound control or the cycle timer moves it),
         // so the live marker in the page list has to be read.  Restarts only
@@ -3320,6 +3355,13 @@ struct ControlSurfacesSettingsTab: View {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
+    }
+
+    /// Whether the run states on the Automations page need reading.  The device
+    /// announces runs, but not a tripped limit that clears or a wait that ends.
+    private var pollsAutomations: Bool {
+        section == .macros && vm.isDeviceConnected && vm.csAutomationsSupported
+            && vm.csAutoTriggers.contains(where: \.isEnabled)
     }
 
     /// The display slot whose live page marker is on screen, or nil when
@@ -3389,6 +3431,7 @@ struct ControlSurfacesSettingsTab: View {
         var seededMacros = Array(repeating: CsMacro(), count: CS_MAX_MACROS)
         for m in 0..<min(CS_MAX_MACROS, vm.csMacros.count) { seededMacros[m] = vm.csMacros[m] }
         macroDrafts = seededMacros
+        triggerDrafts = vm.csAutoTriggers
     }
 
     // MARK: Custom names (device-persistent; spec §3.4)
@@ -3681,7 +3724,7 @@ struct ControlSurfacesSettingsTab: View {
                 }
             }
             Section {
-                Text("An auxiliary output is a GPIO the DSPi switches or dims for you and never reads itself: it changes nothing about the sound. It exists so a button, knob, remote key or macro can drive something the device knows nothing about - an amplifier trigger, a speaker relay, a panel lamp, a fan.\n\nAn on/off output follows its switch. A dimmable output follows its switch and its level, so one button and one knob can share a lamp. Turn on \"Active-Low Output\" for the relay and opto-isolator boards that switch when the pin goes low.\n\nA GPIO is a 3.3 V pin good for a few milliamps. Anything real needs a MOSFET, a transistor with a flyback diode, or an opto-isolated relay module in between, and a dimmed load should have its own supply so its switching noise stays out of the DAC.\n\nSwitching an output is instant and never writes to flash. The pin, name and power-on behaviour are stored on the device alongside the controls and share their Save and Revert.")
+                Text("An auxiliary output is a GPIO the DSPi switches or dims for you and never reads itself: it changes nothing about the sound. It exists so a button, knob, remote key or automation can drive something the device knows nothing about - an amplifier trigger, a speaker relay, a panel lamp, a fan.\n\nAn on/off output follows its switch. A dimmable output follows its switch and its level, so one button and one knob can share a lamp. Turn on \"Active-Low Output\" for the relay and opto-isolator boards that switch when the pin goes low.\n\nA GPIO is a 3.3 V pin good for a few milliamps. Anything real needs a MOSFET, a transistor with a flyback diode, or an opto-isolated relay module in between, and a dimmed load should have its own supply so its switching noise stays out of the DAC.\n\nSwitching an output is instant and never writes to flash. The pin, name and power-on behaviour are stored on the device alongside the controls and share their Save and Revert.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -3846,7 +3889,7 @@ struct ControlSurfacesSettingsTab: View {
         let pwm = Int(drafts[slot].type) == CS_TYPE_AUX_PWM
         VStack(alignment: .leading, spacing: 6) {
             settingLabel(title: "Driven By",
-                         detail: "Controls on the Control Surfaces page, remote keys and macros pointed at this output.",
+                         detail: "Controls on the Control Surfaces page, remote keys and automations pointed at this output.",
                          icon: "link")
             if drivers.isEmpty && remotes == 0 && macros.isEmpty {
                 Text(pwm ? "Nothing yet. Add a button on \"Aux Switch\" or an encoder or fader on \"Aux Level\" and point it at this output."
@@ -3878,7 +3921,7 @@ struct ControlSurfacesSettingsTab: View {
         .padding(.vertical, 2)
     }
 
-    /// "Also driven by 2 remote keys and the macro Movie Night." - the two other
+    /// "Also driven by 2 remote keys and the automation Movie Night." - the two other
     /// things that can move an output, which the binding list above cannot show.
     private func auxOtherUsersSummary(remotes: Int, macros: [Int]) -> String {
         var parts: [String] = []
@@ -3886,7 +3929,7 @@ struct ControlSurfacesSettingsTab: View {
             parts.append("\(remotes) remote key\(remotes == 1 ? "" : "s")")
         }
         if !macros.isEmpty {
-            parts.append("the macro\(macros.count == 1 ? "" : "s") " + macros.map { vm.csMacroName($0) }.joined(separator: ", "))
+            parts.append("the automation\(macros.count == 1 ? "" : "s") " + macros.map { vm.csMacroName($0) }.joined(separator: ", "))
         }
         return "Also driven by " + parts.joined(separator: " and ") + "."
     }
@@ -3966,13 +4009,13 @@ struct ControlSurfacesSettingsTab: View {
     /// and `unassigned` says the device itself holds the record with no channels.
     @ViewBuilder
     private func channelRows(noun: UInt8, targets: UInt16, band: UInt8, row: ChannelRow, subject: String, unassigned: Bool,
-                             set: @escaping (UInt16, UInt8) -> Void) -> some View {
+                             verb: String = "affects", set: @escaping (UInt16, UInt8) -> Void) -> some View {
         if let nd = nounDesc(Int(noun)), nd.isTargeted {
             let aux = nd.targetKind == CS_TARGET_AUX
             settingRow(title: aux ? "Auxiliary Output" : "Channels",
-                       detail: aux ? "Which auxiliary output \(subject) affects."
+                       detail: aux ? "Which auxiliary output \(subject) \(verb)."
                                    : vm.csChannelLayout.collapsedNames(targets, nd, noun: Int(noun), band: Int(band)) { targetName(nd, $0) }
-                                       ?? "Which channels \(subject) affects.",
+                                       ?? "Which channels \(subject) \(verb).",
                        icon: "square.stack.3d.up") {
                 channelPicker(nd, noun: Int(noun), targets: targets, band: band) {
                     droppedChannels[row] = nil
@@ -3984,8 +4027,8 @@ struct ControlSurfacesSettingsTab: View {
                            detail: vm.csChannelLayout.inputsHideCrossover(targets, nd, noun: Int(noun))
                                ? Self.crossoverNeedsOutputs
                                : targets.nonzeroBitCount > 1
-                               ? "Which filter band \(subject) affects, on every selected channel."
-                               : "Which filter band \(subject) affects.",
+                               ? "Which filter band \(subject) \(verb), on every selected channel."
+                               : "Which filter band \(subject) \(verb).",
                            icon: "waveform.path.ecg") {
                     bandPicker(nd, noun: Int(noun), targets: targets, band: band) { set(targets, $0) }
                 }
@@ -4026,20 +4069,57 @@ struct ControlSurfacesSettingsTab: View {
         targets == 0 && nounDesc(Int(noun))?.isTargeted == true
     }
 
-    // MARK: Macros (caps v9)
+    // MARK: Automations (macros, caps v9; triggers, caps v28)
     //
-    // A macro is a short sequence of parameter changes any button-shaped event
-    // can fire through the MACRO noun.  Each step is a stripped binding - noun,
-    // action, target, operands - plus a delay that elapses before it runs, so
-    // the editor below reuses the same caps-driven pickers the IR command cards
-    // use.  One macro runs at a time; firing another cancels it.
+    // An automation is a macro (its steps) plus the trigger with the same
+    // number (what starts it).  "Macro" in code always means the steps half.
+    // Older firmware has no triggers, and the card then shows only the steps.
 
-    private var visibleMacros: [Int] {
-        (0..<vm.csMacroCount).filter { macroDrafts[$0].isConfigured || vm.csMacros[$0].isConfigured }
+    private func automationExists(_ m: Int) -> Bool {
+        macroDrafts[m].isConfigured || vm.csMacros[m].isConfigured
+            || triggerDrafts[m].isConfigured || vm.csAutoTriggers[m].isConfigured
     }
 
-    private var firstFreeMacro: Int? {
-        (0..<vm.csMacroCount).first { !macroDrafts[$0].isConfigured && !vm.csMacros[$0].isConfigured }
+    private func automationDirty(_ m: Int) -> Bool {
+        macroDrafts[m] != vm.csMacros[m] || triggerDrafts[m] != vm.csAutoTriggers[m]
+    }
+
+    private var visibleMacros: [Int] { (0..<vm.csMacroCount).filter(automationExists) }
+
+    private var firstFreeMacro: Int? { (0..<vm.csMacroCount).first { !automationExists($0) } }
+
+    /// The switch matters once something can start by itself.  It also shows
+    /// while off, so a bound button can never leave it off unseen.
+    private var showsArmSwitch: Bool {
+        vm.csAutomationsSupported && (!vm.csAutoStatus.isArmed || vm.csAutoTriggers.contains(where: \.isConfigured))
+    }
+
+    private var armSection: some View {
+        Section {
+            Toggle(isOn: Binding(get: { vm.csAutoStatus.isArmed }, set: { setArmed($0) })) {
+                settingLabel(title: "Automatic Runs",
+                             detail: vm.csAutoStatus.isArmed
+                                 ? "Automations start by themselves when their events happen."
+                                 : "Paused. Automations run only from a button, a remote key or Run.",
+                             icon: "bolt")
+            }
+            .toggleStyle(.switch)
+            .disabled(csBusy || !vm.isDeviceConnected)
+            if armFailed { warningLine("The device did not accept the change. Try again.") }
+        }
+    }
+
+    /// Applied at once, like the device's own switch for it.  Turning it on also
+    /// restarts any automation the run limit stopped.
+    private func setArmed(_ on: Bool) {
+        coordinator.beginCsOperation()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = vm.setCsAutoArm(on ? CS_AUTO_ARM_RESET : CS_AUTO_ARM_OFF)
+            DispatchQueue.main.async {
+                coordinator.endCsOperation()
+                armFailed = !ok
+            }
+        }
     }
 
     @ViewBuilder
@@ -4047,13 +4127,15 @@ struct ControlSurfacesSettingsTab: View {
         if visibleMacros.isEmpty {
             Section {
                 VStack(spacing: 14) {
-                    Image(systemName: "list.number")
+                    Image(systemName: "bolt")
                         .font(.system(size: 28))
                         .foregroundColor(.secondary)
                     VStack(spacing: 3) {
-                        Text("No Macros Configured")
+                        Text("No Automations Configured")
                             .font(.headline)
-                        Text("Run a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay.")
+                        Text(vm.csAutomationsSupported
+                             ? "Have the DSPi act by itself: load a preset when a DTS signal arrives, or switch input when Bluetooth connects."
+                             : "Run a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -4073,7 +4155,7 @@ struct ControlSurfacesSettingsTab: View {
                     addMacroButton(prominent: false)
                     Spacer()
                     if firstFreeMacro == nil {
-                        Text("All \(vm.csMacroCount) macro slots are in use.")
+                        Text("All \(vm.csMacroCount) automation slots are in use.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -4085,7 +4167,7 @@ struct ControlSurfacesSettingsTab: View {
     @ViewBuilder
     private func addMacroButton(prominent: Bool) -> some View {
         let button = Button { addMacro() } label: {
-            Label("Add Macro", systemImage: "plus")
+            Label("Add Automation", systemImage: "plus")
         }
         .fixedSize()
         .disabled(firstFreeMacro == nil || !vm.isDeviceConnected)
@@ -4100,13 +4182,13 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    /// Create a macro in the first free slot and open its card.  Not applied
+    /// Create one in the first free slot and open its card.  Not applied
     /// yet: an empty macro is a valid no-op on the device, but there is nothing
     /// worth storing until it has steps.
     private func addMacro() {
         guard let m = firstFreeMacro else { return }
         var fresh = CsMacro()
-        fresh.name = "Macro \(m + 1)"
+        fresh.name = "Automation \(m + 1)"
         macroMessages[m] = nil
         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
             macroDrafts[m] = fresh
@@ -4118,9 +4200,10 @@ struct ControlSurfacesSettingsTab: View {
     private func macroCard(_ m: Int) -> some View {
         let draft = macroDrafts[m]
         let expanded = expandedMacros.contains(m)
-        let dirty = draft != vm.csMacros[m]
+        let trigger = triggerDrafts[m]
+        let dirty = automationDirty(m)
         let running = Int(vm.csExtStatus.macroRunning) == m
-        let problem = macroProblem(draft)
+        let problem = triggerProblem(trigger) ?? macroProblem(draft)
         Section {
             HStack(spacing: 12) {
                 Button {
@@ -4136,25 +4219,27 @@ struct ControlSurfacesSettingsTab: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(expanded ? "Collapse" : "Expand")
 
-                Image(systemName: running ? "play.circle.fill" : "list.number")
+                Image(systemName: running ? "play.circle.fill" : trigger.isEnabled ? "bolt.fill" : "list.number")
                     .font(.system(size: 13))
-                    .foregroundColor(running ? .green : .accentColor)
+                    .foregroundColor(running ? .green : trigger.isEnabled && !vm.csAutoStatus.isArmed ? .secondary : .accentColor)
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 2) {
                     LeftAlignedTextField(text: Binding(
                         get: { macroDrafts[m].name },
                         set: { macroDrafts[m].name = String($0.prefix(CS_NAME_LEN - 1)) }),
-                                         placeholder: "Macro \(m + 1)")
+                                         placeholder: "Automation \(m + 1)")
                         .frame(maxWidth: 240, alignment: .leading)
-                    Text(macroSummary(draft, running: running))
+                    Text(automationSummary(m, running: running))
                         .font(.caption)
                         .foregroundColor(running ? .green : .secondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                if let s = vm.csExtStatus.macroStatus.indices.contains(m) ? vm.csExtStatus.macroStatus[m] : nil,
-                   s != 0, vm.csMacros[m].isConfigured {
+                if let s = automationStatus(m) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(.orange)
                         .font(.caption)
@@ -4167,21 +4252,26 @@ struct ControlSurfacesSettingsTab: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundColor(.secondary)
-                .help(running ? "Stop this macro" : "Run this macro now")
-                .disabled(!vm.isDeviceConnected || (!running && vm.csMacros[m].stepCount == 0))
+                .help(running ? "Stop this automation" : "Run this automation now")
+                .accessibilityLabel(running ? "Stop" : "Run")
+                .disabled(!vm.isDeviceConnected || (!running && (csBusy || vm.csMacros[m].stepCount == 0)))
 
                 Button(role: .destructive) { removeMacro(m) } label: {
                     Image(systemName: "trash").font(.system(size: 12))
                 }
                 .buttonStyle(.borderless)
                 .foregroundColor(.secondary)
-                .disabled(applyingMacro == m || (vm.csMacros[m].isConfigured && !vm.isDeviceConnected))
+                .accessibilityLabel("Delete")
+                .disabled(csBusy || (vm.csMacros[m].isConfigured && !vm.isDeviceConnected))
             }
             .padding(.vertical, 4)
 
+            if isStopped(m) { stoppedRow }
+
             if expanded {
-                ForEach(Array(0..<Int(macroDrafts[m].stepCount)), id: \.self) { s in
-                    macroStepRows(m, s)
+                if vm.csAutomationsSupported { triggerRows(m) }
+                ForEach(cardIDs("step", Array(0..<Int(macroDrafts[m].stepCount)))) { key in
+                    macroStepRows(m, key.index)
                 }
                 HStack {
                     Button {
@@ -4195,7 +4285,7 @@ struct ControlSurfacesSettingsTab: View {
                     .disabled(Int(macroDrafts[m].stepCount) >= vm.csMacroStepCount)
                     Spacer()
                     if Int(macroDrafts[m].stepCount) >= vm.csMacroStepCount {
-                        Text("A macro holds up to \(vm.csMacroStepCount) steps.")
+                        Text("An automation holds up to \(vm.csMacroStepCount) steps.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -4204,18 +4294,18 @@ struct ControlSurfacesSettingsTab: View {
 
             if expanded || dirty || applyingMacro == m || macroMessages[m] != nil {
                 HStack(spacing: 8) {
-                    if let msg = macroMessages[m], msg.isError, !dirty {
+                    if dirty, let problem {
+                        Text(problem + ".").font(.caption).foregroundColor(.orange)
+                    } else if let msg = macroMessages[m], msg.isError {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundColor(.orange).font(.caption)
                         Text(msg.message).font(.caption).foregroundColor(.orange)
-                    }
-                    if dirty, let problem {
-                        Text(problem + ".").font(.caption).foregroundColor(.orange)
                     }
                     Spacer(minLength: 8)
                     if applyingMacro == m { ProgressView().controlSize(.small) }
                     Button("Revert") {
                         macroDrafts[m] = vm.csMacros[m]
+                        triggerDrafts[m] = vm.csAutoTriggers[m]
                         macroMessages[m] = nil
                         clearDroppedChannels(macro: m)
                     }
@@ -4293,6 +4383,324 @@ struct ControlSurfacesSettingsTab: View {
 
     private func clearDroppedChannels(macro m: Int) {
         for s in 0..<CS_MAX_MACRO_STEPS { droppedChannels[.step(macro: m, step: s)] = nil }
+        for i in 0..<CS_AUTO_MAX_EVENTS { droppedChannels[.term(macro: m, part: .events, index: i)] = nil }
+        for i in 0..<CS_AUTO_MAX_CONDITIONS { droppedChannels[.term(macro: m, part: .conditions, index: i)] = nil }
+    }
+
+    // MARK: Automation triggers
+
+    /// What starts the automation, what it checks, and the heading of its steps.
+    @ViewBuilder
+    private func triggerRows(_ m: Int) -> some View {
+        let t = triggerDrafts[m]
+        groupHeading("When", detail: whenDetail(t))
+        ForEach(cardIDs("event", Array(0..<t.eventCount))) { termRows(m, .events, $0.index) }
+        addTermRow(m, .events)
+        if t.eventCount > 0 { eventOptionRows(m) }
+        groupHeading("Only If", detail: onlyIfDetail(t))
+        ForEach(cardIDs("condition", Array(0..<t.conditionCount))) { termRows(m, .conditions, $0.index) }
+        addTermRow(m, .conditions)
+        if t.conditionCount > 0 {
+            triggerToggle(m, CS_AUTO_FLAG_GATE_MANUAL, title: "Check for Manual Runs Too",
+                          detail: "Also refuse a button, remote key or Run when these are not true.", icon: "hand.raised")
+            if t.conditionsUnused {
+                warningLine("Nothing checks these. Add an event, or turn on Check for Manual Runs Too.")
+            }
+        }
+        groupHeading("Do", detail: doDetail(m))
+    }
+
+    private func whenDetail(_ t: CsAutoTrigger) -> String {
+        if t.eventCount == 0 { return "Nothing starts this by itself. Run it from a button, a remote key or Run." }
+        if t.eventCount == 1 { return "Starts once each time this becomes true." }
+        return t.flags & CS_AUTO_FLAG_ALL_EVENTS != 0
+            ? "Starts once each time these all become true together."
+            : "Starts each time any one of these becomes true."
+    }
+
+    private func onlyIfDetail(_ t: CsAutoTrigger) -> String {
+        if t.conditionCount == 0 { return "Optional. Things that must also be true at the moment it starts." }
+        return t.conditionCount == 1 ? "Must be true at the moment it starts. If not, it does not run."
+                                     : "Must all be true at the moment it starts. If not, it does not run."
+    }
+
+    /// An automatic run holds the one sequencer for as long as its waits last.
+    private func doDetail(_ m: Int) -> String {
+        let total = macroDrafts[m].activeSteps.reduce(Float(0)) { $0 + csDecodeStepDelay($1.preDelay) }
+        return total > 10 && triggerDrafts[m].isEnabled
+            ? "Steps run in order. Other automations wait \(fmtDelaySeconds(total)) for this one to finish."
+            : "Steps run in order."
+    }
+
+    @ViewBuilder
+    private func eventOptionRows(_ m: Int) -> some View {
+        let t = triggerDrafts[m]
+        if t.eventCount > 1 {
+            settingRow(title: "Start On", detail: "Whether one event is enough.", icon: "line.3.horizontal.decrease") {
+                Picker("", selection: Binding(
+                    get: { triggerDrafts[m].flags & CS_AUTO_FLAG_ALL_EVENTS != 0 },
+                    set: { triggerDrafts[m].setFlag(CS_AUTO_FLAG_ALL_EVENTS, $0) })) {
+                    Text("Any event").tag(false)
+                    Text("All events together").tag(true)
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        }
+        settingRow(title: "Must Last", detail: "How long an event has to stay true before it counts.",
+                   icon: "hourglass") {
+            ValueField(label: "s", value: csDecodeStepDelay(t.holdOff), width: 64, scrollStep: 0.1,
+                       minValue: 0, maxDecimals: 2) { triggerDrafts[m].holdOff = csEncodeStepDelay($0) }
+        }
+        settingRow(title: "Reset After", detail: "How long an event has to be over before it can count again.",
+                   icon: "arrow.counterclockwise") {
+            ValueField(label: "s", value: t.releaseSeconds, width: 64, scrollStep: 0.1,
+                       minValue: 0.01, maxDecimals: 2) { triggerDrafts[m].releaseSeconds = $0 }
+        }
+        triggerToggle(m, CS_AUTO_FLAG_FIRE_AT_BOOT, title: "Run at Power-On",
+                      detail: "Also start if an event is already true when the DSPi powers on.", icon: "power")
+        triggerToggle(m, CS_AUTO_FLAG_ENABLED, title: "Start by Itself",
+                      detail: "Turn off to keep these events without acting on them.", icon: "bolt")
+    }
+
+    private func triggerToggle(_ m: Int, _ flag: UInt8, title: String, detail: String, icon: String) -> some View {
+        Toggle(isOn: Binding(get: { triggerDrafts[m].flags & flag != 0 },
+                             set: { triggerDrafts[m].setFlag(flag, $0) })) {
+            settingLabel(title: title, detail: detail, icon: icon)
+        }
+        .toggleStyle(.switch)
+    }
+
+    /// Picking the function is the first step of adding, so a term never starts
+    /// out as something the user did not choose.
+    private func addTermRow(_ m: Int, _ part: CsAutoTrigger.Part) -> some View {
+        let isEvent = part == .events
+        let count = isEvent ? triggerDrafts[m].eventCount : triggerDrafts[m].conditionCount
+        let limit = isEvent ? CS_AUTO_MAX_EVENTS : CS_AUTO_MAX_CONDITIONS
+        return HStack {
+            termNounMenu(current: nil, label: Label(isEvent ? "Add Event" : "Add Condition", systemImage: "plus")) { noun in
+                triggerDrafts[m].add(part, defaultTerm(noun: noun))
+            }
+            .buttonStyle(.bordered)
+            .disabled(count >= limit)
+            Spacer()
+            if count >= limit {
+                Text("An automation holds up to \(limit) \(isEvent ? "events" : "conditions").")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func termNounMenu<L: View>(current: Int?, label: L, pick: @escaping (Int) -> Void) -> some View {
+        Menu {
+            ForEach(CsCatalog.automationGroups(of: CsCatalog.automationNouns(vm.csNounDescs)), id: \.cat.name) { group in
+                Menu(group.cat.name) {
+                    ForEach(group.nouns, id: \.self) { n in
+                        Button { pick(n) } label: {
+                            let text = nounMenuLabel(n, forType: CS_TYPE_LED, in: group.cat)
+                            if n == current { Label(text, systemImage: "checkmark") } else { Text(text) }
+                        }
+                    }
+                }
+            }
+        } label: { label }
+        .menuStyle(.button)
+        .fixedSize()
+    }
+
+    /// One event or condition: what to read, on which channels, and the state it waits for.
+    @ViewBuilder
+    private func termRows(_ m: Int, _ part: CsAutoTrigger.Part, _ i: Int) -> some View {
+        let term = triggerDrafts[m].terms(part)[i]
+        let live = vm.csAutoTriggers[m].terms(part)[i]
+        let row = ChannelRow.term(macro: m, part: part, index: i)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("\(i + 1)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundColor(.secondary)
+                    .frame(width: 16, alignment: .trailing)
+                Text(termSummary(term))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button(role: .destructive) {
+                    triggerDrafts[m].remove(part, i)
+                    clearDroppedChannels(macro: m)
+                } label: {
+                    Image(systemName: "minus.circle").font(.system(size: 11))
+                }
+                .buttonStyle(.borderless).foregroundColor(.secondary)
+                .help(part == .events ? "Remove this event" : "Remove this condition")
+                .accessibilityLabel(part == .events ? "Remove event \(i + 1)" : "Remove condition \(i + 1)")
+            }
+            settingRow(title: part == .events ? "Watch" : "Check",
+                       detail: part == .events ? "What this event waits for." : "What this condition reads.",
+                       icon: "eye") {
+                termNounMenu(current: Int(term.noun), label: Text(nounName(Int(term.noun), forType: CS_TYPE_LED))) { noun in
+                    guard noun != Int(term.noun) else { return }
+                    var next = defaultTerm(noun: noun)
+                    (next.targets, next.index) = retarget(term.targets, band: term.index, from: Int(term.noun), to: noun, row: row)
+                    triggerDrafts[m].setTerm(part, i, next)
+                }
+            }
+            channelRows(noun: term.noun, targets: term.targets, band: term.index, row: row,
+                        subject: part == .events ? "this event" : "this condition",
+                        unassigned: live.isConfigured && storedWithoutChannels(noun: live.noun, targets: live.targets),
+                        verb: "reads") { targets, band in
+                var next = triggerDrafts[m].terms(part)[i]
+                next.targets = targets
+                next.index = band
+                triggerDrafts[m].setTerm(part, i, next)
+            }
+            // A value field commits as it loses focus, which removing or retargeting its term also causes.
+            termValueRow(term) { next in
+                guard triggerDrafts[m].terms(part)[i].noun == term.noun else { return }
+                triggerDrafts[m].setTerm(part, i, next)
+            }
+            if term.targets.nonzeroBitCount > 1 {
+                Toggle(isOn: Binding(
+                    get: { term.flags & CS_FLAG_REQUIRE_ALL != 0 },
+                    set: { on in
+                        var next = term
+                        next.flags = on ? CS_FLAG_REQUIRE_ALL : 0
+                        triggerDrafts[m].setTerm(part, i, next)
+                    })) {
+                    settingLabel(title: "Require Every Channel",
+                                 detail: "Off, one matching channel is enough.", icon: "checklist")
+                }
+                .toggleStyle(.switch)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    /// The comparison: a state, a selection, or a threshold.
+    @ViewBuilder
+    private func termValueRow(_ term: CsAutoTerm, set: @escaping (CsAutoTerm) -> Void) -> some View {
+        let noun = Int(term.noun)
+        let nd = nounDesc(noun)
+        let kind = nd?.kind ?? CS_KIND_BOOL
+        if kind == CS_KIND_BOOL {
+            settingRow(title: "State", detail: "The state that counts.", icon: "switch.2") {
+                Picker("", selection: Binding(
+                    get: { term.boolState },
+                    set: { var t = term; t.op = CS_AUTO_OP_EQ; t.value = $0 ? 1 : 0; set(t) })) {
+                    Text(boolLabel(noun, on: true)).tag(true)
+                    Text(boolLabel(noun, on: false)).tag(false)
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        } else if kind == CS_KIND_ENUM {
+            settingRow(title: "Selection", detail: "The selection that counts.", icon: "list.number") {
+                termOpPicker(term, [(CS_AUTO_OP_EQ, "is"), (CS_AUTO_OP_NE, "is not")], set: set)
+                Picker("", selection: Binding(
+                    get: { Int(term.value) },
+                    set: { var t = term; t.value = Int16($0); set(t) })) {
+                    ForEach(Array(0..<max(1, Int(nd?.enumCount ?? 1))), id: \.self) { v in
+                        Text(enumValueLabel(noun: noun, value: v)).tag(v)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        } else {
+            let unit = nd?.unit ?? CS_UNIT_DB
+            let lo = csDecodeValue(nd?.minQ8 ?? 0, unit: unit), hi = csDecodeValue(nd?.maxQ8 ?? 0, unit: unit)
+            settingRow(title: "Threshold", detail: "From \(fmtUnit(lo, unit)) to \(fmtUnit(hi, unit)).", icon: "target") {
+                termOpPicker(term, [(CS_AUTO_OP_GE, "at least"), (CS_AUTO_OP_LT, "below")], set: set)
+                ValueField(label: csUnitSymbol(unit), value: csDecodeValue(term.value, unit: unit),
+                           width: 88, scrollStep: unitScrollStep(unit), maxDecimals: unitDecimals(unit)) { v in
+                    var t = term
+                    t.value = csEncodeValue(min(hi, max(lo, v)), unit: unit)
+                    set(t)
+                }
+            }
+        }
+    }
+
+    private func termOpPicker(_ term: CsAutoTerm, _ ops: [(op: UInt8, name: String)],
+                              set: @escaping (CsAutoTerm) -> Void) -> some View {
+        Picker("", selection: Binding(get: { term.op }, set: { var t = term; t.op = $0; set(t) })) {
+            ForEach(ops, id: \.op) { Text($0.name).tag($0.op) }
+        }
+        .labelsHidden()
+        .fixedSize()
+    }
+
+    /// A valid term for a function: on, the first selection, or a quarter of the way up its range.
+    private func defaultTerm(noun: Int) -> CsAutoTerm {
+        var t = CsAutoTerm(noun: UInt8(noun), targets: defaultTargets(noun: noun))
+        let nd = nounDesc(noun)
+        switch nd?.kind ?? CS_KIND_BOOL {
+        case CS_KIND_BOOL: t.op = CS_AUTO_OP_EQ; t.value = 1
+        case CS_KIND_ENUM: t.op = CS_AUTO_OP_EQ
+        default:
+            let lo = Int(nd?.minQ8 ?? 0), hi = Int(nd?.maxQ8 ?? 0)
+            t.op = CS_AUTO_OP_GE
+            t.value = Int16(clamping: lo + (hi - lo) / 4)
+        }
+        return t
+    }
+
+    /// "S/PDIF Format is DTS", "Input Signal Level is below -45.0 dB".
+    private func termSummary(_ term: CsAutoTerm) -> String {
+        let noun = Int(term.noun)
+        let nd = nounDesc(noun)
+        let target = targetSuffix(noun: term.noun, targets: term.targets, band: term.index)
+        var name = nounName(noun, forType: CS_TYPE_LED)
+        switch nd?.kind ?? CS_KIND_BOOL {
+        case CS_KIND_BOOL:
+            // "Bluetooth Connected is Connected" says it twice.
+            let on = " " + boolLabel(noun, on: true)
+            if name.hasSuffix(on) { name.removeLast(on.count) }
+            return "\(name)\(target) is \(boolLabel(noun, on: term.boolState).lowercased())"
+        case CS_KIND_ENUM:
+            return "\(name)\(target) is \(term.op == CS_AUTO_OP_NE ? "not " : "")\(enumValueLabel(noun: noun, value: Int(term.value)))"
+        default:
+            let unit = nd?.unit ?? CS_UNIT_DB
+            return "\(name)\(target) is \(term.op == CS_AUTO_OP_LT ? "below" : "at least") "
+                + fmtUnit(csDecodeValue(term.value, unit: unit), unit)
+        }
+    }
+
+    /// "Event 2: choose at least one channel" for the first term that cannot be applied, or nil.
+    private func triggerProblem(_ t: CsAutoTrigger) -> String? {
+        for (part, name) in [(CsAutoTrigger.Part.events, "Event"), (.conditions, "Condition")] {
+            for (i, term) in t.terms(part).enumerated() where term.isConfigured {
+                if let p = channelProblem(noun: term.noun, targets: term.targets, band: term.index) {
+                    return "\(name) \(i + 1): \(p.prefix(1).lowercased() + p.dropFirst())"
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The first thing the device reports wrong with an applied automation, or nil.
+    private func automationStatus(_ m: Int) -> UInt8? {
+        var found: [UInt8] = []
+        if vm.csMacros[m].isConfigured, vm.csExtStatus.macroStatus.indices.contains(m) { found.append(vm.csExtStatus.macroStatus[m]) }
+        if vm.csAutoTriggers[m].isConfigured { found.append(vm.csAutoStatus.status[m]) }
+        return found.first { $0 != PIN_CONFIG_SUCCESS }
+    }
+
+    /// Stopped by the device's run limit.  Not shown while everything is paused,
+    /// since resuming one would unpause them all.
+    private func isStopped(_ m: Int) -> Bool {
+        vm.csAutomationsSupported && vm.csAutoStatus.isArmed && vm.csAutoStatus.isTripped(m)
+    }
+
+    private var stoppedRow: some View {
+        HStack(spacing: 12) {
+            warningLine("Stopped after running too often. Something may be starting it over and over.")
+            Spacer(minLength: 8)
+            Button("Resume") { setArmed(true) }
+                .controlSize(.small)
+                .disabled(csBusy || !vm.isDeviceConnected)
+                .help("Let stopped automations start by themselves again")
+        }
     }
 
     /// Nouns a macro step can drive: those accepting at least one step action.
@@ -4386,7 +4794,7 @@ struct ControlSurfacesSettingsTab: View {
                            icon: "target") {
                     ValueField(label: csUnitSymbol(unit),
                                value: csDecodeValue(macroDrafts[m].steps[s].value, unit: unit),
-                               width: 64, scrollStep: unitScrollStep(unit),
+                               width: 88, scrollStep: unitScrollStep(unit),
                                maxDecimals: unitDecimals(unit)) { v in
                         macroDrafts[m].steps[s].value = csEncodeValue(min(hi, max(lo, v)), unit: unit)
                     }
@@ -4514,42 +4922,59 @@ struct ControlSurfacesSettingsTab: View {
 
     private func removeMacro(_ m: Int) {
         macroMessages[m] = nil
-        guard vm.csMacros[m].isConfigured else {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                macroDrafts[m] = CsMacro()
-                expandedMacros.remove(m)
-            }
-            return
-        }
         withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
             macroDrafts[m] = CsMacro()
+            triggerDrafts[m] = CsAutoTrigger()
             expandedMacros.remove(m)
         }
-        applyMacro(m)
+        guard vm.csMacros[m].isConfigured || vm.csAutoTriggers[m].isConfigured else { return }
+        applyMacro(m, removing: true)
     }
 
-    private func applyMacro(_ m: Int) {
-        let macro = macroDrafts[m]
+    /// A refused edit stays in the card to be corrected; a refused removal shows
+    /// the automation again.
+    private func applyMacro(_ m: Int, removing: Bool = false) {
+        let macro = macroDrafts[m], trigger = triggerDrafts[m]
+        let liveMacro = vm.csMacros[m], wasEnabled = vm.csAutoTriggers[m].isEnabled
+        let hasTriggers = vm.csAutomationsSupported
+        let generation = vm.transport.generation
         applyingMacro = m
         macroMessages[m] = nil
         clearDroppedChannels(macro: m)
         coordinator.beginCsOperation()
         DispatchQueue.global(qos: .userInitiated).async {
-            let status = vm.setCsMacro(m, macro: macro)
+            let status = hasTriggers
+                ? vm.setCsAutomation(m, macro: macro, trigger: trigger, liveMacro: liveMacro)
+                : vm.setCsMacro(m, macro: macro)
             DispatchQueue.main.async {
                 applyingMacro = nil
                 coordinator.endCsOperation()
-                macroDrafts[m] = vm.csMacros[m]
-                let msg = statusMessage(status)
-                macroMessages[m] = msg.isError ? msg : nil
+                // Another device's records may have arrived meanwhile; this result is not theirs.
+                let switched = vm.transport.generation != generation
+                var msg = statusMessage(status)
+                // An edit typed while this one was on its way stays staged.
+                let untouched = macroDrafts[m] == macro && triggerDrafts[m] == trigger
+                if switched || (untouched && (!msg.isError || removing)) {
+                    macroDrafts[m] = vm.csMacros[m]
+                    triggerDrafts[m] = vm.csAutoTriggers[m]
+                }
+                if wasEnabled, !vm.csAutoTriggers[m].isEnabled {
+                    msg.message += ". It will not start by itself until it is applied again"
+                }
+                macroMessages[m] = msg.isError && !switched ? msg : nil
             }
         }
     }
 
     private func fireMacro(_ m: Int) {
         let running = Int(vm.csExtStatus.macroRunning) == m
+        macroMessages[m] = nil
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = vm.csMacroFire(running ? CS_MACRO_FIRE_CANCEL : UInt16(m))
+            let status = vm.csMacroFire(running ? CS_MACRO_FIRE_CANCEL : UInt16(m))
+            guard status == PIN_CONFIG_SUCCESS else {
+                DispatchQueue.main.async { macroMessages[m] = statusMessage(status) }
+                return
+            }
             // Nothing pushes sequencer progress to the host, so the running
             // badge would otherwise stick at whatever the single post-fire read
             // saw.  Follow the run until it ends, with a ceiling: a macro whose
@@ -4562,6 +4987,28 @@ struct ControlSurfacesSettingsTab: View {
                 guard let st = vm.fetchCsExtStatus(), st.isRunning else { break }
             }
         }
+    }
+
+    /// "When S/PDIF Format is DTS, if Input Source is S/PDIF: 2 steps" for the card header.
+    private func automationSummary(_ m: Int, running: Bool) -> String {
+        let steps = macroSummary(macroDrafts[m], running: running)
+        let t = triggerDrafts[m]
+        guard !running else { return steps }
+        func joined(_ terms: [CsAutoTerm], _ word: String) -> String {
+            terms.filter(\.isConfigured).map(termSummary).joined(separator: " \(word) ")
+        }
+        var clauses: [String] = []
+        if t.eventCount > 0 { clauses.append("When " + joined(t.events, t.flags & CS_AUTO_FLAG_ALL_EVENTS != 0 ? "and" : "or")) }
+        if t.conditionCount > 0, !t.conditionsUnused {
+            clauses.append((clauses.isEmpty ? "Only if " : "if ") + joined(t.conditions, "and"))
+        }
+        var text = clauses.isEmpty ? steps : clauses.joined(separator: ", ") + ": " + steps.prefix(1).lowercased() + steps.dropFirst()
+        guard vm.csAutoTriggers[m].isConfigured else { return text }
+        if !text.hasSuffix(".") { text += "." }
+        if vm.csAutoStatus.isPending(m) { text += " Waiting to run." }
+        let runs = vm.csAutoStatus.runCount[m]
+        if runs > 0 { text += " Ran \(runs == 255 ? "at least 255 times" : runs == 1 ? "once" : "\(runs) times") by itself since power-on." }
+        return text
     }
 
     /// "3 steps - 1.5 s total" for the collapsed card.
@@ -7440,6 +7887,7 @@ struct ControlSurfacesSettingsTab: View {
         case CS_NOUN_LG_PRESENT:  return on ? "Present" : "Absent"
         case CS_NOUN_BT_PLAYING:  return on ? "Playing" : "Not playing"
         case CS_NOUN_WIFI_CONNECTED: return on ? "Connected" : "Offline"
+        case CS_NOUN_BT_CONNECTED: return on ? "Connected" : "Not connected"
         default:                  return on ? "On" : "Off"
         }
     }
@@ -7457,6 +7905,9 @@ struct ControlSurfacesSettingsTab: View {
             // Shared with the Inputs page, so a firmware that grows the source
             // enum (optional S/PDIF, ADAT) still reads correctly here.
             return vm.inputSourceTitle(value)
+        case CS_NOUN_SPDIF_FORMAT:
+            let names = ["PCM", "AC-3", "DTS", "Other Bitstream"]
+            return (value >= 0 && value < names.count) ? names[value] : "Format \(value)"
         case CS_NOUN_SAMPLE_RATE:
             let names = ["44.1 kHz", "48 kHz", "96 kHz"]
             return (value >= 0 && value < names.count) ? names[value] : "Rate \(value)"
@@ -7637,14 +8088,17 @@ struct ControlSurfacesSettingsTab: View {
         case CS_STATUS_FLASH_ERROR:     return ("The device could not write to flash", true)
         case CS_STATUS_IR_IN_USE:       return ("Another slot already holds the IR receiver (one per device)", true)
         case CS_STATUS_NO_IR:           return ("Add an IR receiver before learning a remote button", true)
-        case CS_STATUS_INVALID_MACRO:   return ("Invalid macro or step count", true)
-        case CS_STATUS_INVALID_STEP:    return ("A macro step isn't valid", true)
+        case CS_STATUS_INVALID_MACRO:   return ("The automation or its step count isn't valid", true)
+        case CS_STATUS_INVALID_STEP:    return ("A step of the automation isn't valid", true)
         case CS_STATUS_DISPLAY_IN_USE:  return ("Another slot already holds the display (one per device)", true)
         case CS_STATUS_PIN_NOT_I2C:     return ("SDA and SCL must be an even/odd GPIO pair on the same I2C bus", true)
         case CS_STATUS_I2C_IN_USE:      return ("That I2C bus belongs to the I2C control interface", true)
         case CS_STATUS_INVALID_PAGE:    return ("That display page isn't valid", true)
         case CS_STATUS_INVALID_AUX:     return ("The target isn't an auxiliary output, or a level control needs a dimmable one", true)
-        default:                        return ("Failed to apply the binding", true)
+        case CS_STATUS_INVALID_TRIGGER: return ("An event or condition isn't valid on this device", true)
+        case CS_STATUS_CONDITION_FALSE: return ("Not run: what is set under Only If is not met right now", true)
+        case CS_STATUS_WIRED_ONLY:      return ("One of its steps can only be used over USB. Connect the DSPi by USB and try again", true)
+        default:                        return ("Failed to apply the change", true)
         }
     }
 }

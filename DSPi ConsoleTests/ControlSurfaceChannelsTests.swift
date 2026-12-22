@@ -182,6 +182,6 @@ final class ControlSurfaceChannelsTests: XCTestCase {
             XCTAssertFalse(CsPageLabel.drawsTitle(n))
         }
         XCTAssertTrue(CsPageLabel.drawsTitle(CS_NOUN_OUTPUT_GAIN))
-        XCTAssertEqual(CsPageLabel.nounLabels.count, 107)
+        XCTAssertEqual(CsPageLabel.nounLabels.count, 111)
     }
 }
