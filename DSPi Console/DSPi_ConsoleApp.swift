@@ -4484,7 +4484,8 @@ struct ControlSurfacesSettingsTab: View {
         let isFull = isEvent ? triggerDrafts[m].eventCount >= CS_AUTO_MAX_EVENTS
                              : triggerDrafts[m].conditionCount >= CS_AUTO_MAX_CONDITIONS
         let title = isEvent ? "Add Trigger" : "Add Condition"
-        return termNounMenu(current: nil, label: headingAddLabel) { noun in
+        return automationNounMenu(CsCatalog.automationNouns(vm.csNounDescs), forType: CS_TYPE_LED,
+                                  current: nil, label: headingAddLabel) { noun in
             triggerDrafts[m].add(part, defaultTerm(noun: noun))
         }
         .menuIndicator(.hidden)
@@ -4494,13 +4495,15 @@ struct ControlSurfacesSettingsTab: View {
         .help(isFull ? "An automation holds up to \(isEvent ? CS_AUTO_MAX_EVENTS : CS_AUTO_MAX_CONDITIONS) \(isEvent ? "triggers" : "conditions")" : title)
     }
 
-    private func termNounMenu<L: View>(current: Int?, label: L, pick: @escaping (Int) -> Void) -> some View {
+    /// Functions in category submenus, as what an automation reads (an LED's names) or changes (a button's).
+    private func automationNounMenu<L: View>(_ nouns: [Int], forType type: Int, current: Int?, label: L,
+                                             pick: @escaping (Int) -> Void) -> some View {
         Menu {
-            ForEach(CsCatalog.automationGroups(of: CsCatalog.automationNouns(vm.csNounDescs)), id: \.cat.name) { group in
+            ForEach(CsCatalog.automationGroups(of: nouns), id: \.cat.name) { group in
                 Menu(group.cat.name) {
                     ForEach(group.nouns, id: \.self) { n in
                         Button { pick(n) } label: {
-                            let text = nounMenuLabel(n, forType: CS_TYPE_LED, in: group.cat)
+                            let text = nounMenuLabel(n, forType: type, in: group.cat)
                             if n == current { Label(text, systemImage: "checkmark") } else { Text(text) }
                         }
                     }
@@ -4540,7 +4543,9 @@ struct ControlSurfacesSettingsTab: View {
             settingRow(title: part == .events ? "Watch" : "Check",
                        detail: part == .events ? "What this trigger waits for." : "What this condition reads.",
                        icon: "eye") {
-                termNounMenu(current: Int(term.noun), label: Text(nounName(Int(term.noun), forType: CS_TYPE_LED))) { noun in
+                automationNounMenu(CsCatalog.automationNouns(vm.csNounDescs), forType: CS_TYPE_LED,
+                                   current: Int(term.noun),
+                                   label: Text(nounName(Int(term.noun), forType: CS_TYPE_LED))) { noun in
                     guard noun != Int(term.noun) else { return }
                     var next = defaultTerm(noun: noun)
                     (next.targets, next.index) = retarget(term.targets, band: term.index, from: Int(term.noun), to: noun, row: row)
@@ -4720,26 +4725,19 @@ struct ControlSurfacesSettingsTab: View {
 
     @ViewBuilder
     private func macroStepNounRow(_ m: Int, _ s: Int) -> some View {
-        let nouns = macroStepNouns()
+        let current = Int(macroDrafts[m].steps[s].noun)
         settingRow(title: "Change", detail: "Which function this action changes.", icon: "slider.horizontal.3") {
-            Picker("", selection: Binding(
-                get: { Int(macroDrafts[m].steps[s].noun) },
-                set: { newNoun in
-                    var st = macroDrafts[m].steps[s]
-                    guard newNoun != Int(st.noun) else { return }
-                    (st.targets, st.index) = retarget(st.targets, band: st.index, from: Int(st.noun), to: newNoun,
-                                                      row: .step(macro: m, step: s))
-                    st.noun = UInt8(newNoun)
-                    let acts = macroStepActions(newNoun)
-                    if !acts.contains(Int(st.action)) { st.action = UInt8(acts.first ?? CS_ACT_SET) }
-                    macroDrafts[m].steps[s] = defaultMacroStepOperands(st)
-                })) {
-                ForEach(nouns, id: \.self) { n in
-                    Text(nounName(n, forType: CS_TYPE_BUTTON)).tag(n)
-                }
+            automationNounMenu(macroStepNouns(), forType: CS_TYPE_BUTTON, current: current,
+                               label: Text(nounName(current, forType: CS_TYPE_BUTTON))) { newNoun in
+                var st = macroDrafts[m].steps[s]
+                guard newNoun != Int(st.noun) else { return }
+                (st.targets, st.index) = retarget(st.targets, band: st.index, from: Int(st.noun), to: newNoun,
+                                                  row: .step(macro: m, step: s))
+                st.noun = UInt8(newNoun)
+                let acts = macroStepActions(newNoun)
+                if !acts.contains(Int(st.action)) { st.action = UInt8(acts.first ?? CS_ACT_SET) }
+                macroDrafts[m].steps[s] = defaultMacroStepOperands(st)
             }
-            .labelsHidden()
-            .fixedSize()
         }
     }
 
