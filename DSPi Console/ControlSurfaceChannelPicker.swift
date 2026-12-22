@@ -11,6 +11,9 @@ struct CsChannelPicker: View {
     let layout: CsChannelLayout
     let name: (Int) -> String
     let targets: UInt16
+    /// The edge that stays put when the summary changes width.  The popover hangs from
+    /// it, or it would slide sideways as channels are ticked.
+    var fixedEdge: HorizontalAlignment = .trailing
     let onChange: (UInt16) -> Void
 
     @State private var isOpen = false
@@ -37,9 +40,14 @@ struct CsChannelPicker: View {
         .help(helpText)
         .accessibilityLabel("Channels")
         .accessibilityValue(layout.summary(targets, nd, noun: noun, band: band, name: name))
-        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
-            CsChannelChecklist(nd: nd, noun: noun, band: band, layout: layout, name: name,
-                               targets: targets, onChange: onChange)
+        .overlay(alignment: Alignment(horizontal: fixedEdge, vertical: .center)) {
+            Color.clear
+                .frame(width: 20)
+                .allowsHitTesting(false)
+                .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+                    CsChannelChecklist(nd: nd, noun: noun, band: band, layout: layout, name: name,
+                                       targets: targets, onChange: onChange)
+                }
         }
     }
 
@@ -49,9 +57,9 @@ struct CsChannelPicker: View {
     }
 }
 
-/// The popover's content: whole-set buttons, then the channels two to a row, each
-/// row a stereo pair with a checkbox of its own.  Channels linked for this function
-/// are one row, because the device moves them together.
+/// The popover's content: whole-set buttons, then the channels, a stereo pair to a
+/// row.  Channels linked for this function are one row, because the device moves
+/// them together.
 struct CsChannelChecklist: View {
     let nd: CsNounDesc
     let noun: Int
@@ -61,14 +69,13 @@ struct CsChannelChecklist: View {
     let targets: UInt16
     let onChange: (UInt16) -> Void
 
-    private static let pairWidth: CGFloat = 30
     private static let checkboxWidth: CGFloat = 24
 
     /// Fits the longest name offered, so a name is cut only past the upper bound.
     private func columnWidth(_ channels: [Int]) -> CGFloat {
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         let widest = channels.map { (name($0) as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
-        return min(max(widest.rounded(.up) + Self.checkboxWidth, 100), 230)
+        return min(max(widest.rounded(.up) + Self.checkboxWidth, 110), 230)
     }
 
     /// Channels grouped as the device numbers them, so a pair never spans the
@@ -109,15 +116,9 @@ struct CsChannelChecklist: View {
             ForEach(sections, id: \.title) { section in
                 VStack(alignment: .leading, spacing: 6) {
                     let rows = rows(section.channels, linked)
-                    HStack {
-                        Text(section.title)
-                        Spacer()
-                        if rows.contains(where: { $0.link == nil && $0.channels.count == 2 }) {
-                            Text("Pair").frame(width: Self.pairWidth)
-                        }
-                    }
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    Text(section.title)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                     ForEach(rows, id: \.channels.first) { row in
                         if let link = row.link { linkRow(link) } else { pairRow(row.channels, column: column) }
                     }
@@ -132,7 +133,7 @@ struct CsChannelChecklist: View {
             }
         }
         .padding(14)
-        .frame(width: 2 * column + Self.pairWidth + 2 * 8 + 28)
+        .frame(width: 2 * column + 8 + 28)
     }
 
     /// The section's rows in channel order; a link sits where its first channel would.
@@ -175,9 +176,7 @@ struct CsChannelChecklist: View {
     }
 
     private func pairRow(_ pair: [Int], column: CGFloat) -> some View {
-        let mask = csTargetMask(pair)
-        let on = targets & mask == mask
-        return HStack(spacing: 8) {
+        HStack(spacing: 8) {
             ForEach(pair, id: \.self) { ch in
                 Toggle(isOn: Binding(
                     get: { targets & csTargetMask([ch]) != 0 },
@@ -188,46 +187,7 @@ struct CsChannelChecklist: View {
                 .frame(width: column, alignment: .leading)
                 .help(name(ch))
             }
-            if pair.count == 2 {
-                CsPairCheckbox(state: on ? .on : (targets & mask == 0 ? .off : .mixed),
-                               help: on ? "Clear both channels" : "Select both channels",
-                               label: "Pair \(name(pair[0])) and \(name(pair[1]))") {
-                    onChange(on ? targets & ~mask : targets | mask)
-                }
-                .fixedSize()
-                .frame(width: Self.pairWidth)
-            }
         }
-    }
-}
-
-/// A native checkbox that can show a dash for a half-selected pair.  SwiftUI's
-/// mixed Toggle writes one channel at a time, so the second write would undo the first.
-private struct CsPairCheckbox: NSViewRepresentable {
-    let state: NSControl.StateValue
-    let help: String
-    let label: String
-    let action: () -> Void
-
-    final class Coordinator: NSObject {
-        var action: () -> Void = {}
-        @objc func clicked() { action() }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(checkboxWithTitle: "", target: context.coordinator, action: #selector(Coordinator.clicked))
-        button.imagePosition = .imageOnly
-        button.allowsMixedState = true
-        return button
-    }
-
-    func updateNSView(_ button: NSButton, context: Context) {
-        context.coordinator.action = action
-        button.state = state
-        button.toolTip = help
-        button.setAccessibilityLabel(label)
     }
 }
 

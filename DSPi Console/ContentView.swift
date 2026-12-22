@@ -68,7 +68,6 @@ struct ContentView: View {
     @EnvironmentObject var onboarding: OnboardingCoordinator
     @State private var selection: SidebarSelection = .overview
     @State private var renamingChannel: Int? = nil  // channelNames index
-    @State private var hoveredChannel: Int?
 
     /// At higher input-channel counts the sidebar gets crowded, so tighten
     /// each row's height to keep all inputs plus outputs comfortably visible.
@@ -173,15 +172,10 @@ struct ContentView: View {
         renamingChannel = channelIdx
     }
 
-    /// Rows sharing a link with the open channel, or with the one under the pointer.
+    /// Rows sharing a link with the open channel.
     private var linkHighlight: Set<Int> {
-        guard let channel = hoveredChannel ?? vm.activeEqChannel else { return [] }
+        guard let channel = vm.activeEqChannel else { return [] }
         return Set(csTargetList(vm.channelLinks.partners(of: channel)))
-    }
-
-    private func hoverChannel(_ channel: Int, _ inside: Bool) {
-        // Rows hand the pointer over in either order, so only the current one clears it.
-        if inside { hoveredChannel = channel } else if hoveredChannel == channel { hoveredChannel = nil }
     }
 
     /// Show/hide one channel's curve on the frequency response graph.  The
@@ -401,7 +395,6 @@ struct ContentView: View {
                                   onCommitRename: { commitRename() },
                                   isCurveVisible: vm.channelVisibility[ch] ?? true,
                                   onToggleCurve: { toggleCurve(ch) })
-                            .onHover { hoverChannel(ch, $0) }
                             .onOptionClick { startRename(ch) }
                             .onTapGesture {
                                 if renamingChannel != nil { commitRename() }
@@ -442,7 +435,6 @@ struct ContentView: View {
                                   chIdx: eqCh,
                                   isCurveVisible: vm.channelVisibility[eqCh] ?? true,
                                   onToggleCurve: { toggleCurve(eqCh) })
-                            .onHover { hoverChannel(eqCh, $0) }
                             .onOptionClick { startRename(eqCh) }
                             .onTapGesture {
                                 if renamingChannel != nil { commitRename() }

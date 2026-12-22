@@ -46,7 +46,7 @@ final class ChannelLinksSnapshotTests: XCTestCase {
                 }
             }
         }.padding(16)
-        DarkSnapshot.write(view, name: "channel-link-popover", size: CGSize(width: 2110, height: 640))
+        DarkSnapshot.write(view, name: "channel-link-popover", size: CGSize(width: 1690, height: 560))
     }
 
     func testChannelListRows() {

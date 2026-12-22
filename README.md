@@ -450,7 +450,7 @@ A link makes channels share settings, so changing one changes the others. The DS
 
 The link control sits above the response graph on a channel page. It reads **Linked** with a blue icon, or **Link** in grey. An orange icon means some shared settings don't match.
 
-**To link channels**, click **Link**, then **Link with** the stereo partner, or tick other channels and click **Link**. A link holds inputs or outputs, never both.
+**To link channels**, click **Link** above the graph. The stereo partner is already ticked. Tick any others you want, then click **Link**. A link holds inputs or outputs, never both.
 
 **To change a link**, click **Linked**.
 
@@ -458,16 +458,16 @@ The link control sits above the response graph on a channel page. It reads **Lin
 |---|---|
 | **Name** | Names the link, up to 15 characters. Control Surfaces shows this name. |
 | **Channels** | Adds or removes channels. |
-| **EQ** | Shares the PEQ bands. Click a band's number to keep that band separate. |
+| **EQ** | Shares the PEQ bands. Click **All bands** to keep some bands separate. |
 | **Crossover**, **Mute** | Shared exactly. Outputs only. |
-| **Preamp** or **Gain**, and **Delay** | Shared as a move or as a value. With **Keep differences between channels** on, the channels move together and stop when the first one reaches its limit. With it off, they all have the same value. Delay is for outputs only and is off in a new link. |
+| **Preamp** or **Gain**, and **Delay** | Shared as a move or as a value. With **Keep differences**, the channels move together and stop when the first one reaches its limit. With **Same value**, they all have the same value. Delay is for outputs only and is off in a new link. |
 | **Limiter** | Puts the link's outputs in one limiter link group. See [Output Limiter](#output-limiter). |
-| **Unlink** | Removes the link. Every channel keeps its current settings. |
+| **Unlink** | Removes the link. Every channel keeps its current settings. Console asks before removing a link that is down to one channel or no shared settings. |
 
 - **Moving one channel alone.** Hold Option when you start dragging a preamp, gain or delay slider on the channel page. This works while the link keeps differences.
 - **One band alone.** Right-click a band in the band list and choose **Unlink This Band**.
 - **Settings that differ.** If channels must share a setting but differ, Console asks which channel to keep and copies its settings to the others.
-- **Several links.** A channel can be in several links, but each setting follows only one. Console offers to move a setting that another link already shares. The **+** button adds a link. There are 12 in each preset.
+- **Several links.** A channel can be in several links, but each setting follows only one. Console offers to move a setting that another link already shares. The **+** button adds a link, and the arrows beside the name switch between this channel's links. There are 12 in each preset.
 
 ### Copying Channel Settings
 
@@ -1629,7 +1629,7 @@ The functions available on current firmware are:
 
 One control can drive several channels as a unit. For example, you could mute a zone, trim a stereo pair, or light an LED when any output clips.
 
-Click **Channels** and tick the ones you want. The list stays open while you choose, and shows only the channels the function can affect. **All** and **None** change the whole list, and the **Pair** checkbox beside a row selects or clears both of its channels. When the function takes inputs and outputs, **Inputs** and **Outputs** select only that kind. At least one channel is needed to apply.
+Click **Channels** and tick the ones you want. The list stays open while you choose, and shows only the channels the function can affect. **All** and **None** change the whole list. When the function takes inputs and outputs, **Inputs** and **Outputs** select only that kind. At least one channel is needed to apply.
 
 [Linked](#linking-channels) channels appear as one row when their link shares the setting the control changes, because the DSPi moves them together. Ticking that row stores every channel in it, so the control still reaches them all in a preset without the link. Outputs in one limiter link group appear the same way for limiter settings.
 

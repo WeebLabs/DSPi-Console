@@ -3933,6 +3933,7 @@ struct ControlSurfacesSettingsTab: View {
     /// The channel selector alone, for a row that supplies its own layout.
     @ViewBuilder
     private func channelPicker(_ nd: CsNounDesc, noun: Int, targets: UInt16, band: UInt8,
+                               fixedEdge: HorizontalAlignment = .trailing,
                                set: @escaping (UInt16) -> Void) -> some View {
         if nd.targetKind == CS_TARGET_AUX {
             let current = csTargetList(targets).first
@@ -3945,7 +3946,7 @@ struct ControlSurfacesSettingsTab: View {
             .fixedSize()
         } else {
             CsChannelPicker(nd: nd, noun: noun, band: Int(band), layout: vm.csChannelLayout,
-                            name: { targetName(nd, $0) }, targets: targets, onChange: set)
+                            name: { targetName(nd, $0) }, targets: targets, fixedEdge: fixedEdge, onChange: set)
         }
     }
 
@@ -6964,7 +6965,7 @@ struct ControlSurfacesSettingsTab: View {
     private func displayPageTargetPickers(_ i: Int) -> some View {
         let page = displayPage(i)
         if let nd = nounDesc(Int(page.noun)), nd.isTargeted {
-            channelPicker(nd, noun: Int(page.noun), targets: page.targets, band: page.index) { targets in
+            channelPicker(nd, noun: Int(page.noun), targets: page.targets, band: page.index, fixedEdge: .leading) { targets in
                 var p = displayPage(i)
                 p.targets = targets
                 droppedChannels[.page(i)] = nil

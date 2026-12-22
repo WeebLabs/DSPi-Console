@@ -933,7 +933,7 @@ struct ChannelRow: View {
     let color: Color
     let descriptor: String
     let isSelected: Bool
-    /// Shares settings with the open or hovered channel.
+    /// Shares settings with the open channel.
     var isLinked: Bool = false
     let name: String
     /// Handed to the meter bar, which follows it; the row itself does not observe it.
@@ -999,7 +999,7 @@ struct ChannelRow: View {
 struct OutputRow: View {
     let output: MatrixOutput
     let isSelected: Bool
-    /// Shares settings with the open or hovered channel.
+    /// Shares settings with the open channel.
     var isLinked: Bool = false
     let name: String
     let isMuted: Bool
