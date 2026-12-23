@@ -805,6 +805,10 @@ struct PresetDocument: Codable {
         /// additive: PWM right pins and levels by slot.  When absent, the device's are kept.
         var outputPinsR: [UInt8]?
         var pwmLevels: [UInt8]?
+        /// additive: the main output switch (RP2350 only) and the number of slots
+        /// in use (firmware 1.1.7).  When absent, the device's are kept.
+        var outputsEnabled: Bool?
+        var outputSlotCount: Int?
 
         var i2sBckPin: UInt8 = 14
         var mckEnabled = false
@@ -873,6 +877,8 @@ struct PresetDocument: Codable {
             outputSlotTypes = c.value(.outputSlotTypes, [0, 0, 0, 0])
             outputPinsR = c.value(.outputPinsR, nil)
             pwmLevels = c.value(.pwmLevels, nil)
+            outputsEnabled = c.value(.outputsEnabled, nil)
+            outputSlotCount = c.value(.outputSlotCount, nil)
             i2sBckPin = c.value(.i2sBckPin, 14)
             mckEnabled = c.value(.mckEnabled, false)
             mckPin = c.value(.mckPin, 13)

@@ -212,6 +212,8 @@ extension PresetDocument {
         io.outputSlotTypes = vm.outputSlotTypes
         io.outputPinsR = Array(vm.outputPinsR.prefix(vm.numOutputSlots))
         io.pwmLevels = Array(vm.pwmLevels.prefix(vm.numOutputSlots))
+        io.outputsEnabled = vm.hasOutputSwitch ? vm.eventualOutputBlock.on : nil
+        io.outputSlotCount = vm.eventualOutputBlock.count
         io.i2sBckPin = vm.i2sBckPin
         io.mckEnabled = vm.mckEnabled
         io.mckPin = vm.mckPin
@@ -902,6 +904,10 @@ enum PresetDocumentApply {
         if let cur = current.pwmLevels, let levels = io.pwmLevels {
             target.pwmLevels = (0..<slots).map { $0 < levels.count ? min(levels[$0], PWM_LEVEL_HIGH) : cur[$0] }
         }
+        let block = outputBlockTarget(io, current: current, slots: slots)
+        target.outputsOn = block.on
+        target.outputCount = block.count
+        if let skipped = block.skipped { report.skip(skipped) }
         if current.bckPins != nil {
             target.bckPins = [io.i2sBckPin, vm.i2sClockPinModeSupported ? io.i2sBckPinSlave : vm.i2sBckPinSlave]
             target.mckEnabled = io.mckEnabled
@@ -979,6 +985,15 @@ enum PresetDocumentApply {
         return vm.inputSourceMasks.exists(source)
             ? "Input source \(name) (the \(name) input is off; turn it on in Settings > Inputs)"
             : "Input source \(name) (this device has no \(name) input)"
+    }
+
+    /// The main output switch and count a document asks of this board; nil leaves
+    /// the device's own value, as for every file from before the settings.
+    static func outputBlockTarget(_ io: PresetDocument.IoBlock, current: PinIOConfig,
+                                  slots: Int) -> (on: Bool?, count: Int?, skipped: String?) {
+        let count = current.outputCount == nil ? nil : io.outputSlotCount.map { max(1, min($0, slots)) }
+        guard current.outputsOn == nil else { return (io.outputsEnabled, count, nil) }
+        return (nil, count, io.outputsEnabled == false ? "Main outputs off (this device can't switch them off)" : nil)
     }
 
     private static func documentSpdifPin(_ io: PresetDocument.IoBlock, index: Int) -> UInt8? {

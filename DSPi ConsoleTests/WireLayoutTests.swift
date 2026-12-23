@@ -1,12 +1,12 @@
 import XCTest
 @testable import DSPi_Console
 
-/// Every section of the parameter block (firmware bulk_params.h, V41) in one
+/// Every section of the parameter block (firmware bulk_params.h, V42) in one
 /// place: each must start where the one before it ends.
 final class WireLayoutTests: XCTestCase {
 
     func testSectionsFollowEachOther() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 41)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 42)
         let sections: [(String, Int, Int)] = [
             ("bypass", BULK_BYPASS_OFFSET, 4),
             ("loudness", BULK_LOUDNESS_OFFSET, 12),
@@ -27,7 +27,7 @@ final class WireLayoutTests: XCTestCase {
             ("links", BULK_LINKS_OFFSET, ChannelLinkTable.count * ChannelLink.size),
             ("tone", BULK_TONE_OFFSET, WIRE_TONE_PARAMS_SIZE),
             ("recall", BULK_PRESET_RECALL_OFFSET, 4),
-            ("wiring", BULK_WIRING_OFFSET, WIRING_RECORD_SIZE + 1),
+            ("wiring", BULK_WIRING_OFFSET, WIRING_RECORD_SIZE),
             ("input", BULK_INPUT_SOURCE_OFFSET, 4),
             ("master volume", BULK_MASTER_VOLUME_OFFSET, 16),
             ("user volume", BULK_USER_VOLUME_OFFSET, 16),
@@ -57,6 +57,7 @@ final class WireLayoutTests: XCTestCase {
             (BULK_I2S_CLOCK_MODE_OFFSET, 1), (BULK_I2S_CLOCK_PIN_MODE_OFFSET, 1), (BULK_I2S_BCK_PIN_SLAVE_OFFSET, 1),
             (BULK_ADAT_INPUT_PIN_OFFSET, 1), (BULK_ADAT_INPUT_ENABLED_OFFSET, 1), (BULK_ADAT_INPUT_CLOCK_MODE_OFFSET, 1),
             (BULK_SPDIF_RX_PIN4_OFFSET, 1), (BULK_OUTPUT_PINS_R_OFFSET, 4), (BULK_PWM_LEVELS_OFFSET, 4),
+            (BULK_OUTPUT_BLOCK_OFFSET, 1),
         ]
         var end = BULK_WIRING_OFFSET
         for (offset, size) in fields {

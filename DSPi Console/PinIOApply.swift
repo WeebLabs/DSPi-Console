@@ -30,6 +30,10 @@ struct PinIOConfig: Equatable {
     /// By slot: the PWM right pin, stored for every slot type.
     var outputPinsR: [UInt8]?
     var pwmLevels: [UInt8]?
+    /// The main outputs: slots 0..<count run and hold their pins while the switch
+    /// is on.  The switch is nil on a board without one.
+    var outputsOn: Bool?
+    var outputCount: Int?
     /// Index 0 the master or unified pair, 1 the slave pair.
     var bckPins: [UInt8]?
     var clockPinMode: UInt8?
@@ -62,6 +66,8 @@ enum PinIOOp: Equatable {
     case outputPin(Int, UInt8)
     case outputPinR(Int, UInt8)
     case pwmLevel(Int, UInt8)
+    case outputsEnable(Bool)
+    case outputCount(Int)
     case bckPin(role: Int, UInt8)
     case clockPinMode(UInt8)
     case clockMode(UInt8)
@@ -87,8 +93,8 @@ enum PinIOOp: Equatable {
 /// 0xFF when there was no answer.
 protocol PinIODevice: AnyObject {
     func perform(_ op: PinIOOp) -> UInt8
-    /// After an accepted SET the device applies on its main loop (an output
-    /// type, the input source, the I2S clock mode): wait (bounded) until it
+    /// After an accepted SET the device applies on its main loop (an output type,
+    /// switch or count, the input source, the I2S clock mode): wait (bounded) until it
     /// reads back.  The firmware compares later SETs with the live value, so
     /// the routine must not go on while the switch is still queued.
     func waitForApply(_ op: PinIOOp) -> Bool
@@ -146,6 +152,8 @@ final class PinIOApply {
         case .outputPin(let i, _): return "Output \(i + 1) GPIO"
         case .outputPinR(let i, _): return "Output \(i + 1) PWM right GPIO"
         case .pwmLevel(let i, _): return "Output \(i + 1) PWM level"
+        case .outputsEnable: return "Main outputs"
+        case .outputCount: return "Main output count"
         case .bckPin(let r, _): return r == 0 ? "I2S BCK pin" : "I2S slave BCK pin"
         case .clockPinMode: return "I2S clock pin mode"
         case .clockMode: return "I2S clock mode"
@@ -175,6 +183,13 @@ final class PinIOApply {
             case PIN_CONFIG_INVALID_PIN: return "its two pins are not one PWM slice"
             default: break
             }
+        }
+        switch (op, status) {
+        case (.outputsEnable, PIN_CONFIG_OUTPUT_ACTIVE), (.outputCount, PIN_CONFIG_OUTPUT_ACTIVE):
+            return "a PWM output needs an output latency of 3 ms or more at a rate PWM supports"
+        case (.outputsEnable, PIN_CONFIG_INVALID_PIN), (.outputCount, PIN_CONFIG_INVALID_PIN):
+            return "an output that would start has invalid pins"
+        default: break
         }
         if case .outputPinR = op, status == PIN_CONFIG_INVALID_PIN { return "not the PWM partner of the left pin" }
         switch status {
@@ -220,7 +235,7 @@ final class PinIOApply {
     /// SETs the device only queues; see `PinIODevice.waitForApply`.
     static func isDeferred(_ op: PinIOOp) -> Bool {
         switch op {
-        case .slotType, .inputSource, .clockMode: return true
+        case .slotType, .outputsEnable, .outputCount, .inputSource, .clockMode: return true
         default: return false
         }
     }
@@ -237,6 +252,10 @@ final class PinIOApply {
         case .bckPin(_, let p): return [p, p &+ 1]
         case .slotType(let s, OUTPUT_TYPE_PWM):
             return [cur.outputPins, cur.outputPinsR].compactMap { $0.flatMap { s < $0.count ? $0[s] : nil } }
+        case .outputsEnable(let on): return on ? startPins(0..<(cur.outputCount ?? slotCount), clock) : []
+        case .outputCount(let n):
+            let have = cur.outputCount ?? slotCount
+            return cur.outputsOn != false && n > have ? startPins(have..<n, clock) : []
         case .mckEnable: return cur.mckPin.map { [$0] } ?? []
         case .spdifEnable: return spdifPins(0..<(cur.spdifCount ?? 1))
         case .spdifCount(let n):
@@ -254,6 +273,18 @@ final class PinIOApply {
         }
     }
 
+    /// The pins slots in `range` take when they start, with the clock pair if they bring it up.
+    private func startPins(_ range: Range<Int>, _ clock: [UInt8]) -> [UInt8] {
+        guard let types = cur.slotTypes, let left = cur.outputPins else { return [] }
+        let slots = range.filter { $0 < types.count && $0 < left.count }
+        let pins = slots.flatMap { s -> [UInt8] in
+            guard types[s] == OUTPUT_TYPE_PWM, let right = cur.outputPinsR, s < right.count else { return [left[s]] }
+            return [left[s], right[s]]
+        }
+        let startsClocks = !anyI2SSlot && !i2sBlockOn && slots.contains { types[$0] == OUTPUT_TYPE_I2S }
+        return pins + (startsClocks ? clock : [])
+    }
+
     private func spdifPins(_ range: Range<Int>) -> [UInt8] {
         guard let pins = cur.spdifPins else { return [] }
         return range.filter { $0 < pins.count }.map { pins[$0] }
@@ -268,6 +299,8 @@ final class PinIOApply {
             if let r = cur.outputPinsR?[i], !pwmPinsPair(p, r) { cur.outputPinsR?[i] = p ^ 1 }
         case .outputPinR(let i, let p): cur.outputPinsR?[i] = p
         case .pwmLevel(let i, let l): cur.pwmLevels?[i] = l
+        case .outputsEnable(let on): cur.outputsOn = on
+        case .outputCount(let n): cur.outputCount = n
         case .bckPin(let r, let p): cur.bckPins?[r] = p
         case .clockPinMode(let m): cur.clockPinMode = m
         case .clockMode(let m): cur.clockMode = m
@@ -301,7 +334,12 @@ final class PinIOApply {
         return t[i]
     }
 
-    private var anyI2SSlot: Bool { cur.slotTypes?.contains(OUTPUT_TYPE_I2S) ?? false }
+    private var slotCount: Int { cur.slotTypes?.count ?? cur.outputPins?.count ?? 0 }
+    /// A slot not in use holds no pin and only stores what it is sent.
+    private func slotInUse(_ s: Int) -> Bool { cur.outputsOn != false && s < (cur.outputCount ?? slotCount) }
+    private var anyI2SSlot: Bool {
+        cur.slotTypes?.indices.contains { slotInUse($0) && cur.slotTypes![$0] == OUTPUT_TYPE_I2S } ?? false
+    }
     private var i2sBlockOn: Bool { cur.i2sEnabled == true }
 
     /// The clock pair the running clocks use (firmware `outputs_clock_pair`).
@@ -374,16 +412,20 @@ final class PinIOApply {
         if let n = change(tgt.i2sChannels, cur.i2sChannels), n < cur.i2sChannels! {
             send(.i2sChannels(n))
         }
+        // Outputs that end switched off or past a smaller count stop first, so
+        // their pins are free for the rest and their own changes are stores.
+        if cur.outputsOn == true, tgt.outputsOn == false { send(.outputsEnable(false)) }
+        if let n = change(tgt.outputCount, cur.outputCount), n < cur.outputCount! { send(.outputCount(n)) }
         // Slots that end as another type go through S/PDIF.
         if let types = cur.slotTypes {
-            for s in types.indices where types[s] != OUTPUT_TYPE_SPDIF && element(tgt.slotTypes, cur.slotTypes, s) != nil {
+            for s in types.indices where slotInUse(s) && types[s] != OUTPUT_TYPE_SPDIF && element(tgt.slotTypes, cur.slotTypes, s) != nil {
                 send(.slotType(s, OUTPUT_TYPE_SPDIF))
             }
         }
         // A PWM pair moves as S/PDIF and switches back at start, so no
         // half-moved pair is ever checked as a running unit.
         if let types = cur.slotTypes {
-            for s in types.indices where cur.slotTypes![s] == OUTPUT_TYPE_PWM && slotPinsMove(s) {
+            for s in types.indices where slotInUse(s) && cur.slotTypes![s] == OUTPUT_TYPE_PWM && slotPinsMove(s) {
                 if send(.slotType(s, OUTPUT_TYPE_SPDIF), quiet: true) { parkedSlots[s] = OUTPUT_TYPE_PWM }
                 else { problems.append("Output \(s + 1) could not be switched to S/PDIF to move its PWM pins") }
             }
@@ -392,7 +434,7 @@ final class PinIOApply {
         // (VC_ERR_STATE), so they are parked on S/PDIF until start.
         let pair = activeClockPair
         if anyI2SSlot, element(tgt.bckPins, cur.bckPins, pair) != nil, let types = cur.slotTypes {
-            for s in types.indices where types[s] == OUTPUT_TYPE_I2S {
+            for s in types.indices where slotInUse(s) && types[s] == OUTPUT_TYPE_I2S {
                 if send(.slotType(s, OUTPUT_TYPE_SPDIF), quiet: true) { parkedSlots[s] = OUTPUT_TYPE_I2S }
                 else { problems.append("Output \(s + 1) type could not be switched to S/PDIF to move the clock pins") }
             }
@@ -407,6 +449,13 @@ final class PinIOApply {
     }
 
     private func store() {
+        // The type first: a slot stored as PWM has its pin checked as a pair.
+        if let types = cur.slotTypes {
+            for s in types.indices where !slotInUse(s) {
+                if let t = element(tgt.slotTypes, cur.slotTypes, s) { send(.slotType(s, t)) }
+                if let p = element(tgt.outputPins, cur.outputPins, s) { send(.outputPin(s, p)) }
+            }
+        }
         for role in 0..<2 where !bckInUse(role) {
             if let p = element(tgt.bckPins, cur.bckPins, role) { send(.bckPin(role: role, p)) }
         }
@@ -460,7 +509,7 @@ final class PinIOApply {
 
     private func pendingMoves() -> [Mover] {
         var all: [Mover] = []
-        all += (0..<(cur.outputPins?.count ?? 0)).map { .output($0) }
+        all += (0..<(cur.outputPins?.count ?? 0)).filter { slotInUse($0) }.map { .output($0) }
         if let pins = cur.spdifPins { all += pins.indices.filter { spdifInUse($0) }.map { .spdif($0) } }
         if let pins = cur.i2sRxPins { all += pins.indices.filter { i2sPairInUse($0) }.map { .i2sRx($0) } }
         all += (0..<2).filter { bckInUse($0) }.map { .bck($0) }
@@ -614,6 +663,10 @@ final class PinIOApply {
                 send(.pwmLevel(s, levels[s]))
             }
         }
+        // The slots that start do so as one unit, with their settings stored above.
+        // While the switch is off the count is a plain store, so it goes first.
+        if let n = change(tgt.outputCount, cur.outputCount) { send(.outputCount(n)) }
+        if tgt.outputsOn == true, cur.outputsOn == false { send(.outputsEnable(true)) }
         if let n = change(tgt.i2sChannels, cur.i2sChannels), n > cur.i2sChannels! { send(.i2sChannels(n)) }
         if let r = change(tgt.i2sRate, cur.i2sRate) { send(.i2sRate(r)) }
         if let m = change(tgt.mckMultiplier, cur.mckMultiplier) { send(.mckMultiplier(m)) }

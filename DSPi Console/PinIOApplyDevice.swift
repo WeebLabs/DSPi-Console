@@ -19,6 +19,8 @@ final class ViewModelPinIODevice: PinIODevice {
         case .pwmLevel(let i, let l):
             vm.setPwmLevel(slot: i, level: l)
             return PIN_CONFIG_SUCCESS
+        case .outputsEnable(let on): return vm.setOutputsEnabled(on)
+        case .outputCount(let n): return vm.setOutputSlotCount(n)
         case .bckPin(let r, let p): return vm.setI2SBckPin(p, role: UInt8(r))
         case .clockPinMode(let m): return vm.setI2SClockPinMode(m)
         case .clockMode(let m): return vm.setI2SClockModeAndWait(m)
@@ -44,6 +46,8 @@ final class ViewModelPinIODevice: PinIODevice {
     func waitForApply(_ op: PinIOOp) -> Bool {
         let read: (VendorCommand, UInt16, UInt8)
         switch op {
+        case .outputsEnable(let on): return vm.awaitOutputBlock(on: on)
+        case .outputCount(let n): return vm.awaitOutputBlock(count: n)
         case .slotType(let slot, let type): read = (VC.OUTPUT.TYPE, UInt16(slot), type)
         case .inputSource(let src): read = (VC.INPUT.SOURCE, 0, UInt8(src))
         case .clockMode(let mode): read = (VC.CLOCK.I2S_CLOCK_MODE, 0, mode == I2S_CLOCK_MODE_SLAVE ? 1 : 0)
@@ -96,6 +100,10 @@ extension DSPViewModel {
         c.outputPins = Array(outputPins.prefix(slots))
         c.outputPinsR = Array(outputPinsR.prefix(slots))
         c.pwmLevels = Array(pwmLevels.prefix(slots))
+        if !platformName.hasPrefix("STM32") {
+            c.outputCount = eventualOutputBlock.count
+            if hasOutputSwitch { c.outputsOn = eventualOutputBlock.on }
+        }
         if !platformName.hasPrefix("STM32") {
             c.bckPins = [i2sBckPin, i2sBckPinSlave]
             c.mckEnabled = mckEnabled

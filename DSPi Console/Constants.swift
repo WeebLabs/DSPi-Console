@@ -602,8 +602,8 @@ let PIN_CONFIG_WIRED_ONLY: UInt8     = 0xFE
 // RP2350 on both platforms; RP2040 zero-pads the entries it lacks.  Only this
 // exact version is accepted.  Layout: firmware bulk_params.h.
 /// V41 groups the image by owner: the sound sections a preset holds, then what
-/// the active preset recalls, then the device's own settings.
-let WIRE_FORMAT_VERSION: Int            = 41
+/// the active preset recalls, then the device's own settings.  V42 adds the output block byte.
+let WIRE_FORMAT_VERSION: Int            = 42
 let BULK_PARAMS_SIZE: UInt16            = 5692
 
 /// Wire array dimensions (RP2350 counts; the header carries the live ones).
@@ -656,7 +656,7 @@ let BULK_PRESET_RECALL_OFFSET: Int      = 5472
 // --- V41: the device's own settings ---
 /// The stored WiringRecord, byte for byte.  A pin of 0 means unset.
 let BULK_WIRING_OFFSET: Int                 = 5476
-let WIRING_RECORD_SIZE: Int                 = 43
+let WIRING_RECORD_SIZE: Int                 = 44
 let BULK_OUTPUT_PINS_OFFSET: Int            = BULK_WIRING_OFFSET          // [8]
 let BULK_OUTPUT_TYPES_OFFSET: Int           = BULK_WIRING_OFFSET + 8      // [4]
 let BULK_I2S_BCK_PIN_OFFSET: Int            = BULK_WIRING_OFFSET + 12
@@ -683,6 +683,8 @@ let BULK_ADAT_INPUT_CLOCK_MODE_OFFSET: Int  = BULK_WIRING_OFFSET + 33     // 0 m
 let BULK_SPDIF_RX_PIN4_OFFSET: Int          = BULK_WIRING_OFFSET + 34
 let BULK_OUTPUT_PINS_R_OFFSET: Int          = BULK_WIRING_OFFSET + 35     // [4], PWM right
 let BULK_PWM_LEVELS_OFFSET: Int             = BULK_WIRING_OFFSET + 39     // [4]
+/// The main output count and switch in one byte (OutputBlock).
+let BULK_OUTPUT_BLOCK_OFFSET: Int           = BULK_WIRING_OFFSET + 43
 let BULK_INPUT_SOURCE_OFFSET: Int       = 5520
 let BULK_MASTER_VOLUME_OFFSET: Int      = 5524
 let BULK_USER_VOLUME_OFFSET: Int        = 5540  // user_volume_db, user_mute

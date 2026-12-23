@@ -128,7 +128,7 @@ struct OutputLatencyOption: Equatable, Identifiable {
     var effectiveUs: UInt16
 
     var streamOnly: Bool { flags & OUTPUT_LATENCY_FLAG_STREAM_ONLY != 0 }
-    /// Refused by the device while any output slot is PWM.
+    /// Refused by the device while any output slot in use is PWM.
     var notPWM: Bool { flags & OUTPUT_LATENCY_FLAG_NOT_PWM != 0 }
     /// False when the active source runs this option as a different one.
     var available: Bool { flags & OUTPUT_LATENCY_WIRE_AVAILABLE != 0 }
@@ -1411,6 +1411,9 @@ class DSPViewModel: ObservableObject {
     @Published var outputPins: [UInt8] = OUTPUT_PIN_DEFAULTS
     @Published var outputPinsR: [UInt8] = OUTPUT_PIN_R_DEFAULTS
     @Published var pwmLevels: [UInt8] = Array(repeating: PWM_LEVEL_DEFAULT, count: WIRE_MAX_PIN_OUTPUTS)
+    /// Which slots run now, and an accepted change the device has yet to make.
+    @Published var outputBlock = OutputBlock(on: true, count: WIRE_MAX_PIN_OUTPUTS)
+    @Published var pendingOutputBlock: OutputBlock?
 
     // Volume Leveller state (firmware factory defaults, overwritten on connect)
     @Published var levellerEnabled: Bool = false
@@ -2300,9 +2303,11 @@ class DSPViewModel: ObservableObject {
     var numChannels: Int { chOut1 + numOutputChannels }   // 6 (RP2040) / 16 (RP2350)
     var numOutputChannels: Int { numOutputSlots * 2 }
     var numOutputSlots: Int { platformName == "RP2040" ? 2 : 4 }
-    var anySlotIsI2S: Bool { outputSlotTypes.prefix(numOutputSlots).contains(OUTPUT_TYPE_I2S) }
+    /// The types of the slots in use; one that is not runs nothing and bars nothing.
+    private var typesInUse: [UInt8] { (0..<numOutputSlots).filter(outputSlotInUse).map { outputSlotTypes[$0] } }
+    var anySlotIsI2S: Bool { typesInUse.contains(OUTPUT_TYPE_I2S) }
     /// The firmware refuses NOT_PWM latency options while this holds.
-    var anySlotIsPWM: Bool { outputSlotTypes.prefix(numOutputSlots).contains(OUTPUT_TYPE_PWM) }
+    var anySlotIsPWM: Bool { typesInUse.contains(OUTPUT_TYPE_PWM) }
     private(set) var isOverviewMode: Bool = true
     @Published var activeEqChannel: Int? = nil {
         // Opening a channel page starts its spectrum on its own channel.

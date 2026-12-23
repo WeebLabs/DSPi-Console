@@ -372,10 +372,10 @@ struct GlobalSettingsTab: View {
         }
         text += " Values less than 2ms have no effect upon USB Audio."
         if vm.anySlotIsPWM {
-            text += " Values below 3 ms are unavailable while any output slot is set to PWM."
+            text += " Values below 3 ms are unavailable while an output in use is set to PWM."
             // A stored request from before the switch (a preset or boot) runs as the first allowed option.
             if let option = vm.outputLatencyOptions.first(where: { $0.id == latencyId }), option.notPWM {
-                text += " The selected value is kept but runs as \(formatLatencyMs(vm.outputLatencyStatus.effectiveUs)) until no slot is PWM."
+                text += " The selected value is kept but runs as \(formatLatencyMs(vm.outputLatencyStatus.effectiveUs)) until no output in use is PWM."
             }
         }
         if vm.bitstreamStatus.isDecoding {

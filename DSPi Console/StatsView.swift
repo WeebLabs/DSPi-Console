@@ -597,7 +597,8 @@ class StatsViewModel: ObservableObject {
 
         DispatchQueue.main.async {
             self.bufferStats = packet
-            self.bufferHistory.append(packet)
+            let main = AppState.shared.viewModel
+            self.bufferHistory.append(packet, stopped: Set((0..<BufferFillHistory.seriesCount).filter { main.outputSlotStopped($0) }))
         }
     }
 
@@ -1251,7 +1252,7 @@ struct StatsView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(0..<Int(vm.bufferStats.numSpdif), id: \.self) { i in
                         BufferFillRow(
-                            title: "Out \(i * 2 + 1)/\(i * 2 + 2) (\(Self.slotTypeLabel(AppState.shared.viewModel.outputSlotTypes[i])))",
+                            title: Self.slotTitle(i),
                             fillPct: vm.bufferStats.spdif[i].preciseFillPct,
                             minPct: vm.bufferStats.spdif[i].consumerMinFillPct,
                             maxPct: vm.bufferStats.spdif[i].consumerMaxFillPct,
@@ -1261,12 +1262,20 @@ struct StatsView: View {
                             color: ChannelPalette.output(i * 2),
                             history: vm.bufferHistory,
                             series: i,
-                            lineColor: Self.historyColors[i]
+                            lineColor: Self.historyColors[i],
+                            stopped: AppState.shared.viewModel.outputSlotStopped(i)
                         )
                     }
                 }
             }
         }
+    }
+
+    /// The first slot keeps running with no pin while the main outputs are off.
+    private static func slotTitle(_ slot: Int) -> String {
+        let vm = AppState.shared.viewModel
+        let type = slot == 0 && !vm.outputBlock.on ? "no pin" : slotTypeLabel(vm.outputSlotTypes[slot])
+        return "Out \(slot * 2 + 1)/\(slot * 2 + 2) (\(type))"
     }
 
     private static func slotTypeLabel(_ type: UInt8) -> String {
@@ -1337,6 +1346,8 @@ struct BufferFillRow: View {
     var history: BufferFillHistory? = nil
     var series: Int = 0
     var lineColor: NSColor = .controlAccentColor
+    /// An output slot that is not in use: it has no fill to show.
+    var stopped = false
 
     /// One small graph per buffer: the name, watermarks and current value sit
     /// in its top strip, and the trace scrolls over a band spanning the min and
@@ -1346,7 +1357,7 @@ struct BufferFillRow: View {
             RoundedRectangle(cornerRadius: 5)
                 .fill(Color.secondary.opacity(0.07))
 
-            if let history {
+            if let history, !stopped {
                 BufferFillSparkline(
                     history: history,
                     series: series,
@@ -1369,22 +1380,28 @@ struct BufferFillRow: View {
 
                 Spacer()
 
-                Text("\(minPct)–\(maxPct)%")
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .help("Lowest and highest fill since the watermarks were reset")
+                if stopped {
+                    Text("Not in use")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("\(minPct)–\(maxPct)%")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .help("Lowest and highest fill since the watermarks were reset")
 
-                Text("\(Int(fillPct.rounded()))%")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(thresholds.color(for: min(100, max(0, fillPct))))
-                    .frame(width: 36, alignment: .trailing)
+                    Text("\(Int(fillPct.rounded()))%")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(thresholds.color(for: min(100, max(0, fillPct))))
+                        .frame(width: 36, alignment: .trailing)
+                }
             }
             .padding(.horizontal, 6)
             .padding(.top, 3)
         }
-        .frame(height: 48)
+        .frame(height: stopped ? 20 : 48)
         .clipShape(RoundedRectangle(cornerRadius: 5))
-        .help("\(title) fill level over the last 15 seconds")
+        .help(stopped ? "\(title) is not running, so it has no fill level" : "\(title) fill level over the last 15 seconds")
     }
 }
 
@@ -1513,12 +1530,13 @@ final class BufferFillHistory {
     /// Sends the number of each new sample, on the main thread.
     let appended = PassthroughSubject<Int, Never>()
 
-    func append(_ packet: BufferStatsPacket) {
+    /// `stopped` slots leave a gap: their fill reads 0, which would look like an underrun.
+    func append(_ packet: BufferStatsPacket, stopped: Set<Int> = []) {
         let slot = total % Self.capacity
         let spdifCount = min(Int(packet.numSpdif), 4)
         for i in 0..<4 {
             // Older firmware's ring can exceed its 768-frame scale; pin the trace to the graph top.
-            rings[i][slot] = i < spdifCount ? Float(min(100, packet.spdif[i].preciseFillPct)) : Self.absent
+            rings[i][slot] = i < spdifCount && !stopped.contains(i) ? Float(min(100, packet.spdif[i].preciseFillPct)) : Self.absent
         }
         total += 1
         appended.send(total - 1)

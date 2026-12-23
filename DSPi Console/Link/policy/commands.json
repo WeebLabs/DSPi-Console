@@ -73,6 +73,8 @@
     {"id": 1043, "name": "OUTPUT.PIN_R", "classes": {"get": "read", "set": "config"}, "note": "PWM right pin; no 1.1.6 opcode, classed like OUTPUT.PIN"},
     {"id": 1044, "name": "OUTPUT.PWM_PIN_AVAIL", "classes": {"get": "read"}, "note": "pin availability query (firmware pin_availability_query_spec.md section 8), a pure read"},
     {"id": 1045, "name": "OUTPUT.PWM_LEVEL", "classes": {"get": "read", "set": "config"}, "note": "PWM quality level; no 1.1.6 opcode; classed config like OUTPUT.TYPE beside it, though the firmware swaps the level live under a fade"},
+    {"id": 1046, "name": "OUTPUT.SLOT_COUNT", "classes": {"get": "read", "set": "config"}, "note": "no 1.1.6 opcode"},
+    {"id": 1047, "name": "OUTPUT.ENABLE", "classes": {"get": "read", "set": "config"}, "note": "no 1.1.6 opcode; RP2350 only"},
     {"id": 1056, "name": "OUTPUT.LATENCY", "classes": {"get": "read", "set": "config"}, "note": "replaces 0x03 OUTPUT_LATENCY; a device-global flash write followed by a muted output restart"},
     {"id": 1057, "name": "OUTPUT.LATENCY_STATUS", "classes": {"get": "read"}},
     {"id": 1058, "name": "OUTPUT.LATENCY_OPTIONS", "classes": {"get": "read"}},

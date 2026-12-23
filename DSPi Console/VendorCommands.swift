@@ -93,7 +93,7 @@ enum VC {
         static let RESET_SOUND = VendorCommand(0x0230)
         /// Erase and restart: u8 what (1 presets, 2 device settings, 4 wireless settings), u32 0x45524153 to confirm. SET.
         static let ERASE = VendorCommand(0x0231)
-        /// WireBulkParams V41; a SET must be the whole struct and applies the device sections only with header flag bit 0. GET and SET.
+        /// WireBulkParams V42; a SET must be the whole struct and applies the device sections only with header flag bit 0. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
         /// WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order. GET and SET.
         static let ALL_PARAMS_CHUNK = VendorCommand(0x0241)
@@ -154,10 +154,10 @@ enum VC {
         static let DECODE_CONFIG = VendorCommand(0x0360)
     }
 
-    /// Output type, pins and PWM level, output latency, ADAT TX, DAC hardware mute.
+    /// Output type, pins and PWM level, slots in use, output latency, ADAT TX, DAC hardware mute.
     enum OUTPUT {
         static let page: UInt8 = 0x04
-        /// Type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM. GET and SET.
+        /// Chosen type of one output slot, 0 S/PDIF, 1 I2S or 2 PWM; a slot not in use only stores it. GET and SET.
         static let TYPE = VendorCommand(0x0410)
         /// GPIO of one pin output (PWM: left); 0xFF restores its default; the right pin follows if the pair breaks. GET and SET.
         static let PIN = VendorCommand(0x0411)
@@ -169,6 +169,10 @@ enum VC {
         static let PWM_PIN_AVAIL = VendorCommand(0x0414)
         /// PWM quality level of one slot, 0 Low, 1 Medium, 2 High; stored for every type. GET and SET.
         static let PWM_LEVEL = VendorCommand(0x0415)
+        /// How many output slots are in use, from slot 0 up; the others stop and free their pins but keep their settings. GET and SET.
+        static let SLOT_COUNT = VendorCommand(0x0416)
+        /// Main output switch; off frees every main output pin and keeps the settings. GET and SET, PICO_RP2350 builds only.
+        static let ENABLE = VendorCommand(0x0417)
         /// Requested output latency option ID; NOT_PWM options are refused while a slot is PWM. GET and SET.
         static let LATENCY = VendorCommand(0x0420)
         /// Requested and effective latency, ring target, batch, pending flag, option count. GET.
@@ -784,7 +788,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x01, name: "SYS", revision: 3),
         VendorPageInfo(number: 0x02, name: "STORE", revision: 3),
         VendorPageInfo(number: 0x03, name: "INPUT", revision: 3),
-        VendorPageInfo(number: 0x04, name: "OUTPUT", revision: 1),
+        VendorPageInfo(number: 0x04, name: "OUTPUT", revision: 2),
         VendorPageInfo(number: 0x05, name: "ROUTE", revision: 2),
         VendorPageInfo(number: 0x06, name: "FILTER", revision: 1),
         VendorPageInfo(number: 0x07, name: "DYN", revision: 4),
@@ -1076,6 +1080,14 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: true, address: .slot,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
                           flags: [.deferred, .restart], build: nil),
+        VendorCommandInfo(command: VC.OUTPUT.SLOT_COUNT, pageName: "OUTPUT", name: "SLOT_COUNT",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [.deferred, .restart], build: nil),
+        VendorCommandInfo(command: VC.OUTPUT.ENABLE, pageName: "OUTPUT", name: "ENABLE",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [.deferred, .restart], build: "PICO_RP2350"),
         VendorCommandInfo(command: VC.OUTPUT.LATENCY, pageName: "OUTPUT", name: "LATENCY",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,

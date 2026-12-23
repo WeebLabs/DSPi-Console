@@ -3553,6 +3553,8 @@ extension DSPViewModel {
             pinsR[i] = data[BULK_OUTPUT_PINS_R_OFFSET + i]
             pwmLevels[i] = min(data[BULK_PWM_LEVELS_OFFSET + i], PWM_LEVEL_HIGH)
         }
+        let outputBlock = OutputBlock(raw: data[BULK_OUTPUT_BLOCK_OFFSET], slots: max(1, numPins),
+                                      hasSwitch: platform == "RP2350")
 
         // --- EQ bands (eq[16][12]) ---
         // WireBandParams layout: type(1) bypass(1) reserved(2) freq(4) q(4) gain_db(4)
@@ -3849,6 +3851,8 @@ extension DSPViewModel {
             self.pwmLevels = pwmLevels
 
             self.outputSlotTypes = slotTypes
+            self.outputBlock = outputBlock
+            if self.pendingOutputBlock == outputBlock { self.pendingOutputBlock = nil }
             self.i2sBckPin = bckPin
             self.mckPin = mckPinVal
             self.mckEnabled = mckEn
@@ -4553,6 +4557,12 @@ extension DSPViewModel {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.fetchAdatInputStatus()
             }
+            return
+        }
+
+        // Wiring: the main output count and switch.
+        if off == BULK_OUTPUT_BLOCK_OFFSET && sz == 1, let raw = payload.first {
+            applyNotifiedOutputBlock(raw)
             return
         }
 

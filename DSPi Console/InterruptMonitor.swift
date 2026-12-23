@@ -625,6 +625,9 @@ private enum ParamOffsetDecoder {
         case BULK_ADAT_INPUT_PIN_OFFSET:       return ("wiring.adat_input_pin", pin(ADAT_INPUT_PIN_UNSET))
         case BULK_ADAT_INPUT_ENABLED_OFFSET:   return ("wiring.adat_input_enabled", fmtBool(payload))
         case BULK_ADAT_INPUT_CLOCK_MODE_OFFSET: return ("wiring.adat_input_clock_mode", clock)
+        case BULK_OUTPUT_BLOCK_OFFSET:
+            let b = OutputBlock(raw: v, slots: WIRE_MAX_PIN_OUTPUTS, hasSwitch: true)
+            return ("wiring.output_block", "outputs \(b.on ? "on" : "off") x\(b.count)")
         default:                               return ("wiring.spdif_rx_pin4", pin())
         }
     }

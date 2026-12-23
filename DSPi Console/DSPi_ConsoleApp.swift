@@ -846,7 +846,7 @@ struct PinOverviewTab: View {
                     } header: {
                         Text("Stored, Not in Use")
                     } footer: {
-                        Text("Pins kept for functions that are switched off. They hold nothing until the function is switched on.")
+                        Text("Pins kept for functions that are switched off and outputs that are not in use. They hold nothing until then.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
@@ -7163,9 +7163,15 @@ struct HardwareSettingsTab: View {
     /// Tests pass a section on fake radio models; nil shows the app's own on radio builds.
     private var bluetoothOverride: BluetoothInputSection?
 
-    init(section: Page = .outputs, bluetoothOverride: BluetoothInputSection? = nil) {
+    /// `failure` and `unusedShown` start the page with that message in its status
+    /// row and its unused connectors unfolded, for tests.
+    init(section: Page = .outputs, bluetoothOverride: BluetoothInputSection? = nil, failure: String? = nil,
+         unusedShown: Bool = false) {
         self.section = section
         self.bluetoothOverride = bluetoothOverride
+        _statusMessage = State(initialValue: failure)
+        _statusIsError = State(initialValue: failure != nil)
+        _unusedShown = State(initialValue: unusedShown)
     }
 
     private var bluetoothSection: BluetoothInputSection? {
@@ -7185,6 +7191,7 @@ struct HardwareSettingsTab: View {
     @ObservedObject private var telemetry = AppState.shared.viewModel.telemetry
     @State private var statusMessage: String?
     @State private var statusIsError = false
+    @State private var unusedShown = false
 
     /// Inline success/error feedback for pin changes, shown on whichever
     /// hardware page is active.
@@ -7205,10 +7212,7 @@ struct HardwareSettingsTab: View {
     private struct PinOutput: Identifiable {
         let id: Int       // output slot
         let name: String
-        let detail: String
-        let icon: String
         let defaultPin: UInt8
-        let color: Color
     }
 
     private var mck256UnsupportedAtCurrentRate: Bool {
@@ -7224,17 +7228,11 @@ struct HardwareSettingsTab: View {
 
     private var visiblePinOutputs: [PinOutput] {
         let numSlots = vm.numOutputSlots
-        let matrixOutputs = MatrixOutput.visible(for: vm.platformName, slotTypes: vm.outputSlotTypes)
         return (0..<numSlots).map { slot -> PinOutput in
-            let type = vm.outputSlotTypes[slot]
-            let color = matrixOutputs[slot * 2 + 1].color // R channel color
             return PinOutput(
                 id: slot,
                 name: "Output \(slot + 1)",
-                detail: type == OUTPUT_TYPE_PWM ? "PWM" : type == OUTPUT_TYPE_I2S ? "I2S" : "S/PDIF",
-                icon: type == OUTPUT_TYPE_PWM ? "waveform" : type == OUTPUT_TYPE_I2S ? "headphones" : "wave.3.right",
-                defaultPin: OUTPUT_PIN_DEFAULTS[slot],
-                color: color
+                defaultPin: OUTPUT_PIN_DEFAULTS[slot]
             )
         }
     }
@@ -7334,29 +7332,120 @@ struct HardwareSettingsTab: View {
         }
     }
 
-    /// Data-pin picker row for I2S RX stereo `pair` (input channels 2p+1, 2p+2).
-    /// An inactive pair's pin is parked: it reserves nothing until a raise.
-    @ViewBuilder
-    private func i2sDataPinRow(pair: Int) -> some View {
+    // MARK: Rows the I2S input and the main outputs share
+
+    /// Why something that is off could not start, under the control it concerns.
+    private func warningLabel(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.caption2)
+            .foregroundColor(.orange)
+    }
+
+    /// The spinner sits by the title, where its coming and going moves nothing.
+    private func blockTitle(_ title: String, busy: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.body)
+            if busy { ProgressView().controlSize(.mini) }
+        }
+    }
+
+    /// The switch of a block of connectors, with what it reserves.  `busy` shows
+    /// that the device has accepted a change and is still making it.
+    private func blockToggle<Notes: View>(_ title: String, caption: String, isOn: Binding<Bool>, busy: Bool = false,
+                                          @ViewBuilder notes: () -> Notes) -> some View {
+        Toggle(isOn: isOn) {
+            HStack {
+                Image(systemName: "power")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    blockTitle(title, busy: busy)
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    notes()
+                }
+            }
+        }
+        .toggleStyle(.switch)
+        .padding(.vertical, 4)
+    }
+
+    /// How many of a block's connectors are in use: a segmented choice, or plain
+    /// text on a board that offers only one.
+    private func blockCountRow<Notes: View>(_ title: String, detail: String, options: [Int], selection: Binding<Int>,
+                                            busy: Bool = false, @ViewBuilder notes: () -> Notes) -> some View {
+        HStack {
+            Image(systemName: "rectangle.split.3x1")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                blockTitle(title, busy: busy)
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                notes()
+            }
+            Spacer()
+            if options.count <= 1 {
+                Text("\(options.first ?? 0)")
+                    .font(.body.monospacedDigit())
+                    .foregroundColor(.secondary)
+            } else {
+                Picker("", selection: selection) {
+                    ForEach(options, id: \.self) { Text("\($0)").tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+            }
+        }
+    }
+
+    /// One connector of a block: its name, what it carries, and its controls.
+    private func connectorRow<Controls: View>(_ title: String, detail: String, warning: String?,
+                                              @ViewBuilder controls: () -> Controls) -> some View {
         HStack {
             Image(systemName: "cable.connector")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Serial Data \(pair + 1)")
+                Text(title)
                     .font(.body)
-                Text("GPIO data pin for input channels \(pair * 2 + 1)-\(pair * 2 + 2)")
+                Text(detail)
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                if pair < vm.i2sActivePairs, vm.i2sRxPins.indices.contains(pair),
-                   let warning = startWarning(.i2sRx(pair), function: .i2sRx, index: pair, pin: vm.i2sRxPins[pair]) {
-                    Label(warning, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption2)
-                        .foregroundColor(.orange)
-                }
+                if let warning { warningLabel(warning) }
             }
             Spacer()
+            controls()
+        }
+    }
+
+    /// The connectors past the count, folded away but still editable, so a raise
+    /// refused for a pin clash can be fixed before retrying.
+    private func unusedGroup<Rows: View>(_ title: String, @ViewBuilder rows: @escaping () -> Rows) -> some View {
+        DisclosureGroup(isExpanded: $unusedShown) {
+            rows()
+        } label: {
+            Text(title)
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+    }
+
+    /// Data-pin picker row for I2S RX stereo `pair` (input channels 2p+1, 2p+2).
+    /// An inactive pair's pin is parked: it reserves nothing until a raise.
+    @ViewBuilder
+    private func i2sDataPinRow(pair: Int) -> some View {
+        let warning = pair < vm.i2sActivePairs && vm.i2sRxPins.indices.contains(pair)
+            ? startWarning(.i2sRx(pair), function: .i2sRx, index: pair, pin: vm.i2sRxPins[pair]) : nil
+        connectorRow("Serial Data \(pair + 1)", detail: "GPIO data pin for input channels \(pair * 2 + 1)-\(pair * 2 + 2)",
+                     warning: warning) {
             pinMenu(.i2sRx(pair), function: .i2sRx, index: pair,
                     current: vm.i2sRxPins.indices.contains(pair) ? vm.i2sRxPins[pair] : nil) { newPin in
                 SettingsHistory.shared.willEditWiring()
@@ -7445,7 +7534,7 @@ struct HardwareSettingsTab: View {
                     statusIsError = true
                     vm.fetchI2SClockPinMode()
                 case PIN_CONFIG_OUTPUT_ACTIVE:
-                    statusMessage = "Switch I2S output slots to S/PDIF before changing clock pins"
+                    statusMessage = "Switch the I2S outputs to S/PDIF or take them out of use before changing clock pins"
                     statusIsError = true
                     vm.fetchI2SClockPinMode()
                 default:
@@ -7580,6 +7669,7 @@ struct HardwareSettingsTab: View {
         movePins([outputIndex: pin]) { routine in
             if routine.problems.isEmpty {
                 statusMessage = routine.notes.first ?? "\(outputName) reassigned to GPIO \(pin)"
+                    + (vm.outputSlotInUse(outputIndex) ? "" : storedPinNote(pin, .output, outputIndex))
                 statusIsError = false
             } else {
                 statusMessage = routine.problems.joined(separator: ". ")
@@ -7657,6 +7747,7 @@ struct HardwareSettingsTab: View {
                         vm.fetchOutputPinR(slot: slot)
                         vm.fetchPwmLevel(slot: slot)
                     }
+                    vm.fetchOutputBlock()
                     vm.fetchI2SBckPin()
                     vm.fetchI2SClockPinMode()
                     vm.fetchMckEnable()
@@ -7716,7 +7807,7 @@ struct HardwareSettingsTab: View {
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         if let reason = vm.pinStateReason(vm.pinMap.snapshot.avail[.bck(0)],
-                                                          whenBlocked: "The I2S outputs run on these pins. Switch them to S/PDIF to move the pair.") {
+                                                          whenBlocked: "The I2S outputs run on these pins. Switch them to S/PDIF or take them out of use to move the pair.") {
                             Text(reason)
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
@@ -7734,7 +7825,7 @@ struct HardwareSettingsTab: View {
                                         + storedPinNote(newPin, .i2sClock, 0)
                                     statusIsError = false
                                 case PIN_CONFIG_OUTPUT_ACTIVE:
-                                    statusMessage = "Switch the I2S outputs to S/PDIF before moving their clock pins"
+                                    statusMessage = "Switch the I2S outputs to S/PDIF or take them out of use before moving their clock pins"
                                     statusIsError = true
                                 case PIN_CONFIG_PIN_IN_USE:
                                     let who = [newPin, newPin &+ 1].compactMap { p in owner(p, .i2sClock, 0).map { "GPIO \(p) is held by \($0)" } }
@@ -8099,26 +8190,9 @@ struct HardwareSettingsTab: View {
                     // Block switch.  On reserves the clock pair and the counted
                     // data pins whether or not I2S is selected; the clocks start
                     // only on selection.  Refused while I2S is the source.
-                    Toggle(isOn: Binding(
-                        get: { vm.i2sInputEnabled },
-                        set: { setI2SBlockEnabled($0) }
-                    )) {
-                        HStack {
-                            Image(systemName: "power")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .frame(width: 16)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Enable I2S Input")
-                                    .font(.body)
-                                Text("While on, the bit clock pair and the data pins below are reserved for the I2S input, so it can be selected without a pin clash. The clocks start only when I2S is the input source.")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .padding(.vertical, 4)
+                    blockToggle("Enable I2S Input",
+                                caption: "While on, the bit clock pair and the data pins below are reserved for the I2S input, so it can be selected without a pin clash. The clocks start only when I2S is the input source.",
+                                isOn: Binding(get: { vm.i2sInputEnabled }, set: { setI2SBlockEnabled($0) })) {}
 
                     // Clock mode — MASTER (DSPi drives BCK/LRCLK, app picks the
                     // rate) or SLAVE (an external master drives the clocks and the
@@ -8213,37 +8287,10 @@ struct HardwareSettingsTab: View {
 
                     // Channel count — 1..4 stereo pairs.  Multichannel (>2) is
                     // RP2350-only; on a stereo-only part this shows a static "2".
-                    HStack {
-                        Image(systemName: "rectangle.split.3x1")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .frame(width: 16)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Channels")
-                                .font(.body)
-                            Text("\(vm.i2sActivePairs) stereo pair\(vm.i2sActivePairs == 1 ? "" : "s") of 24-bit audio, sample-aligned")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
-                        if vm.i2sMaxInputChannels <= 2 {
-                            Text("2")
-                                .font(.body.monospacedDigit())
-                                .foregroundColor(.secondary)
-                        } else {
-                            Picker("", selection: Binding(
-                                get: { vm.i2sInputChannels },
-                                set: { setI2SChannelCount($0) }
-                            )) {
-                                ForEach(Array(stride(from: 2, through: vm.i2sMaxInputChannels, by: 2)), id: \.self) { count in
-                                    Text("\(count)").tag(count)
-                                }
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .fixedSize()
-                        }
-                    }
+                    blockCountRow("Channels",
+                                  detail: "\(vm.i2sActivePairs) stereo pair\(vm.i2sActivePairs == 1 ? "" : "s") of 24-bit audio, sample-aligned",
+                                  options: Array(stride(from: 2, through: max(2, vm.i2sMaxInputChannels), by: 2)),
+                                  selection: Binding(get: { vm.i2sInputChannels }, set: { setI2SChannelCount($0) })) {}
 
                     // One data-pin picker per active stereo pair.  The parked pins
                     // of inactive pairs are editable too, so a channel-count raise
@@ -8252,14 +8299,10 @@ struct HardwareSettingsTab: View {
                         i2sDataPinRow(pair: pair)
                     }
                     if vm.i2sMaxPairs > vm.i2sActivePairs {
-                        DisclosureGroup {
+                        unusedGroup("Unused pairs") {
                             ForEach(Array(vm.i2sActivePairs..<vm.i2sMaxPairs), id: \.self) { pair in
                                 i2sDataPinRow(pair: pair)
                             }
-                        } label: {
-                            Text("Unused pairs")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
                         }
                     }
                 } header: {
@@ -8515,20 +8558,7 @@ struct HardwareSettingsTab: View {
 
     private var outputsView: some View {
         Form {
-            Section {
-                ForEach(visiblePinOutputs) { output in
-                    outputRow(output)
-                }
-            } header: {
-                Label("Slots", systemImage: "square.grid.2x2")
-            } footer: {
-                if !isSTM32 && vm.anySlotIsPWM {
-                    Text("A PWM output uses two GPIO pins that sit next to each other, one for each channel. The pin menu lists them as left / right, so \"GPIO 8/9\" puts the left channel on GPIO 8 and the right channel on GPIO 9. PWM needs an output latency of 3 ms or more. Low quality suits subwoofers. Medium and High give lower noise and distortion and use more CPU.")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            mainOutputsSection
 
             // ADAT bulk output (RP2350 only) — streams all 8 output channels as
             // one optical ADAT lightpipe on a spare GPIO, alongside the
@@ -8624,66 +8654,143 @@ struct HardwareSettingsTab: View {
         .formStyle(.grouped)
     }
 
-    /// Shared row layout used by both the Outputs and Inputs pages: a channel
-    /// color dot + label (+ optional "Default" capsule) on the left, and the
-    /// format + GPIO dropdowns on the right. The values (S/PDIF, GPIO 6, …) are
-    /// self-describing, so no "Type"/"Pin" labels are needed.
-    @ViewBuilder
-    private func assignmentRow<T: View, P: View>(
-        color: Color,
-        title: String,
-        isDefault: Bool,
-        @ViewBuilder type: () -> T,
-        @ViewBuilder pin: () -> P
-    ) -> some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-
-            // Fixed width so the "Default" capsule lines up across rows.
-            Text(title)
-                .frame(width: 56, alignment: .leading)
-            if isDefault {
-                Text("Default")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.secondary.opacity(0.15)))
+    /// The main outputs, laid out as the I2S input block is: a switch, a count, a
+    /// row per slot in use and the rest folded away.  RP2040 has no switch.
+    private var mainOutputsSection: some View {
+        let block = vm.eventualOutputBlock
+        let pending = vm.pendingOutputBlock
+        let outputs = visiblePinOutputs
+        // What would stop the counted slots from starting while the switch is off.
+        let problems = block.on ? [] : vm.outputStartProblems(for: OutputBlock(on: true, count: block.count))
+        return Section {
+            if !isSTM32 && vm.hasOutputSwitch {
+                blockToggle("Enable Main Outputs",
+                            caption: "While on, the outputs below run and hold their GPIO pins. Turn off to stop them all and free the pins for ADAT or other functions. Each output keeps its settings.",
+                            isOn: Binding(get: { block.on }, set: { setOutputBlock(on: $0) }),
+                            busy: pending.map { $0.on != vm.outputBlock.on } ?? false) {
+                    if let notice = vm.noMainOutputNotice(sampleRateHz: telemetry.sampleRateHz) {
+                        if notice.silent {
+                            warningLabel(notice.text)
+                        } else {
+                            Text(notice.text)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    ForEach(problems.filter { $0.slot == nil }, id: \.text) { problem in
+                        warningLabel("Can't start: \(problem.text)")
+                    }
+                }
+                .disabled(pending != nil || wiredOnly(VC.OUTPUT.ENABLE))
+                .help(wiredOnly(VC.OUTPUT.ENABLE) ? DeviceLinkStatus.wiredOnlyHelp : "")
             }
-
-            Spacer(minLength: 8)
-
-            type()
-            pin()
+            if !isSTM32 {
+                blockCountRow("Outputs",
+                              detail: "\(block.count) of \(outputs.count) stereo outputs \(block.on ? "in use, sample-aligned" : "in use once enabled")",
+                              options: Array(1...outputs.count),
+                              selection: Binding(get: { block.count }, set: { setOutputBlock(count: $0) }),
+                              busy: pending.map { $0.count != vm.outputBlock.count } ?? false) {
+                    if let limit = outputRaiseLimit(block) {
+                        Text(limit)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .disabled(pending != nil || wiredOnly(VC.OUTPUT.SLOT_COUNT))
+                .help(wiredOnly(VC.OUTPUT.SLOT_COUNT) ? DeviceLinkStatus.wiredOnlyHelp : "")
+            }
+            ForEach(outputs.filter { $0.id < block.count }) { output in
+                outputRow(output, warning: problems.first { $0.slot == output.id }.map { "Can't start: \($0.text)" })
+            }
+            if block.count < outputs.count {
+                unusedGroup("Unused outputs") {
+                    ForEach(outputs.filter { $0.id >= block.count }) { outputRow($0, warning: nil) }
+                }
+            }
+        } header: {
+            Label("Main Outputs", systemImage: "square.grid.2x2")
+        } footer: {
+            Text(mainOutputsFooter)
+            .font(.caption2)
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    @ViewBuilder
-    private func outputRow(_ output: PinOutput) -> some View {
-        let slot = output.id
-        let title = "OUT \(slot * 2 + 1)/\(slot * 2 + 2)"
-        let isPWM = vm.outputSlotTypes[slot] == OUTPUT_TYPE_PWM
+    private var mainOutputsFooter: String {
+        guard !isSTM32 else { return "" }
+        let text = "Wire each output to the GPIO shown. The mixer, filters and meters keep working on every channel, whether or not its output is in use."
+        guard vm.outputSlotTypes.prefix(vm.numOutputSlots).contains(OUTPUT_TYPE_PWM) else { return text }
+        return text + "\n\nA PWM output uses two GPIO pins that sit next to each other, one for each channel. The pin menu lists them as left / right, so \"GPIO 8/9\" puts the left channel on GPIO 8 and the right channel on GPIO 9. PWM needs an output latency of 3 ms or more. Low quality suits subwoofers. Medium and High give lower noise and distortion and use more CPU."
+    }
 
-        // "Default" when both type and pin match factory defaults. STM32 has
-        // no assignable pins, so that dimension counts as default there.
-        let typeIsDefault = vm.outputSlotTypes[slot] == OUTPUT_TYPE_SPDIF
-        let pinIsDefault = isSTM32 || vm.outputPins[slot] == output.defaultPin
-        let isDefault = typeIsDefault && pinIsDefault
+    /// Why the count cannot go up from here, for the first count that would be refused.
+    private func outputRaiseLimit(_ block: OutputBlock) -> String? {
+        guard block.on, block.count < vm.numOutputSlots else { return nil }
+        for count in (block.count + 1)...vm.numOutputSlots {
+            let problems = vm.outputStartProblems(for: OutputBlock(on: true, count: count))
+            if let first = problems.first { return "Can't raise to \(count): \(first.text)." }
+        }
+        return nil
+    }
 
-        assignmentRow(color: output.color, title: title, isDefault: isDefault) {
-            // PWM's correction level is an attribute of the type, so it sits
-            // beside it on the same line rather than on a row of its own.
+    /// Switch the main outputs or set how many run.  The device answers at once
+    /// and makes the change a moment later, so the page waits for it to land.
+    private func setOutputBlock(on: Bool? = nil, count: Int? = nil) {
+        let before = vm.eventualOutputBlock
+        let target = OutputBlock(on: on ?? before.on, count: count ?? before.count)
+        guard target != before else { return }
+        SettingsHistory.shared.willEditWiring()
+        let vm = self.vm
+        DispatchQueue.global(qos: .userInitiated).async {
+            let status = on.map(vm.setOutputsEnabled) ?? vm.setOutputSlotCount(target.count)
+            let message: String
+            var failed = true
+            if status != PIN_CONFIG_SUCCESS {
+                vm.fetchOutputBlock()
+                message = DSPViewModel.outputRefusalMessage(status, target: target, enabling: on == true,
+                                                            problems: vm.describeOutputRefusal(of: target))
+            } else if vm.awaitOutputBlock(on: on, count: count) {
+                failed = false
+                message = on.map { "Main outputs \($0 ? "enabled" : "disabled")" }
+                    ?? "Main outputs set to \(target.count)"
+            } else {
+                message = "The device accepted the change but has not made it yet"
+            }
+            DispatchQueue.main.async {
+                statusMessage = message
+                statusIsError = failed
+            }
+        }
+    }
+
+    /// One output slot.  A slot that is not running says so, and what its pins do meanwhile.
+    private func outputRow(_ output: PinOutput, warning: String?) -> some View {
+        let isPWM = vm.outputSlotTypes[output.id] == OUTPUT_TYPE_PWM
+        return connectorRow(output.name, detail: outputDetail(output, warned: warning != nil), warning: warning) {
+            // PWM's quality is an attribute of the type, so it sits beside it.
             if isPWM && !isSTM32 {
                 pwmLevelMenu(output)
             }
             typeControl(output)
-        } pin: {
             if !isSTM32 {
                 pinControl(output)
             }
         }
+    }
+
+    private func outputDetail(_ output: PinOutput, warned: Bool) -> String {
+        let slot = output.id
+        let isPWM = vm.outputSlotTypes[slot] == OUTPUT_TYPE_PWM
+        let channels = "\(slot * 2 + 1)-\(slot * 2 + 2)"
+        let runs = vm.outputBlock.uses(slot)
+        if vm.eventualOutputBlock.uses(slot) != runs { return runs ? "Stopping" : "Starting" }
+        guard !runs, !isSTM32 else { return "Channels \(channels)" }
+        if warned { return "Not running" }
+        let pins = isPWM ? [vm.outputPins[slot], vm.outputPinsR[slot]] : [vm.outputPins[slot]]
+        let held = pins.compactMap { pin in owner(pin, .output, slot).map { "GPIO \(pin) is held by \($0)" } }
+        if !held.isEmpty { return "Not running. \(held.joined(separator: "; "))" }
+        return "Not running, \(isPWM ? "pins" : "pin") free"
     }
 
     /// A PWM slot's correction level: a quiet borderless menu, so the row's
@@ -8741,7 +8848,9 @@ struct HardwareSettingsTab: View {
             DispatchQueue.main.async {
                 switch status {
                 case PIN_CONFIG_SUCCESS:
+                    let held = [pin, pin ^ 1].first { owner($0, .pwmOut, slot) != nil }
                     statusMessage = "\(output.name) PWM pins set to GPIO \(pin)/\(pin ^ 1)"
+                        + (vm.outputSlotInUse(slot) ? "" : held.map { storedPinNote($0, .pwmOut, slot) } ?? "")
                     statusIsError = false
                 case PIN_CONFIG_PIN_IN_USE:
                     statusMessage = "Can't move \(output.name) to GPIO \(pin): " + (conflict ?? "its PWM pair is in use")
@@ -9092,12 +9201,13 @@ struct HardwareSettingsTab: View {
 
     @ViewBuilder
     private func pinControl(_ output: PinOutput) -> some View {
-        // Slots always hold their pin.  A PWM slot's pin is its left pin, chosen
-        // from the pair query and moved in one SET with its partner.
+        // A PWM slot's pin is its left pin, chosen from the pair query and moved in
+        // one SET with its partner.  A slot not in use stores any valid pin.
         let slot = output.id
         let isPWM = vm.outputSlotTypes[slot] == OUTPUT_TYPE_PWM
         let avail = vm.pinMap.snapshot.avail[isPWM ? .pwm(slot) : .output(slot)]
-        let choices = vm.pinChoices(avail, mode: .claim, function: isPWM ? .pwmOut : .output, index: slot,
+        let inUse = avail?.flags.contains(.inUse) ?? vm.outputSlotInUse(slot)
+        let choices = vm.pinChoices(avail, mode: inUse ? .claim : .store, function: isPWM ? .pwmOut : .output, index: slot,
                                     current: vm.outputPins[slot])
         // A PWM pair is one choice: the left pin's slice partner (pin ^ 1) is
         // the only legal right pin, and a left-pin SET moves it there, so the

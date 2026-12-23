@@ -5,7 +5,8 @@ import XCTest
 /// bugs: a function holds its pins only while in use, a store never conflicts,
 /// a start or a move of a running function does.  Input blocks hold their pins
 /// while on, selected or not, and the source switch needs no pin.  RP2350 shape: four slots,
-/// each with a stored right pin that a PWM slot claims along with its data pin.
+/// each with a stored right pin that a PWM slot claims along with its data pin.  Slots past the
+/// output count, or all of them while the switch is off, hold nothing and store any valid pin.
 private final class FakePinDevice: PinIODevice {
     var c: PinIOConfig
     /// True: a switch to PWM is refused with VC_ERR_STATE (a sub-3 ms latency).
@@ -25,7 +26,8 @@ private final class FakePinDevice: PinIODevice {
 
     init(_ c: PinIOConfig) { self.c = c }
 
-    private var anyI2S: Bool { c.slotTypes!.contains(1) }
+    private func used(_ s: Int) -> Bool { c.outputsOn! && s < c.outputCount! }
+    private var anyI2S: Bool { c.slotTypes!.indices.contains { used($0) && c.slotTypes![$0] == 1 } }
     private var pair: Int { (c.clockPinMode == I2S_CLOCK_PIN_MODE_SPLIT && c.clockMode == I2S_CLOCK_MODE_SLAVE) ? 1 : 0 }
     private var clocksRun: Bool { anyI2S || c.i2sEnabled == true }
     private func spdifHeld(_ i: Int) -> Bool { c.spdifEnabled == true && i < c.spdifCount! }
@@ -40,7 +42,7 @@ private final class FakePinDevice: PinIODevice {
     /// Active claims as (owner, pin).
     func active() -> [(String, UInt8)] {
         var out: [(String, UInt8)] = []
-        for (i, p) in c.outputPins!.enumerated() {
+        for (i, p) in c.outputPins!.enumerated() where used(i) {
             out.append(("out\(i)", p))
             if c.slotTypes![i] == OUTPUT_TYPE_PWM { out.append(("out\(i)", c.outputPinsR![i])) }
         }
@@ -76,6 +78,8 @@ private final class FakePinDevice: PinIODevice {
         // to it answers OK and changes nothing, leaving any queued switch.
         switch op {
         case .slotType(let slot, let t) where t == c.slotTypes![slot]: return 0
+        case .outputsEnable(let on) where on == c.outputsOn: return 0
+        case .outputCount(let n) where n == c.outputCount: return 0
         case .inputSource(let src) where src == c.inputSource: return 0
         default: break
         }
@@ -94,12 +98,18 @@ private final class FakePinDevice: PinIODevice {
     private func verdict(_ op: PinIOOp) -> UInt8 {
         switch op {
         case .outputPin(let i, let p):
+            guard used(i) else { return store([p]) }
             guard c.slotTypes![i] == OUTPUT_TYPE_PWM else { return claim([p], "out\(i)") }
             return claim([p, partner(p, c.outputPinsR![i])], "out\(i)")
         case .outputPinR(let i, let p):
             if p == c.outputPinsR![i] { return 0 }
             guard pwmPinsPair(c.outputPins![i], p) else { return PIN_CONFIG_INVALID_PIN }
-            return c.slotTypes![i] == OUTPUT_TYPE_PWM ? claim([p], "out\(i)") : store([p])
+            return used(i) && c.slotTypes![i] == OUTPUT_TYPE_PWM ? claim([p], "out\(i)") : store([p])
+        case .outputsEnable(let on): return on ? startSlots(on: true, count: c.outputCount!) : 0
+        case .outputCount(let n):
+            guard (1...4).contains(n) else { return PIN_CONFIG_INVALID_PARAM }
+            return startSlots(on: c.outputsOn!, count: n)
+        case .slotType(let s, _) where !used(s): return 0
         case .pwmLevel(_, let l): return l <= PWM_LEVEL_HIGH ? 0 : PIN_CONFIG_INVALID_PARAM
         case .slotType(let s, OUTPUT_TYPE_PWM):
             if pwmBarred { return PIN_CONFIG_OUTPUT_ACTIVE }
@@ -154,6 +164,21 @@ private final class FakePinDevice: PinIODevice {
         }
     }
 
+    /// Every slot that would start, claimed as one unit with the clock pair it brings up.
+    private func startSlots(on: Bool, count: Int) -> UInt8 {
+        let starting = (0..<4).filter { on && $0 < count && !used($0) }
+        var pins: [UInt8] = []
+        for s in starting {
+            pins.append(c.outputPins![s])
+            guard c.slotTypes![s] == OUTPUT_TYPE_PWM else { continue }
+            if pwmBarred { return PIN_CONFIG_OUTPUT_ACTIVE }
+            guard pwmPinsPair(c.outputPins![s], c.outputPinsR![s]) else { return PIN_CONFIG_INVALID_PIN }
+            pins.append(c.outputPinsR![s])
+        }
+        if !clocksRun, starting.contains(where: { c.slotTypes![$0] == 1 }) { pins += [c.bckPins![pair], c.bckPins![pair] + 1] }
+        return Set(pins).count == pins.count ? claim(pins, "starting") : PIN_CONFIG_PIN_IN_USE
+    }
+
     /// Inputs in `range` claimed as one unit: all or nothing.
     private func claimSpdif(_ range: Range<Int>) -> UInt8 {
         for i in range {
@@ -171,6 +196,8 @@ private final class FakePinDevice: PinIODevice {
             c.outputPinsR![i] = partner(p, c.outputPinsR![i])
         case .outputPinR(let i, let p): c.outputPinsR![i] = p
         case .pwmLevel(let i, let l): c.pwmLevels![i] = l
+        case .outputsEnable(let on): c.outputsOn = on
+        case .outputCount(let n): c.outputCount = n
         case .bckPin(let r, let p): c.bckPins![r] = p
         case .clockPinMode(let m): c.clockPinMode = m
         case .clockMode(let m): c.clockMode = m
@@ -225,7 +252,7 @@ final class PinIOApplyTests: XCTestCase {
     /// A quiet RP2350: four S/PDIF slots on 6-9 with the default right pins, clocks idle.
     private func base() -> PinIOConfig {
         PinIOConfig(slotTypes: [0, 0, 0, 0], outputPins: [6, 7, 8, 9], outputPinsR: [7, 6, 9, 8],
-                    pwmLevels: [2, 2, 2, 2],
+                    pwmLevels: [2, 2, 2, 2], outputsOn: true, outputCount: 4,
                     bckPins: [14, 26], clockPinMode: I2S_CLOCK_PIN_MODE_UNIFIED, clockMode: I2S_CLOCK_MODE_MASTER,
                     mckEnabled: false, mckPin: 13, mckMultiplier: 0,
                     spdifPins: [5, 20, 21, 22], spdifEnabled: true, spdifCount: 1, i2sEnabled: false,
@@ -546,6 +573,137 @@ final class PinIOApplyTests: XCTestCase {
         XCTAssertEqual(dev.c.spdifCount, 2)
         XCTAssertEqual(dev.c.spdifPins?[1], 19)
         XCTAssertLessThan(dev.log.firstIndex(of: .spdifCount(2))!, dev.log.firstIndex(of: .spdifEnable(true))!)
+    }
+
+    // MARK: Main output switch and count
+
+    /// Lowering the count frees pins before anything wants them, here for ADAT
+    /// and for a PWM pair on slot 1's factory pins.
+    func testLowerCountFreesPinsFirst() {
+        var cur = base()
+        cur.adatEnabled = true
+        let dev = FakePinDevice(cur)
+        var tgt = cur
+        tgt.outputCount = 1
+        tgt.slotTypes = [OUTPUT_TYPE_PWM, 0, 0, 0]
+        tgt.adatPin = 8
+        let r = apply(dev, tgt)
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(dev.log.first, .outputCount(1))
+        XCTAssertEqual(dev.c.slotTypes?[0], OUTPUT_TYPE_PWM)
+        XCTAssertEqual(dev.c.adatPin, 8)
+    }
+
+    /// ADAT takes output 1's pin: the outputs go off first, and nothing visits a spare pin.
+    func testAdatTakesAMainOutputPin() {
+        let dev = FakePinDevice(base())
+        var tgt = base()
+        tgt.outputsOn = false
+        tgt.adatPin = 6
+        tgt.adatEnabled = true
+        let r = apply(dev, tgt)
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(r.notes, [])
+        XCTAssertEqual(dev.log, [.outputsEnable(false), .adatPin(6), .adatEnable(true)])
+    }
+
+    /// And back: ADAT leaves the pin before the outputs start on it.
+    func testOutputsStartAfterAdatLeavesTheirPin() {
+        var cur = base()
+        cur.outputsOn = false
+        cur.adatPin = 6
+        cur.adatEnabled = true
+        let dev = FakePinDevice(cur)
+        let r = apply(dev, { var t = base(); t.adatEnabled = true; return t }())
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(dev.c.outputsOn, true)
+        XCTAssertEqual(dev.c.adatPin, 12)
+        XCTAssertLessThan(dev.log.firstIndex(of: .adatPin(12))!, dev.log.firstIndex(of: .outputsEnable(true))!)
+    }
+
+    /// A raise is refused until the new slots' pins have moved, so types and pins are stored first.
+    func testRaiseStoresTheNewSlotsFirst() {
+        var cur = base()
+        cur.outputCount = 2
+        cur.outputPins = [6, 7, 5, 5]              // 3 and 4 stored on S/PDIF 1's pin
+        let dev = FakePinDevice(cur)
+        var tgt = base()
+        tgt.slotTypes = [0, 0, OUTPUT_TYPE_PWM, 1]
+        tgt.outputPins = [6, 7, 18, 9]
+        tgt.outputPinsR = [7, 6, 19, 8]
+        let r = apply(dev, tgt)
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(dev.c, tgt)
+        XCTAssertFalse(dev.log.contains(.slotType(2, OUTPUT_TYPE_SPDIF)), "a stopped slot is not parked")
+        XCTAssertEqual(dev.log.last, .outputCount(4))
+    }
+
+    /// While off the count is a plain store, and the switch then claims every slot at once.
+    func testCountBeforeSwitchingOn() {
+        var cur = base()
+        cur.outputsOn = false
+        cur.outputCount = 1
+        let dev = FakePinDevice(cur)
+        let r = apply(dev, base())
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(dev.log, [.outputCount(4), .outputsEnable(true)])
+    }
+
+    /// A target without the two settings (an older file) leaves them alone and
+    /// stores the pins of the slots that are not in use, held or not.
+    func testTargetWithoutTheSettingsKeepsThem() {
+        var cur = base()
+        cur.outputsOn = false
+        cur.outputCount = 2
+        cur.adatPin = 8
+        cur.adatEnabled = true
+        let dev = FakePinDevice(cur)
+        var tgt = cur
+        tgt.outputsOn = nil
+        tgt.outputCount = nil
+        tgt.outputPins = [8, 7, 6, 9]
+        let r = apply(dev, tgt)
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(dev.c.outputPins, [8, 7, 6, 9])
+        XCTAssertEqual([dev.c.outputsOn], [false])
+        XCTAssertEqual(dev.c.outputCount, 2)
+    }
+
+    /// The I2S clock pins are locked only while an I2S output runs.
+    func testClockPinsMoveUnderAStoppedI2SOutput() {
+        var cur = base()
+        cur.outputCount = 2
+        cur.slotTypes = [0, 0, 1, 0]
+        let dev = FakePinDevice(cur)
+        var tgt = cur
+        tgt.bckPins = [16, 26]
+        let r = apply(dev, tgt)
+        XCTAssertEqual(r.problems, [])
+        XCTAssertEqual(dev.log, [.bckPin(role: 0, 16)])
+    }
+
+    /// Refusals: a held pin changes nothing, a barred PWM output names the latency.
+    func testRefusedStartIsReported() {
+        var cur = base()
+        cur.outputsOn = false
+        let dev = FakePinDevice(cur)
+        dev.foreignClaims = [9]
+        let r = apply(dev, base())
+        XCTAssertEqual(dev.c.outputsOn, false)
+        XCTAssertEqual(r.problems, ["Main outputs rejected by the device (pin already in use): held"])
+
+        cur.outputsOn = true
+        cur.outputCount = 1
+        cur.slotTypes = [0, OUTPUT_TYPE_PWM, 0, 0]
+        cur.outputPins = [6, 18, 8, 9]
+        cur.outputPinsR = [7, 19, 9, 8]
+        let barred = FakePinDevice(cur)
+        barred.pwmBarred = true
+        var tgt = cur
+        tgt.outputCount = 2
+        let p = apply(barred, tgt).problems
+        XCTAssertEqual(barred.c.outputCount, 1)
+        XCTAssertTrue(p.first?.contains("output latency of 3 ms") == true, "\(p)")
     }
 
     /// A queued switch that never lands is reported, and the routine does not
