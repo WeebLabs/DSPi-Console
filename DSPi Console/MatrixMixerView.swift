@@ -74,9 +74,10 @@ struct MatrixMixerView: View {
     private func commitRename() {
         guard let idx = renamingOutput else { return }
         let trimmed = renameText.trimmingCharacters(in: .whitespaces)
-        if !trimmed.isEmpty {
+        let channel = vm.eqChannel(forOutput: idx)
+        if !trimmed.isEmpty, trimmed != vm.channelNames[channel] {
             DispatchQueue.global(qos: .userInitiated).async {
-                vm.setChannelName(channel: vm.eqChannel(forOutput: idx), name: trimmed)
+                vm.setChannelName(channel: channel, name: trimmed)
             }
         }
         renamingOutput = nil
@@ -468,6 +469,8 @@ struct MatrixMixerView: View {
 struct CompactGainField: View {
     @Binding var gain: Float
     @State private var text: String = ""
+    /// What the field itself last showed.  Only a different text is an edit.
+    @State private var shown: String = ""
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -482,6 +485,7 @@ struct CompactGainField: View {
             .onChange(of: isFocused) { focused in
                 if focused {
                     text = formatGain(gain)
+                    shown = text
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
                     }
@@ -514,13 +518,14 @@ struct CompactGainField: View {
 
     private func updateDisplay() {
         text = formatGain(gain) + " dB"
+        shown = text
     }
 
     private func commitValue() {
         let cleaned = text
             .replacingOccurrences(of: "dB", with: "")
             .trimmingCharacters(in: .whitespaces)
-        if let value = Float(cleaned) {
+        if text != shown, let value = Float(cleaned) {
             gain = max(-60, min(12, value))
         }
         updateDisplay()
@@ -533,6 +538,8 @@ struct CompactDelayField: View {
     @Binding var delay: Float
     let maxDelay: Float
     @State private var text: String = ""
+    /// What the field itself last showed.  Only a different text is an edit.
+    @State private var shown: String = ""
     @FocusState private var isFocused: Bool
 
     var body: some View {
@@ -547,6 +554,7 @@ struct CompactDelayField: View {
             .onChange(of: isFocused) { focused in
                 if focused {
                     text = String(format: "%.1f", delay)
+                    shown = text
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
                     }
@@ -575,13 +583,14 @@ struct CompactDelayField: View {
         } else {
             text = String(format: "%.1f ms", delay)
         }
+        shown = text
     }
 
     private func commitValue() {
         let cleaned = text
             .replacingOccurrences(of: "ms", with: "")
             .trimmingCharacters(in: .whitespaces)
-        if let value = Float(cleaned) {
+        if text != shown, let value = Float(cleaned) {
             delay = max(0, min(maxDelay, value))
         }
         updateDisplay()

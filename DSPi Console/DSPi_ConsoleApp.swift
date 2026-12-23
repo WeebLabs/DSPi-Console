@@ -677,6 +677,7 @@ struct SettingsView: View {
         // the title bar above the toolbar, doubling its height; `.unifiedCompact`
         // collapses them into one short row.
         .background(SettingsWindowConfigurator())
+        .endsEditingOnClickOutside()
         .onAppear {
             ensureSelectionAvailable()
             if history.isEmpty {
@@ -2087,47 +2088,16 @@ struct LeftAlignedTextField: NSViewRepresentable {
 
     class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: LeftAlignedTextField
-        private var clickMonitor: Any?
         init(_ parent: LeftAlignedTextField) { self.parent = parent }
-
-        deinit { removeClickMonitor() }
 
         func controlTextDidChange(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
             parent.text = field.stringValue
         }
 
-        // A grouped SwiftUI Form doesn't move first-responder off an embedded
-        // NSTextField when the user clicks static content or another row, so
-        // controlTextDidEndEditing (and thus the commit) would never fire on a
-        // click "around" the field.  While editing, watch for a mouse-down
-        // outside the field and resign first-responder, which ends editing.
-        func controlTextDidBeginEditing(_ notification: Notification) {
-            guard clickMonitor == nil, let field = notification.object as? NSTextField else { return }
-            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak field] event in
-                guard let field = field, let window = field.window, event.window == window else { return event }
-                let pointInField = field.convert(event.locationInWindow, from: nil)
-                if !field.bounds.contains(pointInField) {
-                    // Defer to the next runloop pass so the click still lands on
-                    // whatever was clicked; only resign if this field is still the
-                    // one being edited (a click onto another field already ended
-                    // our editing through the normal path).
-                    DispatchQueue.main.async {
-                        if field.currentEditor() != nil { window.makeFirstResponder(nil) }
-                    }
-                }
-                return event
-            }
-        }
-
         // Fires on Enter and on losing focus - commit in both cases.
         func controlTextDidEndEditing(_ notification: Notification) {
-            removeClickMonitor()
             parent.onCommit()
-        }
-
-        private func removeClickMonitor() {
-            if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
         }
     }
 }
@@ -6156,6 +6126,7 @@ struct ControlSurfacesSettingsTab: View {
     /// that same serial queue, and ran a full deferred round trip for values
     /// the user had already scrolled past.
     private func applyDisplayCfg(_ cfg: CsDisplayCfg) {
+        guard cfg != vm.csDisplayCfg else { return }
         history.willEditControls()
         vm.csDisplayCfg = cfg
         vm.queueDisplayCfg(cfg)

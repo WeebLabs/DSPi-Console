@@ -100,7 +100,7 @@ struct ContentView: View {
     private func commitRename() {
         guard let idx = renamingChannel else { return }
         let trimmed = renameText.trimmingCharacters(in: .whitespaces)
-        if !trimmed.isEmpty {
+        if !trimmed.isEmpty, trimmed != vm.channelNames[idx] {
             // Bind to the device the rename was typed against: a switch
             // landing before the block runs must not rename the new device's
             // channel.

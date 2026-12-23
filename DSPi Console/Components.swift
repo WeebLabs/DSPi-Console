@@ -2652,7 +2652,17 @@ struct ValueField: View {
     var liveReadout: LiveValueReadout? = nil
     let onCommit: (Float) -> Void
     @State private var text: String = ""
+    /// What the field itself last put in `text`.  It is rounded, so sending it
+    /// back unedited would change the value.
+    @State private var shown: String = ""
     @FocusState private var isFocused: Bool
+
+    private func show(_ s: String) { text = s; shown = s }
+
+    private func commit() {
+        guard text != shown else { return }
+        if let v = Float(text) { shown = text; onCommit(v) } else { show(format(value)) }
+    }
 
     private func format(_ v: Float) -> String {
         Self.format(v, maxDecimals: maxDecimals, stripTrailingZeros: stripTrailingZeros)
@@ -2690,8 +2700,8 @@ struct ValueField: View {
                     .padding(4)
                     .frame(width: width) // Enforce fixed width
                     .focused($isFocused)
-                    .onSubmit { if let v = Float(text) { onCommit(v) } else { text = format(value) } }
-                    .onChange(of: isFocused) { focused in if !focused { if let v = Float(text) { onCommit(v) } else { text = format(value) } } }
+                    .onSubmit { commit() }
+                    .onChange(of: isFocused) { focused in if !focused { commit() } }
 
                 // Always present but hidden until a drag begins, and shown and
                 // hidden again purely in AppKit, so grabbing a slider changes
@@ -2714,12 +2724,12 @@ struct ValueField: View {
         .overlay(
             ValueFieldScrollHandler(value: value, step: scrollStep, minValue: minValue, onCommit: onCommit)
         )
-        .onAppear { text = (!isFocused && displayOverride != nil) ? displayOverride! : format(value) }
+        .onAppear { show((!isFocused && displayOverride != nil) ? displayOverride! : format(value)) }
         .onChange(of: value) { newValue in
-            if !isFocused, let override = displayOverride { text = override } else { text = format(newValue) }
+            if !isFocused, let override = displayOverride { show(override) } else { show(format(newValue)) }
         }
         .onChange(of: displayOverride) { override in
-            if !isFocused, let override { text = override } else { text = format(value) }
+            if !isFocused, let override { show(override) } else { show(format(value)) }
         }
     }
 }
