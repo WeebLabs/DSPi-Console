@@ -10,7 +10,7 @@ for every vendor command the Console sends.
 - `legacy_map.json` maps each 1.1.6 opcode to its 1.1.7 command, and carries
   the result-code to `PIN_CONFIG_*` status mapping.
 
-Copied from the firmware's `release/v1.1.7` branch after commit `7743a0b`. Three events are not in this registry: `NOTIFY_EVT_INPUT_SOURCES` 0x16, `NOTIFY_EVT_CS_AUTOMATION` 0x17 and `NOTIFY_EVT_SAVE_STATE` 0x18. Console defines them in `Constants.swift` from the firmware's `notify.h`.
+Copied from the firmware's `release/v1.1.7` branch at commit `819eef3`. Three events are not in this registry: `NOTIFY_EVT_INPUT_SOURCES` 0x16, `NOTIFY_EVT_CS_AUTOMATION` 0x17 and `NOTIFY_EVT_SAVE_STATE` 0x18. Console defines them in `Constants.swift` from the firmware's `notify.h`.
 
 A release must
 replace both files with the copies from the firmware tag whose UF2 images it

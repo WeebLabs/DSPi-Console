@@ -32,6 +32,7 @@ final class PresetDocumentTests: XCTestCase {
         doc.loudness.enabled = true
         doc.loudness.outputMask = 0x00F0
         doc.tone.enabled = false
+        doc.tone.mode = 1
         doc.tone.bassDb = 3.5
         doc.tone.trebleDb = -2
         doc.tone.tiltDb = 1.5
@@ -395,7 +396,7 @@ final class PresetDocumentTests: XCTestCase {
             "inputSource", "lgSoundSyncEnabled", "inputPairLinked",
         ]))
         try XCTAssertTrue(keys(["loudness"]).isSuperset(of: ["enabled", "refSpl", "intensityPct", "outputMask"]))
-        try XCTAssertTrue(keys(["tone"]).isSuperset(of: ["enabled", "bassDb", "trebleDb", "tiltDb", "outputMask"]))
+        try XCTAssertTrue(keys(["tone"]).isSuperset(of: ["enabled", "mode", "bassDb", "trebleDb", "tiltDb", "outputMask"]))
         try XCTAssertTrue(keys(["crossfeed"]).isSuperset(of: [
             "enabled", "preset", "freqHz", "feedDb", "itd", "outputPairMask",
         ]))

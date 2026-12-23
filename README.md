@@ -1081,12 +1081,17 @@ Bass, Treble and Tilt adjust the overall balance by ear, on top of your EQ. They
 
 - **They cut and never boost.** Turning Bass up lowers everything above the bass by the same amount. The sound gets quieter and the tone controls can never cause clipping. Turn the volume up if you want the loudness back.
 - **TONE CURVE** shows the response at the board's current sample rate. The loudest part always sits at 0 dB. **Level** is how far the controls lower the overall level.
-- **Bass** (-12 to +12 dB, default 0) changes the low end, below about 500 Hz.
-- **Treble** (-12 to +12 dB, default 0) changes the high end, above about 1 kHz.
-- **Tilt** (-12 to +12 dB, default 0) leans the whole range in a straight line. Positive values are brighter and negative values are warmer.
+- **Mode** chooses whose curves the controls follow. It appears when the firmware supports it. Only the controls a mode uses are shown, and the others keep their values.
+  - **Standard** (default): steep Bass and Treble that leave the midrange alone, and Tilt.
+  - **Quad 33**: the broad Bass and Treble curves of the Quad 33 preamplifier.
+  - **Quad 34**: the Bass switch and Tilt control of the Quad 34 preamplifier.
+- **Bass** (-12 to +12 dB, default 0) changes the low end, below about 250 Hz. In Quad 33 mode the value is the level at 40 Hz.
+- **Treble** (-12 to +12 dB, default 0) changes the high end, above about 1.5 kHz. In Quad 33 mode the value is the level at 10 kHz.
+- **Tilt** (-12 to +12 dB, default 0) leans the whole range in a straight line. Positive values are brighter and negative values are warmer. In Quad 34 mode it goes from -3 to +3 dB and leans around 850 Hz.
+- **Bass in Quad 34 mode** is a switch with seven positions. **Step** (300, 170 or 100 Hz) takes about 5 dB off the bass, from around that frequency down. **Lift** (+3, +6 or +9) raises the deepest bass, which makes everything else 12 to 14 dB quieter.
 - **OUTPUTS** chooses which outputs the controls affect. Keep outputs that share a crossover together, such as a woofer and its tweeter or the mains and a sub, so the drivers stay level with each other. The presets are **All outputs**, **Slot 1 only (Headphones)** and **None**.
 
-The switch is on by default. With all three controls at 0 dB the sound is unchanged.
+The switch is on by default. With every control at 0 dB (or **Off**) the sound is unchanged.
 
 ### Headphone Crossfeed
 
@@ -1629,7 +1634,7 @@ The functions available on current firmware are:
 |---|---|
 | **Volume & Mute** | Volume, Master Volume, Mute |
 | **Loudness** | On/off, Reference SPL, Intensity |
-| **Tone** | On/off, Bass, Treble, Tilt |
+| **Tone** | On/off, Mode, Bass, Treble, Tilt |
 | **Crossfeed** | On/off, Preset, ITD |
 | **Volume Leveller** | On/off, Amount, Speed, Lookahead |
 | **Psychoacoustic Bass** | On/off, Cutoff Frequency, Harmonics, Drive, Character, Original Level |

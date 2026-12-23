@@ -526,6 +526,8 @@ final class LiveCommandSweepTests: XCTestCase {
                     act: { vm, i in vm.setToneTilt([1.5, -6][i]) }),
             AppCase(label: "setToneMask", command: VC.DYN.TONE_MASK, candidates: [u16(0x0003), u16(0x000C)],
                     act: { vm, i in vm.setToneMask([0x0003, 0x000C][i]) }),
+            AppCase(label: "setToneMode", command: VC.DYN.TONE_MODE, candidates: [u8(1), u8(2)],
+                    act: { vm, i in vm.setToneMode([.quad33, .quad34][i]) }),
             // FX: crossfeed
             AppCase(label: "setCrossfeed", command: VC.FX.CROSSFEED_ENABLE, candidates: [u8(1), u8(0)],
                     act: { vm, i in vm.setCrossfeed(i == 0) }),

@@ -745,6 +745,12 @@ extension DSPViewModel {
         transport.send(VC.DYN.TONE_ENABLE, data: Data([enabled ? 1 : 0]))
     }
 
+    /// Whose curves the knobs follow. The device keeps every knob's value.
+    func setToneMode(_ mode: ToneMode) {
+        tone.mode = mode
+        transport.send(VC.DYN.TONE_MODE, data: Data([UInt8(mode.rawValue)]))
+    }
+
     func setToneBass(_ db: Float) {
         let v = db.clamped(to: TONE_RANGE_DB); tone.bassDB = v
         sendFloatParamToDevice(VC.DYN.TONE_BASS, v)
@@ -3710,6 +3716,7 @@ extension DSPViewModel {
 
         // --- Tone (WireToneParams, 16 bytes) ---
         let tnEnabled = data[BULK_TONE_OFFSET] != 0
+        let tnMode = ToneMode(rawValue: Int(data[BULK_TONE_OFFSET + 1])) ?? .standard
         let tnOutputMask = UInt16(data[BULK_TONE_OFFSET + 2]) | (UInt16(data[BULK_TONE_OFFSET + 3]) << 8)
         func tnF(_ off: Int) -> Float { data.withUnsafeBytes { $0.load(fromByteOffset: BULK_TONE_OFFSET + off, as: Float.self) } }
         let tnBass = tnF(4), tnTreble = tnF(8), tnTilt = tnF(12)
@@ -3773,6 +3780,7 @@ extension DSPViewModel {
             self.loudness.trebleEnabled = loudnessTreble
 
             self.toneEnabled = tnEnabled
+            self.tone.mode = tnMode
             self.tone.outputMask = tnOutputMask
             self.tone.bassDB = tnBass
             self.tone.trebleDB = tnTreble

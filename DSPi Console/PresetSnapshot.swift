@@ -41,6 +41,7 @@ struct PresetSnapshot: Equatable {
     let loudnessIntensity: Float
     let loudnessTreble: Bool
     let toneEnabled: Bool
+    let toneMode: ToneMode
     let toneOutputMask: UInt16
     let toneBassDB: Float
     let toneTrebleDB: Float
@@ -194,12 +195,17 @@ extension PresetSnapshot {
         if old.toneEnabled != new.toneEnabled {
             changes.append(.init(category: "Tone", description: "Tone: \(new.toneEnabled ? "enabled" : "disabled")"))
         }
+        if old.toneMode != new.toneMode {
+            changes.append(.init(category: "Tone", description: "Tone mode: \(old.toneMode.name) → \(new.toneMode.name)"))
+        }
         if old.toneOutputMask != new.toneOutputMask {
             changes.append(.init(category: "Tone", description: "Tone outputs: \(String(format: "0x%04X", old.toneOutputMask)) → \(String(format: "0x%04X", new.toneOutputMask))"))
         }
         for (label, o, n) in [("bass", old.toneBassDB, new.toneBassDB), ("treble", old.toneTrebleDB, new.toneTrebleDB),
                               ("tilt", old.toneTiltDB, new.toneTiltDB)] where o != n {
-            changes.append(.init(category: "Tone", description: "Tone \(label): \(formatDB(o)) → \(formatDB(n))"))
+            let positions = label == "bass" && old.toneMode == .quad34 && new.toneMode == .quad34
+            let show = positions ? ToneMode.bassName : formatDB
+            changes.append(.init(category: "Tone", description: "Tone \(label): \(show(o)) → \(show(n))"))
         }
 
         // Crossfeed

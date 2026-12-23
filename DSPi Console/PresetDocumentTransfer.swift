@@ -55,6 +55,7 @@ extension PresetDocument {
         doc.loudness.trebleEnabled = vm.loudness.trebleEnabled
 
         doc.tone.enabled = vm.toneEnabled
+        doc.tone.mode = vm.tone.mode.rawValue
         doc.tone.bassDb = vm.tone.bassDB
         doc.tone.trebleDb = vm.tone.trebleDB
         doc.tone.tiltDb = vm.tone.tiltDB
@@ -743,6 +744,12 @@ enum PresetDocumentApply {
         vm.setLoudness(doc.loudness.enabled)
 
         if vm.firmwareSupportsTone {
+            let mode = ToneMode(rawValue: doc.tone.mode) ?? .standard
+            if vm.firmwareSupportsToneModes {
+                vm.setToneMode(mode)
+            } else if mode != .standard {
+                report.skip("Tone mode \(mode.name) (not supported by this firmware)")
+            }
             vm.setToneBass(doc.tone.bassDb)
             vm.setToneTreble(doc.tone.trebleDb)
             vm.setToneTilt(doc.tone.tiltDb)

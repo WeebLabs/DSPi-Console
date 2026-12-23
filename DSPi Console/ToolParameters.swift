@@ -145,6 +145,7 @@ final class LoudnessParameters: ObservableObject {
 
 /// Tone parameters. `toneEnabled` stays on the view model.
 final class ToneParameters: ObservableObject {
+    @Published var mode: ToneMode = .standard
     @Published var bassDB: Float = 0
     @Published var trebleDB: Float = 0
     /// Positive leans the balance toward treble, negative toward bass.

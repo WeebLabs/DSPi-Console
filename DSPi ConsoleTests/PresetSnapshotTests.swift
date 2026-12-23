@@ -36,6 +36,7 @@ final class PresetSnapshotTests: XCTestCase {
             loudnessIntensity: 0,
             loudnessTreble: true,
             toneEnabled: true,
+            toneMode: .standard,
             toneOutputMask: toneOutputMask,
             toneBassDB: toneBassDB,
             toneTrebleDB: 0,

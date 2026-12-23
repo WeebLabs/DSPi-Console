@@ -565,6 +565,7 @@ private enum ParamOffsetDecoder {
         if off >= BULK_TONE_OFFSET && off < BULK_TONE_OFFSET + WIRE_TONE_PARAMS_SIZE {
             switch off - BULK_TONE_OFFSET {
             case 0:  return ("tone.enabled", fmtBool(payload))
+            case 1:  return ("tone.mode", payload.first.flatMap { ToneMode(rawValue: Int($0))?.name } ?? fmtHex(payload))
             case 2:  return ("tone.output_mask", fmtHex(payload))
             case 4:  return ("tone.bass_db", fmtFloat(payload, suffix: " dB"))
             case 8:  return ("tone.treble_db", fmtFloat(payload, suffix: " dB"))

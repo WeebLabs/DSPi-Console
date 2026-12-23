@@ -6898,6 +6898,8 @@ struct ControlSurfacesSettingsTab: View {
         case CS_NOUN_LEVELLER_SPEED:
             let names = ["Slow", "Medium", "Fast"]
             return (value >= 0 && value < names.count) ? names[value] : "Speed \(value)"
+        case CS_NOUN_TONE_MODE:
+            return ToneMode(rawValue: value)?.name ?? "Mode \(value)"
         case CS_NOUN_CROSSFEED_PRESET:
             let names = ["Default", "Chu Moy", "Meier", "Custom"]
             return (value >= 0 && value < names.count) ? names[value] : "Preset \(value)"

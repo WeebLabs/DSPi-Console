@@ -282,6 +282,8 @@ enum VC {
         static let TONE_TILT = VendorCommand(0x0743)
         /// Tone output mask, u16, bit n = output n. GET and SET.
         static let TONE_MASK = VendorCommand(0x0744)
+        /// Tone curves: 0 Standard, 1 Quad 33 (Bass, Treble), 2 Quad 34 (Bass as Lift and Step -9..9, Tilt -3..3); other values are VC_ERR_VALUE. GET and SET.
+        static let TONE_MODE = VendorCommand(0x0745)
     }
 
     /// Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer.
@@ -785,7 +787,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x04, name: "OUTPUT", revision: 1),
         VendorPageInfo(number: 0x05, name: "ROUTE", revision: 2),
         VendorPageInfo(number: 0x06, name: "FILTER", revision: 1),
-        VendorPageInfo(number: 0x07, name: "DYN", revision: 3),
+        VendorPageInfo(number: 0x07, name: "DYN", revision: 4),
         VendorPageInfo(number: 0x08, name: "FX", revision: 3),
         VendorPageInfo(number: 0x09, name: "MEAS", revision: 1),
         VendorPageInfo(number: 0x0A, name: "CS", revision: 4),
@@ -1269,6 +1271,10 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.DYN.TONE_MASK, pageName: "DYN", name: "TONE_MASK",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(2), setMin: 2, setMax: 2,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.DYN.TONE_MODE, pageName: "DYN", name: "TONE_MODE",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.FX.CROSSFEED_ENABLE, pageName: "FX", name: "CROSSFEED_ENABLE",
                           hasGet: true, hasSet: true, address: .none,

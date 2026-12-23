@@ -122,6 +122,7 @@
     {"id": 1858, "name": "DYN.TONE_TREBLE", "classes": {"get": "read", "set": "control"}, "note": "no 1.1.6 opcode"},
     {"id": 1859, "name": "DYN.TONE_TILT", "classes": {"get": "read", "set": "control"}, "note": "no 1.1.6 opcode"},
     {"id": 1860, "name": "DYN.TONE_MASK", "classes": {"get": "read", "set": "control"}, "note": "no 1.1.6 opcode"},
+    {"id": 1861, "name": "DYN.TONE_MODE", "classes": {"get": "read", "set": "control"}, "note": "no 1.1.6 opcode"},
     {"id": 2064, "name": "FX.CROSSFEED_ENABLE", "classes": {"get": "read", "set": "control"}, "note": "replaces 0x5E SET_CROSSFEED"},
     {"id": 2065, "name": "FX.CROSSFEED_PRESET", "classes": {"get": "read", "set": "control"}, "note": "replaces 0x60 SET_CROSSFEED_PRESET"},
     {"id": 2066, "name": "FX.CROSSFEED_FREQ", "classes": {"get": "read", "set": "control"}, "note": "replaces 0x62 SET_CROSSFEED_FREQ"},

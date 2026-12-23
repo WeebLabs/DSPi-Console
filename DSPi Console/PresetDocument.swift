@@ -259,6 +259,7 @@ struct PresetDocument: Codable {
 
     struct ToneBlock: Codable, Equatable {
         var enabled = true
+        var mode: Int = 0
         var bassDb: Float = 0
         var trebleDb: Float = 0
         var tiltDb: Float = 0
@@ -269,6 +270,7 @@ struct PresetDocument: Codable {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             enabled = c.value(.enabled, true)
+            mode = c.value(.mode, 0)
             bassDb = c.value(.bassDb, 0)
             trebleDb = c.value(.trebleDb, 0)
             tiltDb = c.value(.tiltDb, 0)

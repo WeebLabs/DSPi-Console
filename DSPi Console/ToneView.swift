@@ -11,7 +11,7 @@ class ToneWindowController: NSObject, ObservableObject {
             let view = ToneView(vm: vm, tone: vm.tone).onboardingHint("tone")
 
             window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 780, height: 500),
+                contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
                 styleMask: [.titled, .closable, .resizable],
                 backing: .buffered,
                 defer: false
@@ -24,7 +24,7 @@ class ToneWindowController: NSObject, ObservableObject {
             window?.contentView = hosting
             window?.isReleasedWhenClosed = false
             window?.delegate = self
-            window?.contentMinSize = NSSize(width: 740, height: 496)
+            window?.contentMinSize = NSSize(width: 740, height: 596)
         }
 
         window?.center()
@@ -69,8 +69,8 @@ struct ToneView: View {
             Divider()
 
             if vm.firmwareSupportsTone || !vm.isDeviceConnected {
-                // The curve has the left column to itself and grows to the
-                // height of the parameters and outputs beside it.
+                // The curve fills the left column, so it keeps its size when
+                // a mode shows fewer controls.
                 HStack(alignment: .top, spacing: 0) {
                     toneGraph
                         .toolColumn()
@@ -84,7 +84,6 @@ struct ToneView: View {
                     }
                     .toolColumn()
                 }
-                .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 16)
             } else {
                 unsupportedNote
@@ -159,7 +158,7 @@ struct ToneView: View {
                 // graph alone rather than the whole window.
                 LiveGraphHost(flexibleHeight: true) {
                     ToneGraphPane(
-                        base: .init(bass: tone.bassDB, treble: tone.trebleDB, tilt: tone.tiltDB),
+                        base: .init(mode: tone.mode, bass: tone.bassDB, treble: tone.trebleDB, tilt: tone.tiltDB),
                         isEnabled: vm.toneEnabled, live: graphLive, telemetry: vm.telemetry)
                     .padding(8)
                 }
@@ -187,35 +186,125 @@ struct ToneView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            row("Bass", tone.bassDB, .bass, VC.DYN.TONE_BASS,
-                caption: "The low end, below about 500 Hz.") { vm.setToneBass($0) }
+            if vm.firmwareSupportsToneModes {
+                modeRow
+                Divider()
+            }
 
-            Divider()
-
-            row("Treble", tone.trebleDB, .treble, VC.DYN.TONE_TREBLE,
-                caption: "The high end, above about 1 kHz.") { vm.setToneTreble($0) }
-
-            Divider()
-
-            row("Tilt", tone.tiltDB, .tilt, VC.DYN.TONE_TILT,
-                caption: "Leans the whole range. Up is brighter, down is warmer.") { vm.setToneTilt($0) }
+            // Only the knobs the mode uses. The device keeps the others' values.
+            switch tone.mode {
+            case .standard:
+                bassRow("The low end, below about 250 Hz.")
+                Divider()
+                trebleRow("The high end, above about 1.5 kHz.")
+                Divider()
+                tiltRow("Leans the whole range. Up is brighter, down is warmer.")
+            case .quad33:
+                bassRow("The level at 40 Hz. Larger settings reach further up into the midrange.")
+                Divider()
+                trebleRow("The level at 10 kHz. Larger settings reach further down into the midrange.")
+            case .quad34:
+                bassSwitch
+                Divider()
+                tiltRow("Leans the range around 850 Hz. Up is brighter, down is warmer.")
+            }
         }
     }
 
-    private func row(_ title: String, _ value: Float, _ key: ToneGraphKey, _ command: VendorCommand,
+    private var modeRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Mode")
+                .font(.system(size: 12, weight: .medium))
+
+            Picker("Mode", selection: Binding(get: { tone.mode }, set: { vm.setToneMode($0) })) {
+                ForEach(ToneMode.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .disabled(!controlsEnabled)
+
+            Text(modeDescription)
+                .font(.system(size: 9))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var modeDescription: String {
+        switch tone.mode {
+        case .standard: return "Steep Bass and Treble shelves that leave the midrange alone, and a straight Tilt."
+        case .quad33: return "The broad Bass and Treble curves of the Quad 33 preamplifier."
+        case .quad34: return "The Bass switch and Tilt control of the Quad 34 preamplifier."
+        }
+    }
+
+    /// The Quad 34's Bass is a switch, so its positions are buttons rather than a slider.
+    private var bassSwitch: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Bass")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Text(ToneMode.bassName(tone.bassDB))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            Picker("Bass", selection: Binding(
+                get: { ToneMode.bassPosition(tone.bassDB) },
+                set: { if let i = $0 { vm.setToneBass(ToneMode.bassPositions[i].value) } }
+            )) {
+                ForEach(ToneMode.bassPositions.indices, id: \.self) { i in
+                    Text(ToneMode.bassPositions[i].short)
+                        .accessibilityLabel(ToneMode.bassPositions[i].name)
+                        .tag(Int?.some(i))
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .disabled(!controlsEnabled)
+
+            HStack {
+                Text("Step, Hz")
+                Spacer()
+                Text("Lift, dB")
+            }
+            .font(.system(size: 9))
+            .foregroundColor(.secondary)
+
+            Text("Step takes about 5 dB off the bass, from around the marked frequency down. Lift raises the deepest bass, which makes everything else 12 to 14 dB quieter.")
+                .font(.system(size: 9))
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func bassRow(_ caption: String) -> some View {
+        row("Bass", tone.bassDB, tone.mode.bassRange, .bass, VC.DYN.TONE_BASS, caption: caption) { vm.setToneBass($0) }
+    }
+
+    private func trebleRow(_ caption: String) -> some View {
+        row("Treble", tone.trebleDB, TONE_RANGE_DB, .treble, VC.DYN.TONE_TREBLE, caption: caption) { vm.setToneTreble($0) }
+    }
+
+    private func tiltRow(_ caption: String) -> some View {
+        row("Tilt", tone.tiltDB, tone.mode.tiltRange, .tilt, VC.DYN.TONE_TILT, caption: caption) { vm.setToneTilt($0) }
+    }
+
+    private func row(_ title: String, _ value: Float, _ range: ClosedRange<Float>, _ key: ToneGraphKey, _ command: VendorCommand,
                      caption: String, set: @escaping (Float) -> Void) -> some View {
         ParameterRow(
             title: title,
             unit: "dB",
-            value: value,
-            range: TONE_RANGE_DB,
+            value: value.clamped(to: range),
+            range: range,
             scrollStep: 0.5,
             maxDecimals: 1,
             isEnabled: controlsEnabled,
             caption: caption,
             resetValue: 0,
             live: { v in vm.sendFloatParamToDevice(command, v); graphLive.set(key, v) },
-            set: set
+            set: { set($0.clamped(to: range)) }
         )
     }
 
@@ -292,7 +381,7 @@ enum ToneGraphKey: Hashable { case bass, treble, tilt }
 /// The tone curve, resolving live overrides over the committed values.
 /// Lives in a `LiveGraphHost`, so a live update costs the layout of this view alone.
 private struct ToneGraphPane: View {
-    struct Base: Equatable { var bass, treble, tilt: Float }
+    struct Base: Equatable { var mode: ToneMode; var bass, treble, tilt: Float }
     let base: Base
     let isEnabled: Bool
     @ObservedObject var live: GraphLive<ToneGraphKey>
@@ -302,7 +391,7 @@ private struct ToneGraphPane: View {
     var body: some View {
         ToneCurveView(
             response: ToneResponse(
-                bassDB: live[.bass, or: base.bass], trebleDB: live[.treble, or: base.treble],
+                mode: base.mode, bassDB: live[.bass, or: base.bass], trebleDB: live[.treble, or: base.treble],
                 tiltDB: live[.tilt, or: base.tilt], sampleRate: Double(telemetry.sampleRateHz)),
             isEnabled: isEnabled
         )

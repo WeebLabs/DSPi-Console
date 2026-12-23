@@ -29,7 +29,8 @@ enum CsCatalog {
                        nouns: [CS_NOUN_LOUDNESS, CS_NOUN_LOUDNESS_SPL, CS_NOUN_LOUDNESS_INTENSITY],
                        strip: ["Loudness"], enableNoun: CS_NOUN_LOUDNESS),
         CsNounCategory(name: "Tone",
-                       nouns: [CS_NOUN_TONE, CS_NOUN_TONE_BASS, CS_NOUN_TONE_TREBLE, CS_NOUN_TONE_TILT],
+                       nouns: [CS_NOUN_TONE, CS_NOUN_TONE_MODE, CS_NOUN_TONE_BASS, CS_NOUN_TONE_TREBLE,
+                               CS_NOUN_TONE_TILT],
                        strip: ["Tone"], enableNoun: CS_NOUN_TONE),
         CsNounCategory(name: "Crossfeed",
                        nouns: [CS_NOUN_CROSSFEED, CS_NOUN_CROSSFEED_PRESET, CS_NOUN_CROSSFEED_ITD],
@@ -207,6 +208,7 @@ enum CsCatalog {
         case CS_NOUN_TONE_BASS:          return "Tone Bass"
         case CS_NOUN_TONE_TREBLE:        return "Tone Treble"
         case CS_NOUN_TONE_TILT:          return "Tone Tilt"
+        case CS_NOUN_TONE_MODE:          return "Tone Mode"
         case CS_NOUN_INPUT_LEVEL_MAX:    return "Input Signal Level"
         case CS_NOUN_MACRO:              return indicator ? "Running Automation" : "Run Automation"
         case CS_NOUN_CPU_LOAD:           return "CPU Load"

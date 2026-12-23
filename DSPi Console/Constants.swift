@@ -1320,6 +1320,8 @@ let CS_NOUN_TONE: Int               = 111  // bool: the tone switch
 let CS_NOUN_TONE_BASS: Int          = 112  // continuous dB -12..12
 let CS_NOUN_TONE_TREBLE: Int        = 113  // continuous dB -12..12
 let CS_NOUN_TONE_TILT: Int          = 114  // continuous dB -12..12
+// Caps v30.
+let CS_NOUN_TONE_MODE: Int          = 115  // enum: ToneMode
 /// `CS_NOUN_MACRO` live value while no macro is running (also
 /// `CsExtStatusPacket.macroRunning` when idle).
 let CS_MACRO_NONE: UInt8            = 0xFF

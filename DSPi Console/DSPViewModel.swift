@@ -2171,6 +2171,8 @@ class DSPViewModel: ObservableObject {
     var firmwareSupportsPWM: Bool { firmwareWireFormatVersion >= 38 }
     /// Tone controls (DYN.TONE_*) arrived with wire V40, on both platforms.
     var firmwareSupportsTone: Bool { firmwareWireFormatVersion >= 40 }
+    /// The Quad curves, which share the wire format with firmware that lacks them.
+    var firmwareSupportsToneModes: Bool { firmwareSupportsTone && transport.implements(VC.DYN.TONE_MODE, set: true) != false }
 
     /// The upmixer profile whose routes claim outputs at the current input
     /// count, judged from the config rather than the live status so routing
@@ -2959,6 +2961,7 @@ class DSPViewModel: ObservableObject {
             loudnessIntensity: loudness.intensity,
             loudnessTreble: loudness.trebleEnabled,
             toneEnabled: toneEnabled,
+            toneMode: tone.mode,
             toneOutputMask: tone.outputMask,
             toneBassDB: tone.bassDB,
             toneTrebleDB: tone.trebleDB,
