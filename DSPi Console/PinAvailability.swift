@@ -20,6 +20,7 @@ enum PinFunction: UInt8, CaseIterable {
     case i2cCtrl  = 11   // role 0 SDA, 1 SCL
     case controlSurface = 12  // index = binding slot
     case pwmOut   = 13   // index = output slot; role 0 left, 1 right (one PWM slice)
+    case radio    = 14   // Pico W boards: GPIO 23, 24, 25 and 29, wired to the radio
 
     /// The Overview groups claims by this.
     var role: PinRole {
@@ -28,7 +29,7 @@ enum PinFunction: UInt8, CaseIterable {
         case .i2sClock, .mck: return .clock
         case .adatRx, .spdifRx, .i2sRx: return .input
         case .uartCtrl, .i2cCtrl, .controlSurface: return .control
-        case .dacMute: return .utility
+        case .dacMute, .radio: return .utility
         }
     }
 }

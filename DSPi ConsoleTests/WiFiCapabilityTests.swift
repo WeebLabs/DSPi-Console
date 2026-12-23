@@ -83,7 +83,7 @@ final class WiFiWiredOnlyTests: XCTestCase {
         let usb = DeviceLinkStatus()
         usb.link = .usb
         for function in PinFunction.allCases {
-            let cmd = function.pinSetCommand
+            guard let cmd = function.pinSetCommand else { continue }
             let info = VendorCommandRegistry.info(for: cmd)!
             XCTAssertEqual(wifi.isAvailable(cmd, set: true), !Self.flaggedWiredOnly(info, set: true), "\(function)")
             XCTAssertTrue(usb.isAvailable(cmd, set: true), "\(function) over USB")

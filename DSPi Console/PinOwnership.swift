@@ -49,6 +49,7 @@ extension DSPViewModel {
         case .uartCtrl: return "UART Control"
         case .i2cCtrl: return "I2C Control"
         case .controlSurface: return "Control Surface \(i + 1)"
+        case .radio: return "Wireless Radio"
         }
     }
 
@@ -164,6 +165,7 @@ extension DSPViewModel {
         case .uartCtrl: return "UART control"
         case .i2cCtrl: return "I2C control"
         case .controlSurface: return "control surfaces"
+        case .radio: return "the wireless radio"
         }
     }
 }

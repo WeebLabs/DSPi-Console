@@ -74,7 +74,7 @@ extension DSPViewModel {
     /// or the pin map is unavailable.  The Overview keeps `pinMapUnavailableReason`.
     func pinEditUnavailableReason(_ function: PinFunction) -> String? {
         let link = AppState.shared.linkStatus
-        if !link.isAvailable(function.pinSetCommand, set: true) { return DeviceLinkStatus.wiredOnlyHelp }
+        if let command = function.pinSetCommand, !link.isAvailable(command, set: true) { return DeviceLinkStatus.wiredOnlyHelp }
         return pinMapUnavailableReason
     }
 
@@ -86,8 +86,8 @@ extension DSPViewModel {
 
 extension PinFunction {
     /// The SET that moves this function's pin.  Its registry flag alone decides
-    /// whether Wi-Fi may send it, so a registry refresh is the only gate.
-    var pinSetCommand: VendorCommand {
+    /// whether Wi-Fi may send it, so a registry refresh is the only gate.  Nil for fixed pins.
+    var pinSetCommand: VendorCommand? {
         switch self {
         case .output, .pwmOut: return VC.OUTPUT.PIN
         case .i2sClock: return VC.CLOCK.I2S_BCK_PIN
@@ -100,6 +100,7 @@ extension PinFunction {
         case .uartCtrl: return VC.XPORT.UART_CONFIG
         case .i2cCtrl: return VC.XPORT.I2C_CONFIG
         case .controlSurface: return VC.CS.BINDING
+        case .radio: return nil
         }
     }
 }

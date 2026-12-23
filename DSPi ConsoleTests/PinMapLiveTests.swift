@@ -25,7 +25,7 @@ final class PinMapLiveTests: XCTestCase {
         XCTAssertTrue(claims.claims.allSatisfy { $0.function != nil }, "every function ID is known")
 
         let rp2350 = usb.getData(VC.SYS.PLATFORM, length: 7)?.first == 1
-        let shape = PinMapShape(pinOutputs: rp2350 ? 5 : 3, spdifInputs: 1, i2sPairs: 1, csTypes: [])
+        let shape = PinMapShape(pinOutputs: rp2350 ? 4 : 2, spdifInputs: 1, i2sPairs: 1, csTypes: [])
         for key in shape.keys {
             let result = usb.get(key.command, value: key.address, length: PinAvailability.maxReplySize)
             if case .failure(.vcUnknown) = result, !rp2350, key == .adatTx || key == .adatRx { continue }
