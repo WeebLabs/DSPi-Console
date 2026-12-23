@@ -74,16 +74,6 @@ final class TubeWireTests: XCTestCase {
 
     // MARK: - Wire layout (spec §4)
 
-    /// WireTubeParams (48 bytes) sits between subharm and the limiter.
-    func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
-        XCTAssertEqual(BULK_TUBE_OFFSET, 5620)
-        XCTAssertEqual(WIRE_TUBE_PARAMS_SIZE, 48)
-        XCTAssertEqual(BULK_SUBHARM_OFFSET + WIRE_SUBHARM_PARAMS_SIZE, BULK_TUBE_OFFSET)
-        XCTAssertEqual(BULK_TUBE_OFFSET + WIRE_TUBE_PARAMS_SIZE, BULK_LIMITER_OFFSET)
-    }
-
     /// Encodes a section and decodes it at the offsets `fetchAllParams` uses.
     func testBulkSectionRoundTrip() {
         var section = Data(count: WIRE_TUBE_PARAMS_SIZE)

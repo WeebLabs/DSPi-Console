@@ -145,7 +145,7 @@ final class LinkFixtureGeneratorTests: XCTestCase {
         try write(status, "device/status_wvalue9.bin")
         try write(platform, "device/platform.bin")
         let masterVol: Float = bulk.withUnsafeBytes { $0.load(fromByteOffset: BULK_MASTER_VOLUME_OFFSET, as: Float.self) }
-        let preamp: Float = bulk.withUnsafeBytes { $0.load(fromByteOffset: BULK_GLOBAL_OFFSET, as: Float.self) }
+        let preamp: Float = bulk.withUnsafeBytes { $0.load(fromByteOffset: BULK_PREAMP_OFFSET, as: Float.self) }
         let s = [UInt8](status)
         let v = reply.version
         var platformInfo: [String: Any] = ["raw_hex": platform.map { String(format: "%02x", $0) }.joined(),

@@ -601,95 +601,112 @@ let PIN_CONFIG_WIRED_ONLY: UInt8     = 0xFE
 // Bulk parameters (STORE.ALL_PARAMS): one flat WireBulkParams image, sized for
 // RP2350 on both platforms; RP2040 zero-pads the entries it lacks.  Only this
 // exact version is accepted.  Layout: firmware bulk_params.h.
-/// V40 appended the tone controls (BULK_TONE_OFFSET) and V39 the channel links
-/// (BULK_LINKS_OFFSET).  V38 dropped the PDM sub
-/// output (8 / 4 outputs, 4 / 2 pin outputs) and grew the pin section to 16 bytes with the PWM right pins and quality levels.
-let WIRE_FORMAT_VERSION: Int            = 40
-let BULK_PARAMS_SIZE: UInt16            = 6224
+/// V41 groups the image by owner: the sound sections a preset holds, then what
+/// the active preset recalls, then the device's own settings.
+let WIRE_FORMAT_VERSION: Int            = 41
+let BULK_PARAMS_SIZE: UInt16            = 5692
 
 /// Wire array dimensions (RP2350 counts; the header carries the live ones).
 let WIRE_MAX_OUTPUT_CHANNELS: Int       = 8
 let WIRE_MAX_CHANNELS: Int              = 16
 let WIRE_MAX_PIN_OUTPUTS: Int           = 4
 
-// --- V40 absolute section offsets ---
-let BULK_GLOBAL_OFFSET: Int             = 16
+// --- V41 absolute section offsets: the sound ---
+let BULK_BYPASS_OFFSET: Int             = 16
+/// enabled, treble_enabled, output_mask u16, then ref_spl and intensity as f32.
+let BULK_LOUDNESS_OFFSET: Int           = 20
 let BULK_CROSSFEED_OFFSET: Int          = 32
-let BULK_DELAYS_OFFSET: Int             = 64    // float delay_ms[16]
-let BULK_CROSSPOINT_OFFSET: Int         = 128   // crosspoints[8][8]
-let BULK_OUTPUTS_OFFSET: Int            = 640   // WireOutputChannel[8]
-/// WirePinConfig (16 bytes): num_pin_outputs, pins[4], pins_r[4] (PWM right
-/// pins), pwm_levels[4], reserved[3].
-let BULK_PINS_OFFSET: Int               = 736
-let BULK_PINS_R_OFFSET: Int             = BULK_PINS_OFFSET + 1 + WIRE_MAX_PIN_OUTPUTS
-let BULK_PWM_LEVELS_OFFSET: Int         = BULK_PINS_R_OFFSET + WIRE_MAX_PIN_OUTPUTS
+let BULK_CROSSPOINT_OFFSET: Int         = 48    // crosspoints[8][8]
+let BULK_OUTPUTS_OFFSET: Int            = 560   // WireOutputChannel[8]
+let BULK_DELAYS_OFFSET: Int             = 656   // float delay_ms[16]
+let BULK_PREAMP_OFFSET: Int             = 720   // preamp_db[8]
 let BULK_EQ_OFFSET: Int                 = 752   // eq[16][12]
-let BULK_CHANNEL_NAMES_OFFSET: Int      = 3824  // names[16][32]
-let BULK_I2S_OFFSET: Int                = 4336
-/// Byte +8 within WireI2SConfig: clock_pin_mode_p1 (+1 encoded: 0=absent,
-/// 1=unified, 2=split).
-let BULK_I2S_CLOCK_PIN_MODE_OFFSET: Int = BULK_I2S_OFFSET + 8
-/// Byte +9 within WireI2SConfig: bck_pin_slave GPIO (0=absent; LRCLK = +1).
-let BULK_I2S_BCK_PIN_SLAVE_OFFSET: Int  = BULK_I2S_OFFSET + 9
-let BULK_LEVELLER_OFFSET: Int           = 4352  // WireLevellerConfig, 20 bytes (detector/apply masks at +16/+17)
-let BULK_PREAMP_OFFSET: Int             = 4372  // preamp_db[8]
-let BULK_MASTER_VOLUME_OFFSET: Int      = 4404
-let BULK_INPUT_CONFIG_OFFSET: Int       = 4420  // input_source, spdif_rx_pin, i2s_rx_pin, i2s_rate
-/// Bytes +8/+9/+10 are the optional SPDIF 2/3/4 pins; +11 is the S/PDIF block
-/// count (1..4, 0 = absent).
-let BULK_INPUT_SPDIF_RX_COUNT_OFFSET: Int = BULK_INPUT_CONFIG_OFFSET + 11
-/// Byte +12 within WireInputConfig: i2s_clock_mode (0=master, 1=slave).
-let BULK_INPUT_I2S_CLOCK_MODE_OFFSET: Int = BULK_INPUT_CONFIG_OFFSET + 12
-/// ADAT input pin (+13) and clock mode (+15), and the input block switches (+14).
-/// All keep 0 as "absent, keep live": the clock mode and the switch mask are
-/// stored plus one, and the pin is a raw GPIO with 0 = unset.
-let BULK_INPUT_ADAT_PIN_OFFSET: Int          = BULK_INPUT_CONFIG_OFFSET + 13
-let BULK_INPUT_ENABLE_P1_OFFSET: Int         = BULK_INPUT_CONFIG_OFFSET + 14
-let BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET: Int = BULK_INPUT_CONFIG_OFFSET + 15
-/// Bits of the input block switch mask (`input_enable_p1` minus one).
-let INPUT_ENABLE_SPDIF: UInt8 = 0x01
-let INPUT_ENABLE_I2S: UInt8   = 0x02
-let INPUT_ENABLE_ADAT: UInt8  = 0x04
-let BULK_LG_OFFSET: Int                 = 4436
-let BULK_USER_VOLUME_OFFSET: Int        = 4452  // user_volume_db, user_mute
-let BULK_DAC_HW_MUTE_OFFSET: Int        = 4468
-let BULK_CROSSOVER_OFFSET: Int          = 4484  // crossovers[16][4]
-let BULK_ADAT_OFFSET: Int               = 5508  // WireAdatConfig (enabled, pin, reserved[6])
+/// crossovers[8][4], one row per output: inputs have no crossover.
+let BULK_CROSSOVER_OFFSET: Int          = 3824
+let BULK_CHANNEL_NAMES_OFFSET: Int      = 4336  // names[16][32]
+let BULK_LEVELLER_OFFSET: Int           = 4848  // 20 bytes, detector/apply masks at +16/+17
 /// WirePsybassParams: enabled+reserved, output_mask u16 (+2), then five floats
 /// cutoff/harmonics/drive/character/original (+4/+8/+12/+16/+20).
-let BULK_PSYBASS_OFFSET: Int            = 5516
-/// WireUpmixParams: byte-identical to UpmixConfigPacket (spec §6.1) -
-/// enabled/center_mode/surround_mode (+0..2), presence_q1 i8 (+3), then ten
-/// f32 params (+4..+40).
-let BULK_UPMIX_OFFSET: Int              = 5540
+let BULK_PSYBASS_OFFSET: Int            = 4868
 /// WireSubharmParams (36 bytes): enabled (+0), reserved (+1), output_mask u16
 /// (+2), floats low/high/boost (+4/+8/+12), top_db (+16), select_depth (+20),
 /// select_hold_ms (+24), ceiling_db (+28), select_mode (+32), link_pairs (+33).
 /// `solo` is absent by design, so a bulk apply never changes it.
-let BULK_SUBHARM_OFFSET: Int            = 5584
+let BULK_SUBHARM_OFFSET: Int            = 4892
 let WIRE_SUBHARM_PARAMS_SIZE: Int       = 36
 /// WireTubeParams (48 bytes): enabled (+0), tube_type (+1), rectifier (+2),
 /// xfmr_enabled (+3), output_mask u16 (+4), then nine floats from +8 and a
 /// reserved float (+44).
-let BULK_TUBE_OFFSET: Int               = 5620
+let BULK_TUBE_OFFSET: Int               = 4928
 let WIRE_TUBE_PARAMS_SIZE: Int          = 48
+/// WireSpatialParams, byte-identical to SpatialConfigPacket.
+let BULK_SPATIAL_OFFSET: Int            = 4976
+/// upmix[2], one per profile: the 44-byte UpmixConfigPacket, then its
+/// 36-byte extension.
+let BULK_UPMIX_OFFSET: Int              = 5008
+let WIRE_UPMIX_PROFILE_SIZE: Int        = 80
+/// links[12] sits at BULK_LINKS_OFFSET, between the upmixer and the tone controls.
+/// WireToneParams (16 bytes): enabled, reserved, output_mask u16, then bass,
+/// treble and tilt as f32 dB.
+let BULK_TONE_OFFSET: Int               = 5456
+let WIRE_TONE_PARAMS_SIZE: Int          = 16
+/// What the active preset recalls besides its sound (PresetRecall bits).
+let BULK_PRESET_RECALL_OFFSET: Int      = 5472
+
+// --- V41: the device's own settings ---
+/// The stored WiringRecord, byte for byte.  A pin of 0 means unset.
+let BULK_WIRING_OFFSET: Int                 = 5476
+let WIRING_RECORD_SIZE: Int                 = 43
+let BULK_OUTPUT_PINS_OFFSET: Int            = BULK_WIRING_OFFSET          // [8]
+let BULK_OUTPUT_TYPES_OFFSET: Int           = BULK_WIRING_OFFSET + 8      // [4]
+let BULK_I2S_BCK_PIN_OFFSET: Int            = BULK_WIRING_OFFSET + 12
+let BULK_MCK_PIN_OFFSET: Int                = BULK_WIRING_OFFSET + 13
+let BULK_MCK_ENABLED_OFFSET: Int            = BULK_WIRING_OFFSET + 14
+let BULK_MCK_MULTIPLIER_OFFSET: Int         = BULK_WIRING_OFFSET + 15     // 0 = 128x, 1 = 256x
+let BULK_SPDIF_RX_PIN_OFFSET: Int           = BULK_WIRING_OFFSET + 16
+let BULK_I2S_RX_PIN_OFFSET: Int             = BULK_WIRING_OFFSET + 17     // stereo pair 0
+/// The I2S input rate enum plus one, 0 = unset.
+let BULK_I2S_INPUT_RATE_P1_OFFSET: Int      = BULK_WIRING_OFFSET + 18
+let BULK_I2S_INPUT_CHANNELS_OFFSET: Int     = BULK_WIRING_OFFSET + 19
+let BULK_I2S_RX_PIN_EXT_OFFSET: Int         = BULK_WIRING_OFFSET + 20     // [3], pairs 1..3
+let BULK_ADAT_ENABLED_OFFSET: Int           = BULK_WIRING_OFFSET + 23
+let BULK_ADAT_PIN_OFFSET: Int               = BULK_WIRING_OFFSET + 24
+/// The S/PDIF count and the S/PDIF and I2S switches in one byte (InputBlocks).
+let BULK_INPUT_BLOCKS_OFFSET: Int           = BULK_WIRING_OFFSET + 25
+let BULK_SPDIF_RX_PIN_EXT_OFFSET: Int       = BULK_WIRING_OFFSET + 26     // [2], inputs 2 and 3
+let BULK_I2S_CLOCK_MODE_OFFSET: Int         = BULK_WIRING_OFFSET + 28     // 0 master, 1 slave
+let BULK_I2S_CLOCK_PIN_MODE_OFFSET: Int     = BULK_WIRING_OFFSET + 29     // 0 unified, 1 split
+let BULK_I2S_BCK_PIN_SLAVE_OFFSET: Int      = BULK_WIRING_OFFSET + 30
+let BULK_ADAT_INPUT_PIN_OFFSET: Int         = BULK_WIRING_OFFSET + 31     // 0xFF = unset
+let BULK_ADAT_INPUT_ENABLED_OFFSET: Int     = BULK_WIRING_OFFSET + 32
+let BULK_ADAT_INPUT_CLOCK_MODE_OFFSET: Int  = BULK_WIRING_OFFSET + 33     // 0 master, 1 slave
+let BULK_SPDIF_RX_PIN4_OFFSET: Int          = BULK_WIRING_OFFSET + 34
+let BULK_OUTPUT_PINS_R_OFFSET: Int          = BULK_WIRING_OFFSET + 35     // [4], PWM right
+let BULK_PWM_LEVELS_OFFSET: Int             = BULK_WIRING_OFFSET + 39     // [4]
+let BULK_INPUT_SOURCE_OFFSET: Int       = 5520
+let BULK_MASTER_VOLUME_OFFSET: Int      = 5524
+let BULK_USER_VOLUME_OFFSET: Int        = 5540  // user_volume_db, user_mute
+let BULK_LG_OFFSET: Int                 = 5556
+let BULK_DAC_HW_MUTE_OFFSET: Int        = 5572
 /// WireLimiterParams: one WireLimiterOutput per output - enabled (+0),
 /// link_group (+1), two reserved bytes, threshold_db (+4), release_ms (+8).
 /// Records past the device's output count are zero.
-let BULK_LIMITER_OFFSET: Int            = 5668
+let BULK_LIMITER_OFFSET: Int            = 5588
 let WIRE_LIMITER_OUTPUT_SIZE: Int       = 12
 let WIRE_LIMITER_PARAMS_SIZE: Int       = WIRE_LIMITER_OUTPUT_SIZE * WIRE_MAX_OUTPUT_CHANNELS
-/// WireUpmixV2Params: profile 0's 36-byte extension (+0), profile 1's 44-byte
-/// base (+36) and its extension (+80).
-let BULK_UPMIX2_OFFSET: Int             = 5764
-let WIRE_UPMIX2_PARAMS_SIZE: Int        = 116
-/// WireSpatialParams, byte-identical to SpatialConfigPacket.  Followed by the
-/// decode section at BULK_DECODE_OFFSET.
-let BULK_SPATIAL_OFFSET: Int            = 5880
-/// WireToneParams (16 bytes): enabled, reserved, output_mask u16, then bass,
-/// treble and tilt as f32 dB.  Follows the channel links and ends the image.
-let BULK_TONE_OFFSET: Int               = 6208
-let WIRE_TONE_PARAMS_SIZE: Int          = 16
+
+/// The wiring record's input block byte.
+struct InputBlocks: Equatable {
+    var spdifCount: Int
+    var spdifOn: Bool
+    var i2sOn: Bool
+
+    init(_ raw: UInt8) {
+        spdifCount = Int(raw & 0x03) + 1
+        spdifOn = raw & 0x04 != 0
+        i2sOn = raw & 0x08 != 0
+    }
+}
 
 /// Bytes per WireCrosspoint (enabled, phase_invert, reserved[2], gain_db).
 let WIRE_CROSSPOINT_SIZE: Int           = 8
@@ -853,6 +870,7 @@ let PARAM_SRC_I2C: UInt8               = 9
 /// A write that arrived over the radio's UDP control port.
 let PARAM_SRC_UDP: UInt8               = 10
 let PARAM_SRC_BLE: UInt8               = 11
+let PARAM_SRC_AUTOMATION: UInt8        = 12
 
 // Control Surfaces (user-wired physical controls and indicators).  See
 // Documentation/Features/control_surfaces_spec.md.  Buttons, toggle switches,

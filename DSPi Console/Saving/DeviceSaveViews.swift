@@ -9,9 +9,20 @@ struct DeviceSaveBar: View {
     /// False on pages whose edits have no undo step: the button would take
     /// back an earlier edit made on another page.
     var offersUndo = true
+    /// The active preset, on a page whose changes it holds when it has its own wiring.
+    var wiringPreset: String?
+    var savePreset: () -> Void = {}
+
+    private var showsWiring: Bool { wiringPreset != nil && saving.wiringIsPresets }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let wiringPreset, showsWiring {
+                PresetWiringRow(title: wiringPreset, hasUnsavedChanges: saving.soundChanged, save: savePreset)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                Divider().opacity(0.6)
+            }
             if !saving.temporary.isEmpty {
                 TemporaryChangesRow(saving: saving, outputName: outputName)
                     .padding(.horizontal, 16)
@@ -51,7 +62,7 @@ struct DeviceSaveBar: View {
             HStack(spacing: 8) {
                 SaveStatusIcon(status: status)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(status.title)
+                    Text(showsWiring && status == .saved ? "Device settings saved" : status.title)
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(status == .saved ? .secondary : .primary)
@@ -63,7 +74,7 @@ struct DeviceSaveBar: View {
                     }
                 }
             }
-            .help(status.detail)
+            .help(showsWiring && status == .saved ? "" : status.detail)
             .accessibilityElement(children: .combine)
         } else {
             Label("Update the firmware to have the device save its settings", systemImage: "exclamationmark.triangle.fill")

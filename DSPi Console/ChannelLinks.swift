@@ -200,7 +200,7 @@ struct ChannelLinkTable: Equatable {
     }
 }
 
-let BULK_LINKS_OFFSET: Int = 5920   // links[12], 24 bytes each
+let BULK_LINKS_OFFSET: Int = 5168   // links[12], 24 bytes each
 
 // MARK: - View model
 
@@ -404,8 +404,8 @@ extension DSPViewModel {
     /// drag works out partners from the values it started with.
     func holdLinkedChange(offset: UInt16, size: UInt16, payload: Data) -> Bool {
         let off = Int(offset)
-        let band = (off >= BULK_EQ_OFFSET && off < BULK_CHANNEL_NAMES_OFFSET)
-            || (off >= BULK_CROSSOVER_OFFSET && off < BULK_CROSSOVER_OFFSET + WIRE_MAX_CHANNELS * WIRE_MAX_XOVER_BANDS * WIRE_BAND_PARAMS_SIZE)
+        // The crossovers follow the EQ, and the names follow them.
+        let band = off >= BULK_EQ_OFFSET && off < BULK_CHANNEL_NAMES_OFFSET
         guard band || Self.isLinkableValue(off) else { return false }
         heldLinkChanges[off] = (size, payload)
         scheduleHeldLinkChanges()
@@ -453,13 +453,13 @@ extension DSPViewModel {
         guard Self.isLinkableValue(off) else { return false }
         let float: Float? = size == 4 && payload.count >= 4
             ? payload.withUnsafeBytes { $0.loadUnaligned(as: Float.self) } : nil
-        if off >= BULK_PREAMP_OFFSET {
+        if off >= BULK_PREAMP_OFFSET, off < BULK_PREAMP_OFFSET + MAX_MATRIX_INPUTS * 4 {
             guard let float else { return false }
             let ch = (off - BULK_PREAMP_OFFSET) / 4
             if preampDB[ch] != float { preampDB[ch] = float }
             return true
         }
-        if off < BULK_CROSSPOINT_OFFSET {
+        if off >= BULK_DELAYS_OFFSET, off < BULK_DELAYS_OFFSET + WIRE_MAX_CHANNELS * 4 {
             guard let float else { return false }
             let ch = (off - BULK_DELAYS_OFFSET) / 4
             if channelDelays[ch] != float { channelDelays[ch] = float }

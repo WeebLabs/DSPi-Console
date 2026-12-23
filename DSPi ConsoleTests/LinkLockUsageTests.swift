@@ -182,22 +182,7 @@ final class LinkLockUsageTests: XCTestCase {
 
     func testCopyPresetHoldsOneLockAcrossBothSaves() {
         let rig = makeRig()
-        // GET_ACTIVE reports the last slot saved, which is how copyPreset
-        // learns each deferred save has finished.
-        let lastSaved = StatusBoxInt()
-        let rec = Recorder()
-        rig.device.responder = { [unowned self] req in
-            switch req.commandID {
-            case VC.STORE.PRESET_SAVE.id:
-                rec.record(self.holder(rig), self.probe(rig))
-                lastSaved.set(Int(req.wValue))
-                return self.ok(req)
-            case VC.STORE.PRESET_ACTIVE.id:
-                return self.ok(req, Data([UInt8(lastSaved.get())]))
-            default:
-                return self.ok(req)
-            }
-        }
+        let rec = instrument(rig, code: VC.STORE.PRESET_SAVE, answer: savingDevice())
         let status = offMain { rig.vm.copyPreset(from: 1, to: 4) }
         XCTAssertEqual(status, PRESET_OK)
         XCTAssertEqual(rec.seenHolders, [LinkHub.localSessionID, LinkHub.localSessionID],
@@ -217,11 +202,50 @@ final class LinkLockUsageTests: XCTestCase {
         XCTAssertNil(holder(rig))
     }
 
-    private final class StatusBoxInt {
-        private var value = -1
-        private let lock = NSLock()
-        func set(_ v: Int) { lock.lock(); value = v; lock.unlock() }
-        func get() -> Int { lock.lock(); defer { lock.unlock() }; return value }
+    /// Accepts a save, runs it two readings later, and ends it with `result`.
+    private func savingDevice(result: UInt8 = 0) -> (LinkCmdRequest) -> LinkCmdResponse {
+        let lock = NSLock()
+        var saves: UInt8 = 7, pending = false, readings = 0, last: UInt8 = 0
+        return { [unowned self] req in
+            lock.lock(); defer { lock.unlock() }
+            if req.commandID == VC.STORE.PRESET_SAVE.id { pending = true; readings = 0 }
+            guard req.commandID == VC.STORE.SAVE_STATE.id else { return self.ok(req) }
+            readings += 1
+            // The list is stored first, so the count moves even when the sound then fails.
+            if pending, readings > 2 { pending = false; saves += 1; last = result }
+            var reply = Data(count: Int(DeviceSaveState.replyLength))
+            reply[2] = last; reply[4] = saves; reply[8] = pending ? 0x02 : 0
+            return self.ok(req, reply)
+        }
+    }
+
+    func testSavePresetWaitsForTheDeviceAndReportsItsResult() {
+        for result in [PRESET_OK, PRESET_ERR_FLASH_WRITE] {
+            let rig = makeRig()
+            rig.device.responder = savingDevice(result: result)
+            XCTAssertEqual(offMain { rig.vm.savePreset(slot: 2) }, result)
+            settle(0.1)
+            XCTAssertEqual(rig.vm.isPresetOccupied(2), result == PRESET_OK)
+            XCTAssertNil(holder(rig))
+        }
+    }
+
+    // MARK: Preset undo
+
+    func testUndoRunsOnlyWhileTheDeviceStillOffersTheSameOne() {
+        let asked = PresetUndo(kind: .save, slot: 3)
+        for (offered, expected) in [(asked, DSPViewModel.PresetUndoResult.done), (PresetUndo(kind: .clear, slot: 5), .superseded)] {
+            let rig = makeRig()
+            let undone = StatusBox()
+            let rec = instrument(rig, code: VC.STORE.PRESET_UNDO) { [unowned self] req in
+                guard req.commandID == VC.STORE.PRESET_UNDO.id else { return self.ok(req) }
+                if req.direction == .set { undone.set(.ok) }
+                return self.ok(req, undone.get() == nil ? Data([offered.kind.rawValue, UInt8(offered.slot)]) : Data([0, 0]))
+            }
+            XCTAssertEqual(offMain { rig.vm.undoPreset(asked) }, expected)
+            XCTAssertEqual(rec.seenHolders, expected == .done ? [LinkHub.localSessionID] : [])
+            XCTAssertNil(holder(rig))
+        }
     }
 
     // MARK: Save hold

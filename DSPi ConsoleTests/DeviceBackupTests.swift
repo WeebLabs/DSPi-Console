@@ -295,7 +295,10 @@ final class DeviceBackupTests: XCTestCase {
         // The other preset's own values have no place any more, and the user is told.
         XCTAssertEqual(startsWithLast.settingsLost(of: startsWithLast.presets[0]), [])
         XCTAssertEqual(startsWithLast.settingsLost(of: startsWithLast.presets[1]),
-                       ["inputs, outputs and pins", "LG Sound Sync", "master volume"])
+                       ["LG Sound Sync", "master volume"])
+        // Its pins go with it.
+        XCTAssertEqual(startsWithLast.recall(of: startsWithLast.presets[0]), .usual)
+        XCTAssertEqual(startsWithLast.recall(of: startsWithLast.presets[1]), [.input, .listeningVolume, .wiring])
     }
 
     func testOlderFileWithIndependentSettingsKeepsThem() throws {
@@ -305,8 +308,20 @@ final class DeviceBackupTests: XCTestCase {
             """)
         XCTAssertEqual(b.masterVolumeDb, -40)
         XCTAssertEqual(b.settingsLost(of: b.presets[0]), ["LG Sound Sync"], "the presets' pins and volume were never used")
+        XCTAssertEqual(b.recall(of: b.presets[0]), .usual)
         XCTAssertEqual(b.startupVolume, StartupVolume(fixed: true, db: -40), "that firmware always started at the stored level")
         XCTAssertEqual(b.wiring?.io.i2sBckPin, 20)
+    }
+
+    func testWhatAPresetRecallsSurvivesTheFile() throws {
+        var b = sampleBackup()
+        b.device.outputConfig = .init()
+        b.presets[0].document.global.recall = Int(PresetRecall([.masterVolume, .wiring]).rawValue)
+        b.presets[1].document.global.recall = 0xF1   // bits a newer app may add
+        let back = try DeviceBackupFile.decode(DeviceBackupFile.encode(b))
+        XCTAssertEqual(back.recall(of: back.presets[0]), [.masterVolume, .wiring])
+        XCTAssertEqual(back.recall(of: back.presets[1]), .input)
+        XCTAssertEqual(back.recall(of: back.presets[2]), .usual)
     }
 
     // MARK: Control-surface filtering

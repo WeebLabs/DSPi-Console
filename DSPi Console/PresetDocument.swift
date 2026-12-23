@@ -133,6 +133,8 @@ struct PresetDocument: Codable {
         static let inputPairCount = MAX_MATRIX_INPUTS / 2
         /// additive: the preset's channel links.  nil in files older than linking.
         var links: [LinkBlock]?
+        /// additive: PresetRecall bits.  Only a restore of a whole device uses them.
+        var recall: Int?
 
         init() {}
 
@@ -146,6 +148,7 @@ struct PresetDocument: Codable {
             lgSoundSyncEnabled = c.value(.lgSoundSyncEnabled, false)
             inputPairLinked = c.value(.inputPairLinked, Array(repeating: false, count: Self.inputPairCount))
             links = c.value(.links, nil)
+            recall = c.value(.recall, nil)
         }
     }
 
@@ -784,6 +787,9 @@ struct PresetDocument: Codable {
     /// its own block because it describes a board, not a listening setup - the
     /// same split the firmware makes with output_config_mode.
     struct IoBlock: Codable, Equatable {
+        /// Without the DAC mute, which is the board's and never a preset's.
+        var sharedWiring: IoBlock { var io = self; io.dacHwMute = nil; return io }
+
         /// By slot.  Documents from before PWM carry a fifth entry, the removed
         /// PDM pin (third on RP2040, after its two slots); readers take one per slot.
         var outputPins: [UInt8] = OUTPUT_PIN_DEFAULTS

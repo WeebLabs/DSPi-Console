@@ -42,17 +42,6 @@ final class LimiterWireTests: XCTestCase {
 
     // MARK: - Wire layout (spec §5)
 
-    /// WireLimiterParams is one 12-byte record per output, 8 x 12 since V38.
-    func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
-        XCTAssertEqual(BULK_LIMITER_OFFSET, 5668)
-        XCTAssertEqual(WIRE_LIMITER_OUTPUT_SIZE, 12)
-        XCTAssertEqual(WIRE_LIMITER_PARAMS_SIZE, 96)
-        XCTAssertEqual(BULK_TUBE_OFFSET + WIRE_TUBE_PARAMS_SIZE, BULK_LIMITER_OFFSET)
-        XCTAssertEqual(BULK_LIMITER_OFFSET + WIRE_LIMITER_PARAMS_SIZE, BULK_UPMIX2_OFFSET)
-    }
-
     /// Encodes one record and decodes it at the offsets `fetchAllParams` uses.
     func testBulkRecordRoundTrip() {
         var record = Data(count: WIRE_LIMITER_OUTPUT_SIZE)

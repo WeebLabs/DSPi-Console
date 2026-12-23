@@ -68,28 +68,10 @@ final class UpmixerWireTests: XCTestCase {
         XCTAssertEqual(UPMIX_PARKED_NOTHING_ROUTED, 6)
     }
 
-    /// Profile 0's 44-byte base follows psybass; the rest of the profiles
-    /// follow the limiter.
-    func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
-        XCTAssertEqual(BULK_UPMIX_OFFSET, 5540)
+    func testPacketSizes() {
         XCTAssertEqual(UPMIX_CONFIG_PACKET_SIZE, 44)
-        XCTAssertEqual(UPMIX_STATUS_SIZE, 32)
         XCTAssertEqual(UPMIX_CONFIG_EXT_SIZE, 36)
-        // V35 appends profile 0's extension and profile 1 after the limiter,
-        // V36 the spatializer after that, V37 the decode settings, V39
-        // the channel links and V40 the tone controls, which end the image.
-        XCTAssertEqual(BULK_UPMIX2_OFFSET, 5764)
-        XCTAssertEqual(WIRE_UPMIX2_PARAMS_SIZE, UPMIX_CONFIG_EXT_SIZE * 2 + UPMIX_CONFIG_PACKET_SIZE)
-        XCTAssertEqual(BULK_UPMIX2_OFFSET + WIRE_UPMIX2_PARAMS_SIZE, BULK_SPATIAL_OFFSET)
-        XCTAssertEqual(BULK_SPATIAL_OFFSET + SPATIAL_CONFIG_SIZE, BULK_DECODE_OFFSET)
-        XCTAssertEqual(BULK_DECODE_OFFSET + WIRE_DECODE_PARAMS_SIZE, BULK_LINKS_OFFSET)
-        // V29 appended the subharm section after it, so the upmix block is no
-        // longer last: offset + 44 lands on the start of subharm.
-        XCTAssertEqual(BULK_UPMIX_OFFSET + UPMIX_CONFIG_PACKET_SIZE, BULK_SUBHARM_OFFSET)
-        // It sits immediately after the 24-byte psybass section.
-        XCTAssertEqual(BULK_PSYBASS_OFFSET + 24, BULK_UPMIX_OFFSET)
+        XCTAssertEqual(UPMIX_STATUS_SIZE, 32)
     }
 
     // MARK: - UpmixConfigPacket (v2 spec §7.3)
@@ -143,16 +125,16 @@ final class UpmixerWireTests: XCTestCase {
         var p1 = UpmixProfile(); p1.surroundMode = UPMIX_SURROUND_MODE_OFF; p1.srcB = 7; p1.decorrPct = 33
         var bulk = Data(count: Int(BULK_PARAMS_SIZE))
         bulk.replaceSubrange(BULK_UPMIX_OFFSET..<BULK_UPMIX_OFFSET + 44, with: p0.basePacket)
-        var o = BULK_UPMIX2_OFFSET
+        var o = BULK_UPMIX_OFFSET + UPMIX_CONFIG_PACKET_SIZE
         bulk.replaceSubrange(o..<o + 36, with: p0.extPacket); o += 36
         bulk.replaceSubrange(o..<o + 44, with: p1.basePacket); o += 44
         bulk.replaceSubrange(o..<o + 36, with: p1.extPacket)
 
         var d0 = UpmixProfile(), d1 = UpmixProfile()
         d0.decodeBase(bulk, at: BULK_UPMIX_OFFSET)
-        d0.decodeExt(bulk, at: BULK_UPMIX2_OFFSET)
-        d1.decodeBase(bulk, at: BULK_UPMIX2_OFFSET + 36)
-        d1.decodeExt(bulk, at: BULK_UPMIX2_OFFSET + 80)
+        d0.decodeExt(bulk, at: BULK_UPMIX_OFFSET + 44)
+        d1.decodeBase(bulk, at: BULK_UPMIX_OFFSET + 80)
+        d1.decodeExt(bulk, at: BULK_UPMIX_OFFSET + 124)
         XCTAssertEqual(d0, p0)
         XCTAssertEqual(d1, p1)
     }

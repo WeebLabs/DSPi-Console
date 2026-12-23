@@ -483,6 +483,8 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
 
     /// Pages whose edits `SettingsHistory` records.
     var hasUndo: Bool { self != .controlInterfaces && self != .wireless }
+    /// Pages about the wiring, which a preset can have of its own.
+    var holdsWiring: Bool { self == .spdifInput || self == .outputAssignment || self == .i2sConfig }
 
     /// Non-collapsible sidebar groups, in display order.
     static let groups: [(title: String, items: [SettingsCategory])] = [
@@ -632,7 +634,9 @@ struct SettingsView: View {
             detailContent
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if vm.isDeviceReady && selection.isDevicePage {
-                        DeviceSaveBar(saving: vm.saving, outputName: vm.outputName, offersUndo: selection.hasUndo)
+                        DeviceSaveBar(saving: vm.saving, outputName: vm.outputName, offersUndo: selection.hasUndo,
+                                      wiringPreset: selection.holdsWiring ? vm.presetTitle(vm.activePresetSlot) : nil,
+                                      savePreset: { PresetActions.save(vm) })
                     }
                 }
                 // Size the detail COLUMN (not just its content). NavigationSplitView's
@@ -10225,29 +10229,16 @@ struct ToolsMenuActions {
             return
         }
 
-        let slot = vm.activePresetSlot
-        let alert = NSAlert()
-        alert.messageText = "Save Preset"
-        alert.informativeText = "Store the current sound in preset \(slot + 1)?"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
-
-        if alert.runModal() == .alertFirstButtonReturn {
-            let result = vm.savePreset(slot: slot, activeSlot: slot)
-            switch result {
-            case PRESET_OK:
-                showSuccess("Preset saved successfully")
-            default:
-                showError("Failed to save preset (\(presetFailureText(result)))")
-            }
-        }
+        PresetActions.save(vm)
     }
 
     static func revertToSaved() {
         let alert = NSAlert()
         alert.messageText = "Revert to Saved"
-        alert.informativeText = "Go back to the preset as it was last saved?\n\nChanges to the sound since then will be lost. Device settings stay as they are."
+        let wiring = AppState.shared.viewModel.presetRecall.contains(.wiring)
+        alert.informativeText = "Go back to the preset as it was last saved?\n\n"
+            + (wiring ? "Changes to the sound and to this preset's own wiring since then will be lost. Other device settings stay as they are."
+                      : "Changes to the sound since then will be lost. Device settings stay as they are.")
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Revert")
         alert.addButton(withTitle: "Cancel")
@@ -10566,17 +10557,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard vm.isDeviceConnected else { return .terminateNow }
         guard vm.hasUnsavedChanges else { return finishDeviceSettings(vm) }
 
-        let diff = vm.computeDiff()
-        let action = PresetAlerts.showUnsavedChangesAlert(diff: diff)
-        switch action {
+        switch PresetAlerts.showUnsavedChangesAlert(vm.unsavedChanges) {
         case .save:
             // Read on the main thread, before the save moves off it.
             let slot = vm.activePresetSlot
             DispatchQueue.global(qos: .userInitiated).async {
-                if vm.presetNames[slot].isEmpty {
-                    vm.setPresetName(slot: slot, name: "Preset \(slot + 1)")
-                }
-                let status = vm.savePreset(slot: slot, activeSlot: slot)
+                let status = vm.saveActivePreset(slot)
                 DispatchQueue.main.async {
                     if status == PRESET_OK {
                         // Saving a preset stores waiting device settings too.
@@ -10584,7 +10570,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     } else {
                         let alert = NSAlert()
                         alert.messageText = "Save Failed"
-                        alert.informativeText = "Failed to save preset (\(presetFailureText(status))). Quit anyway?"
+                        alert.informativeText = "The preset could not be saved (\(presetFailureText(status))). Quit anyway?"
                         alert.alertStyle = .warning
                         alert.addButton(withTitle: "Quit")
                         alert.addButton(withTitle: "Cancel")
@@ -10769,6 +10755,7 @@ struct DSPi_ConsoleApp: App {
     // PlatformInfo changes on connect; AutoEQManager drives the favorites menu.
     @ObservedObject private var platform = PlatformInfo.shared
     @ObservedObject private var linkStatus = AppState.shared.linkStatus
+    @ObservedObject private var saving = AppState.shared.viewModel.saving
     @ObservedObject private var autoEQ = AutoEQManager.shared
 
     /// Whether the menu bar item is present.  The scene inserts and removes
@@ -10948,8 +10935,12 @@ struct DSPi_ConsoleApp: App {
                 // not the CommandGroup itself, because a command group is
                 // not a View and carries no .disabled.
                 Group {
-                Button("Save Preset...") {
+                Button("Save Preset") {
                     ToolsMenuActions.savePreset()
+                }
+
+                if let undo = saving.presetUndo {
+                    Button(undo.title) { PresetActions.undo(AppState.shared.viewModel) }
                 }
 
                 Button("Revert to Saved...") {
@@ -10961,6 +10952,12 @@ struct DSPi_ConsoleApp: App {
                 }
                 .disabled(!linkStatus.isAvailable(VC.STORE.RESET_SOUND, set: true))
                 .help(linkStatus.isAvailable(VC.STORE.RESET_SOUND, set: true) ? "" : DeviceLinkStatus.wiredOnlyHelp)
+
+                Button("Erase Device...") {
+                    EraseDevice.run(AppState.shared.viewModel)
+                }
+                .disabled(!linkStatus.isAvailable(VC.STORE.ERASE, set: true))
+                .help(linkStatus.isAvailable(VC.STORE.ERASE, set: true) ? "" : DeviceLinkStatus.wiredOnlyHelp)
 
                 // STM32H723 firmware cannot self-reboot into a USB bootloader
                 // — there's no UF2 path on that platform, so hide the entry

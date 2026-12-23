@@ -18,55 +18,95 @@ final class SaveCoordinationTests: XCTestCase {
         return vm
     }
 
-    // MARK: 1. Preset dirty / prompt-trigger logic (no device, no flash)
+    // MARK: 1. Unsaved changes: the device says whether, the app says what
 
-    func testCleanBaselineHasNoUnsavedChanges() {
+    func testTheDeviceDecidesWhatIsUnsaved() {
         let vm = makeIsolatedVM()
         vm.updateSavedSnapshot()
-        XCTAssertFalse(vm.hasUnsavedChanges, "a freshly-baselined state must be clean")
-    }
-
-    func testFilterEditMarksPresetDirtyAndNamesEQ() {
-        let vm = makeIsolatedVM()
-        vm.updateSavedSnapshot()
-
         vm.channelData[0]?[0] = FilterParams(type: .peaking, freq: 1000, q: 1.0, gain: 6.0)
+        XCTAssertFalse(vm.hasUnsavedChanges, "until the device reports it")
 
-        XCTAssertTrue(vm.hasUnsavedChanges, "editing a PEQ band must mark the preset dirty (prompt would fire)")
-        XCTAssertTrue(vm.computeDiff().changes.contains { $0.category.contains("EQ") },
-                      "the prompt's change list should name the EQ channel: \(vm.computeDiff().changes.map(\.category))")
+        vm.saving.apply(DeviceSaveState(flags: []))
+        vm.saving.apply(DeviceSaveState(flags: [.soundChanged]))
+        XCTAssertTrue(vm.hasUnsavedChanges)
+        XCTAssertTrue(vm.computeDiff().changes.contains { $0.category.contains("EQ") }, "\(vm.computeDiff().changes)")
+        XCTAssertFalse(vm.unsavedChanges.predateApp)
+
+        vm.saving.apply(DeviceSaveState(flags: []))
+        XCTAssertFalse(vm.hasUnsavedChanges)
+        XCTAssertFalse(vm.computeDiff().hasChanges, "saved or loaded: what is live is the new baseline")
+        vm.saving.clear()
+        XCTAssertFalse(vm.hasUnsavedChanges)
     }
 
-    func testCrossoverEditMarksPresetDirtyAndNamesCrossover() {
+    func testAChangeRightAfterAnUnseenLoadStartsFromTheNewPreset() {
         let vm = makeIsolatedVM()
+        vm.saving.apply(DeviceSaveState(flags: []))
         vm.updateSavedSnapshot()
-
-        // Crossover is an output-only feature; channel chOut1 is the first output.
-        vm.xoverData[vm.chOut1]?[0] = FilterParams(type: .lr4_lp, freq: 1200, q: 0.707, gain: 0)
-
-        XCTAssertTrue(vm.hasUnsavedChanges, "editing a crossover band must mark the preset dirty")
-        XCTAssertTrue(vm.computeDiff().changes.contains { $0.category.contains("Crossover") },
-                      "the prompt's change list should name Crossover: \(vm.computeDiff().changes.map(\.category))")
+        // A macro loads a preset and turns a knob before the block is read back.
+        vm.savedSnapshotIsStale = true
+        vm.saving.apply(DeviceSaveState(flags: [.soundChanged]))
+        vm.channelData[0]?[0] = FilterParams(type: .peaking, freq: 1000, q: 1.0, gain: 6.0)
+        vm.adoptFetchedSnapshot()
+        XCTAssertFalse(vm.computeDiff().hasChanges, "the other preset's filters are not changes")
+        XCTAssertTrue(vm.unsavedChanges.predateApp)
     }
 
-    func testChannelRenameMarksPresetDirty() {
+    func testChangesFromBeforeTheAppConnectedAreSaidToBeUnlisted() {
+        let vm = makeIsolatedVM()
+        vm.saving.apply(DeviceSaveState(flags: [.soundChanged]))
+        vm.updateSavedSnapshot()
+        XCTAssertTrue(vm.hasUnsavedChanges)
+        XCTAssertTrue(vm.unsavedChanges.predateApp)
+        vm.saving.apply(DeviceSaveState(flags: []))
+        vm.saving.apply(DeviceSaveState(flags: [.soundChanged]))
+        XCTAssertFalse(vm.unsavedChanges.predateApp)
+    }
+
+    func testCrossoverAndNamesAreListed() {
         let vm = makeIsolatedVM()
         vm.channelNames = ["USB L", "USB R", "Out L", "Out R", "Sub"]
         vm.updateSavedSnapshot()
-
+        vm.xoverData[vm.chOut1]?[0] = FilterParams(type: .lr4_lp, freq: 1200, q: 0.707, gain: 0)
+        XCTAssertTrue(vm.computeDiff().changes.contains { $0.category.contains("Crossover") })
+        vm.updateSavedSnapshot()
         vm.channelNames[2] = "Living Room Mains"
-
-        XCTAssertTrue(vm.hasUnsavedChanges, "renaming a channel must mark the preset dirty")
+        XCTAssertTrue(vm.computeDiff().hasChanges)
     }
 
     /// Wiring, limiters and the master volume are device settings.
-    func testDeviceSettingsLeaveThePresetClean() {
+    func testDeviceSettingsAreNotListed() {
         let vm = makeIsolatedVM()
         vm.updateSavedSnapshot()
         vm.masterVolumeDB = -17
         vm.spdifRxPin = vm.spdifRxPin == 11 ? 12 : 11
         vm.limiter.outputs[0].enabled.toggle()
-        XCTAssertFalse(vm.hasUnsavedChanges, "\(vm.computeDiff().changes.map(\.category))")
+        XCTAssertFalse(vm.computeDiff().hasChanges, "\(vm.computeDiff().changes.map(\.category))")
+    }
+
+    func testUnsavedChangesInWords() {
+        let one = PresetDiff(changes: [.init(category: "EQ", description: "Band 1 changed")])
+        XCTAssertTrue(UnsavedChanges(diff: one).text.contains("Band 1 changed"))
+        XCTAssertFalse(UnsavedChanges(diff: one).text.contains("before this app"))
+        XCTAssertTrue(UnsavedChanges(diff: one, predateApp: true).text.contains("There are also changes"))
+        XCTAssertTrue(UnsavedChanges(predateApp: true).text.contains("from before this app connected"))
+        XCTAssertNil(UnsavedChanges().automaticText)
+        XCTAssertEqual(UnsavedChanges(automatic: []).automaticText,
+                       "An automation changed the sound. Saving keeps that in the preset too.")
+        XCTAssertEqual(UnsavedChanges(automatic: ["tone"]).automaticText,
+                       "An automation changed tone. Saving keeps that in the preset too.")
+    }
+
+    func testPresetUndoReply() {
+        XCTAssertNil(PresetUndo(reply: Data([0, 3])))
+        XCTAssertNil(PresetUndo(reply: Data([1])))
+        XCTAssertNil(PresetUndo(reply: Data([2, 10])))
+        XCTAssertEqual(PresetUndo(reply: Data([2, 9])), PresetUndo(kind: .clear, slot: 9))
+        XCTAssertEqual(PresetUndo(kind: .save, slot: 0).title, "Undo Save of Preset 1…")
+    }
+
+    func testEraseIsGuarded() {
+        XCTAssertEqual(EraseDevice.Parts([.presets, .wireless]).payload, Data([5, 0x53, 0x41, 0x52, 0x45]))
     }
 
     // MARK: 2. The device's save state

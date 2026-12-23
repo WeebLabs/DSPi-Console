@@ -175,10 +175,6 @@ struct DeviceBackup: Codable {
         let a = kept.document, b = entry.document
         var lost: [String] = []
         if device.outputConfig == nil {
-            var ioA = a.io, ioB = b.io
-            ioA.dacHwMute = nil   // always the board's
-            ioB.dacHwMute = nil
-            if ioA != ioB { lost.append("inputs, outputs and pins") }
             let limiters = { (d: PresetDocument) in
                 Dictionary(d.channels.filter(\.isOutput).map { ($0.outputIndex ?? -1, $0.limiter) }) { _, last in last }
             }
@@ -192,6 +188,17 @@ struct DeviceBackup: Codable {
             lost.append("master volume")
         }
         return lost
+    }
+
+    /// What a preset recalls.  In an older file whose presets kept the wiring,
+    /// one with other pins than the startup preset gets wiring of its own.
+    func recall(of entry: PresetEntry) -> PresetRecall {
+        if let bits = entry.document.global.recall {
+            return PresetRecall(rawValue: UInt8(truncatingIfNeeded: bits)).intersection(.all)
+        }
+        guard device.outputConfig == nil, let kept = startupEntry?.document.io.sharedWiring,
+              kept != entry.document.io.sharedWiring else { return .usual }
+        return PresetRecall.usual.union(.wiring)
     }
 
     /// Pins, clocks, limiters and decoding to restore.

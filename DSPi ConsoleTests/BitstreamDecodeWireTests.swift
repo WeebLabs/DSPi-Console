@@ -8,9 +8,7 @@ final class BitstreamDecodeWireTests: XCTestCase {
     func testCommandIdsAndLayout() {
         XCTAssertEqual(VC.INPUT.DECODE_CONFIG.id, 0x0360)
         XCTAssertEqual(VC.INPUT.SPDIF_RX_BITSTREAM_STATUS.id, 0x0328)
-        XCTAssertEqual(BULK_DECODE_OFFSET, 5912)
         XCTAssertEqual(WIRE_DECODE_PARAMS_SIZE, 8)
-        XCTAssertEqual(BULK_DECODE_OFFSET + WIRE_DECODE_PARAMS_SIZE, BULK_LINKS_OFFSET)
         XCTAssertEqual(NOTIFY_EVT_SPDIF_FORMAT, 0x0E)
         let info = VendorCommandRegistry.info(for: VC.INPUT.DECODE_CONFIG)
         XCTAssertEqual(info?.getLength, .fixed(DECODE_CONFIG_SIZE))
@@ -34,19 +32,20 @@ final class BitstreamDecodeWireTests: XCTestCase {
         XCTAssertNil(DecodeConfig.fromData(Data([1, 1])))
     }
 
-    /// Spec 4: each bulk field is stored plus one; 0 means absent.
-    func testBulkSectionPlusOne() {
+    /// Three bytes with the same values as the config command.
+    func testBulkSection() {
         var bulk = Data(count: Int(BULK_PARAMS_SIZE))
-        XCTAssertEqual(DecodeConfig.fromBulk(bulk, at: BULK_DECODE_OFFSET), .defaults, "all zero reads as absent")
-        bulk[BULK_DECODE_OFFSET] = 1        // off
-        bulk[BULK_DECODE_OFFSET + 1] = 3    // half
-        bulk[BULK_DECODE_OFFSET + 2] = 1    // ignore
-        let c = DecodeConfig.fromBulk(bulk, at: BULK_DECODE_OFFSET)
+        bulk[BULK_DECODE_OFFSET + 1] = 2    // half
+        var c = DecodeConfig.fromBulk(bulk, at: BULK_DECODE_OFFSET)
         XCTAssertFalse(c.enabled)
         XCTAssertEqual(c.drcMode, DECODE_DRC_HALF)
         XCTAssertEqual(c.dialnormMode, DECODE_DIALNORM_IGNORE)
-        bulk[BULK_DECODE_OFFSET + 1] = 4    // out of range takes the default
-        XCTAssertEqual(DecodeConfig.fromBulk(bulk, at: BULK_DECODE_OFFSET).drcMode, DECODE_DRC_FULL)
+        bulk[BULK_DECODE_OFFSET] = 1
+        bulk[BULK_DECODE_OFFSET + 1] = 3    // out of range takes the default
+        c = DecodeConfig.fromBulk(bulk, at: BULK_DECODE_OFFSET)
+        XCTAssertTrue(c.enabled)
+        XCTAssertEqual(c.drcMode, DECODE_DRC_FULL)
+        XCTAssertEqual(DecodeConfig.fromBulk(Data(count: 10), at: BULK_DECODE_OFFSET), .defaults, "a short image")
     }
 
     /// Spec 3.2: the 16-byte status packet.

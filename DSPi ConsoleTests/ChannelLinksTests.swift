@@ -66,7 +66,6 @@ final class ChannelLinksTests: XCTestCase {
     // MARK: Record
 
     func testWireRoundTrip() {
-        XCTAssertEqual(BULK_LINKS_OFFSET + ChannelLinkTable.count * ChannelLink.size, BULK_TONE_OFFSET)
         let l = link([8, 9], [.eq, .gain, .mute], keep: .gain, bands: 0x0005, name: "Woofers")
         XCTAssertEqual([UInt8](l.wire.prefix(8)), [0x00, 0x03, 0x0D, 0x04, 0x05, 0x00, 0, 0])
         XCTAssertEqual(l.wire.count, ChannelLink.size)

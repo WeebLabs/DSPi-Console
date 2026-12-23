@@ -2270,8 +2270,22 @@ class DSPViewModel: ObservableObject {
     /// explain a red state instead of leaving the user to guess.
     @Published var connectionError: String? = nil
 
-    /// Snapshot of state at last save/load point for unsaved changes detection
+    /// The active preset as it was last saved or loaded, for listing what changed.
     var savedSnapshot: PresetSnapshot?
+
+    /// What the active preset recalls besides its sound.
+    @Published var presetRecall: PresetRecall = .usual
+
+    /// The device says the sound differs from the active preset.
+    @Published private(set) var hasUnsavedChanges = false
+    /// It already did when `savedSnapshot` was taken, so `computeDiff` misses some.
+    private(set) var changesPredateSnapshot = false
+    /// A preset was loaded, so `savedSnapshot` describes the one before it.
+    var savedSnapshotIsStale = false
+    /// In the order the user made them.
+    private let presetRecallQueue = DispatchQueue(label: "com.weeblabs.dspi.preset-recall", qos: .userInitiated)
+    /// What automations changed since the last save or load, for `UnsavedChanges`.
+    private var automaticGroups: [String] = []
 
     // Platform-aware layout (platformName is set once at connection, safe to read from poll queue).
     // V16 unified channel model: inputs 0..chOut1-1, outputs chOut1..numChannels-1.
@@ -2364,18 +2378,9 @@ class DSPViewModel: ObservableObject {
     /// Main thread only.
     private var resyncInFlight = false
 
-    /// Set when the queued resync should also rebase the unsaved-changes
-    /// baseline - i.e. the device loaded a preset, so its state IS the saved
-    /// state and `hasUnsavedChanges` must read false afterwards.
-    /// Main thread only.
-    private var resyncRebasesSnapshot = false
-
-    /// Uptime before which resync requests are dropped.  Set by the paths that
-    /// already refetch everything themselves (our own preset load, factory
-    /// reset); the firmware answers those with the same PRESET_LOADED and
-    /// BULK_INVALIDATED it sends for an external change, and re-reading 5.9 kB
-    /// for state we just read is duplicate work.  Written from whichever queue
-    /// runs the load and read on the main thread, hence the lock.
+    /// Uptime before which resync requests are dropped, for paths that refetch
+    /// everything themselves (our own preset load, Reset Sound) and get the same
+    /// events as an external change.  Written on their queue, read on main.
     private var resyncSuppressedUntil: TimeInterval = 0
     private let resyncLock = NSLock()
 
@@ -2385,6 +2390,14 @@ class DSPViewModel: ObservableObject {
         resyncLock.lock()
         resyncSuppressedUntil = max(resyncSuppressedUntil,
                                     ProcessInfo.processInfo.systemUptime + interval)
+        resyncLock.unlock()
+    }
+
+    /// That request has refetched everything.  Ends at once, because an event
+    /// from here on may belong to the next change.
+    func endResyncSuppression() {
+        resyncLock.lock()
+        resyncSuppressedUntil = 0
         resyncLock.unlock()
     }
 
@@ -2405,12 +2418,8 @@ class DSPViewModel: ObservableObject {
     /// pot spinning at the notification rate) time to settle into one fetch,
     /// and anything arriving mid-fetch schedules exactly one more afterwards.
     /// Main thread only.
-    func scheduleDeviceResync(rebaseSnapshot: Bool = false, delay: TimeInterval = 0.15) {
-        // Checked before the flag is recorded: a suppressed request must leave
-        // no rebase pending, or the next unrelated resync would rebaseline the
-        // unsaved-changes snapshot and quietly hide the user's live edits.
+    func scheduleDeviceResync(delay: TimeInterval = 0.15) {
         guard isDeviceConnected, !resyncIsSuppressed else { return }
-        if rebaseSnapshot { resyncRebasesSnapshot = true }
         guard !resyncInFlight else { resyncQueuedAgain = true; return }
         resyncInFlight = true
 
@@ -2419,7 +2428,6 @@ class DSPViewModel: ObservableObject {
         let generation = transport.generation
         pollQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self else { return }
-            var fetched = false
             if self.transport.generation == generation, self.isDeviceConnected,
                self.fetchAllParams(markDisconnectedOnFailure: false) {
                 _ = self.fetchPresetDirectory()
@@ -2429,24 +2437,13 @@ class DSPViewModel: ObservableObject {
                 self.fetchOutputLatency()
                 self.fetchCsAutoStatus()
                 self.saving.fetch()
-                fetched = true
             }
 
-            // Queued after fetchAllParams so its main.async writes have landed
-            // by the time captureSnapshot() runs - FIFO on the main queue
-            // guarantees it, same as the preset-load path.
             DispatchQueue.main.async {
                 self.resyncInFlight = false
                 guard self.transport.generation == generation else {
                     self.resyncQueuedAgain = false
-                    self.resyncRebasesSnapshot = false
                     return
-                }
-                // Rebase only once the reads have caught up: a snapshot taken
-                // from a block we already know is stale is not the saved state.
-                if fetched && self.resyncRebasesSnapshot && !self.resyncQueuedAgain {
-                    self.resyncRebasesSnapshot = false
-                    self.updateSavedSnapshot()
                 }
                 if self.resyncQueuedAgain {
                     self.resyncQueuedAgain = false
@@ -2517,6 +2514,8 @@ class DSPViewModel: ObservableObject {
 
         recomputeAllMagnitudes()
 
+        saving.$state.sink { [weak self] in self?.followSaveState($0) }.store(in: &cancellables)
+
         // Mirror change notifications back into UI, except the echoes of our
         // own writes: those already updated local state synchronously at the
         // setter call site (e.g. setChannelName, setUserVolume), and applying
@@ -2528,6 +2527,7 @@ class DSPViewModel: ObservableObject {
         // Origin 0 is unattributed and never ours.
         AppState.shared.interruptMonitor.onParamChanged = { [weak self] offset, size, source, origin, payload in
             guard let self = self, !self.transport.isOwnWrite(origin: origin) else { return }
+            if source == PARAM_SRC_AUTOMATION { self.noteAutomaticChange(offset: Int(offset)) }
             if source == PARAM_SRC_INTERNAL, self.holdLinkedChange(offset: offset, size: size, payload: payload) { return }
             self.applyNotifiedParamChange(offset: offset, size: size, payload: payload)
         }
@@ -2643,13 +2643,12 @@ class DSPViewModel: ObservableObject {
         // The device loaded a preset without us asking - an IR button or macro
         // bound to PRESET_RELOAD, a control-surface encoder, a preset load over
         // UART/I2C, or a second host.  Follow the active slot immediately; the
-        // BULK_INVALIDATED that always follows does the actual refetch, and the
-        // rebase flag makes it re-baseline the unsaved-changes snapshot so the
-        // freshly loaded preset doesn't read as dirty.
+        // refetch covers the BULK_INVALIDATED that always follows.
         AppState.shared.interruptMonitor.onPresetLoaded = { [weak self] slot in
             guard let self = self else { return }
             if self.activePresetSlot != Int(slot) { self.activePresetSlot = Int(slot) }
-            self.scheduleDeviceResync(rebaseSnapshot: true)
+            if !self.resyncIsSuppressed { self.savedSnapshotIsStale = true }
+            self.scheduleDeviceResync()
         }
 
         // The device declared the whole parameter block stale (preset load,
@@ -3025,7 +3024,9 @@ class DSPViewModel: ObservableObject {
             channelNames: channelNames,
             channelLinks: channelLinks,
             outputSlotTypes: outputSlotTypes,
-            inputSource: inputSourceSupported ? inputSource : nil
+            inputSource: inputSourceSupported ? inputSource : nil,
+            recall: presetRecall,
+            ownWiring: presetRecall.contains(.wiring) ? currentPinIOConfig() : nil
         )
     }
 
@@ -3033,9 +3034,64 @@ class DSPViewModel: ObservableObject {
         savedSnapshot = captureSnapshot()
     }
 
-    var hasUnsavedChanges: Bool {
-        guard savedSnapshot != nil else { return false }
-        return !computeDiff().changes.isEmpty
+    /// Everything was read back.  With unsaved changes a current baseline still
+    /// says what they are.
+    func adoptFetchedSnapshot() {
+        guard savedSnapshot == nil || savedSnapshotIsStale || !hasUnsavedChanges else { return }
+        updateSavedSnapshot()
+        savedSnapshotIsStale = false
+        changesPredateSnapshot = hasUnsavedChanges
+    }
+
+    /// Saving would put an automation's changes into the preset.
+    var hasAutomaticChanges: Bool { saving.state?.flags.contains(.soundAutomatic) == true }
+
+    /// The device's own answer to what is unsaved, and what it means for the
+    /// list of changes.  Main thread.
+    private func followSaveState(_ new: DeviceSaveState?) {
+        let unsaved = new?.flags.contains(.soundChanged) == true
+        if new == nil || (hasUnsavedChanges && !unsaved) {
+            // What is live now is what the preset holds.
+            changesPredateSnapshot = false
+            if new != nil { updateSavedSnapshot() }
+        } else if saving.state == nil && unsaved {
+            changesPredateSnapshot = true
+        }
+        if new?.flags.contains(.soundAutomatic) != true && (new == nil || hasAutomaticChanges) { automaticGroups = [] }
+        if hasUnsavedChanges != unsaved { hasUnsavedChanges = unsaved }
+    }
+
+    private func noteAutomaticChange(offset: Int) {
+        guard let group = UnsavedChanges.group(ofOffset: offset), !automaticGroups.contains(group) else { return }
+        automaticGroups.append(group)
+    }
+
+    var unsavedChanges: UnsavedChanges {
+        UnsavedChanges(diff: computeDiff(), predateApp: changesPredateSnapshot,
+                       automatic: hasAutomaticChanges ? automaticGroups : nil)
+    }
+
+    /// What the active preset recalls.  Without its own wiring it goes back to
+    /// the device's at once, which only a refetch shows.
+    func setPresetRecall(_ new: PresetRecall) {
+        let old = presetRecall
+        presetRecall = new
+        presetRecallQueue.async {
+            let status = self.transport.setAndWait(VC.STORE.PRESET_RECALL, data: Data([new.rawValue]))
+            DispatchQueue.main.async {
+                if status != .ok {
+                    DeviceRefusal.notice.post(VendorRefusal(command: VC.STORE.PRESET_RECALL, value: 0, status: status))
+                    if self.presetRecall == new { self.presetRecall = old }
+                } else if old.contains(.wiring) != new.contains(.wiring) {
+                    self.scheduleDeviceResync(delay: 0.6)
+                }
+            }
+        }
+    }
+
+    func presetTitle(_ slot: Int) -> String {
+        let name = presetNames.indices.contains(slot) ? presetNames[slot].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return name.isEmpty ? "Preset \(slot + 1)" : name
     }
 
     func computeDiff() -> PresetDiff {
@@ -3059,28 +3115,10 @@ class DSPViewModel: ObservableObject {
         guard device != selectedDevice || !isDeviceConnected else { return }
 
         if isDeviceConnected && hasUnsavedChanges {
-            let diff = computeDiff()
-            let action = PresetAlerts.showUnsavedChangesAlert(diff: diff)
-            switch action {
+            switch PresetAlerts.showUnsavedChangesAlert(unsavedChanges) {
             case .save:
-                // Read on the main thread, before the save moves off it.
-                let slot = activePresetSlot
-                DispatchQueue.global(qos: .userInitiated).async {
-                    if self.presetNames[slot].isEmpty {
-                        self.setPresetName(slot: slot, name: "Preset \(slot + 1)")
-                    }
-                    let saveStatus = self.savePreset(slot: slot, activeSlot: slot)
-                    guard saveStatus == PRESET_OK else {
-                        DispatchQueue.main.async {
-                            let alert = NSAlert()
-                            alert.messageText = "Save Failed"
-                            alert.informativeText = "Failed to save preset (\(presetFailureText(saveStatus))). Device switch aborted."
-                            alert.alertStyle = .warning
-                            alert.addButton(withTitle: "OK")
-                            alert.runModal()
-                        }
-                        return
-                    }
+                PresetActions.store(self, aborting: "The device was not switched.") {
+                    guard $0 else { return }
                     self.savedSnapshot = nil
                     self.transport.selectDevice(device)
                 }

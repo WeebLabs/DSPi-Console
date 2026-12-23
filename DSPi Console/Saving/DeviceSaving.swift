@@ -21,6 +21,8 @@ struct DeviceSaveState: Equatable {
         static let listRebuilt    = Flags(rawValue: 0x0080)
         static let temporary      = Flags(rawValue: 0x0100)
         static let soundAutomatic = Flags(rawValue: 0x0200)
+        /// The active preset has wiring of its own, and it is in use.
+        static let presetWiring   = Flags(rawValue: 0x0400)
     }
     static let replyLength: UInt16 = 16
     static let atSilence: UInt8 = 0xFF
@@ -81,6 +83,19 @@ struct StartupVolume: Equatable, Codable {
         withUnsafeBytes(of: db) { d.append(contentsOf: $0) }
         return d
     }
+}
+
+/// STORE.PRESET_RECALL: what the active preset brings back besides its sound.
+/// What it does not recall stays as the device has it.
+struct PresetRecall: OptionSet, Hashable {
+    let rawValue: UInt8
+    static let input           = PresetRecall(rawValue: 0x01)
+    static let listeningVolume = PresetRecall(rawValue: 0x02)
+    static let masterVolume    = PresetRecall(rawValue: 0x04)
+    static let wiring          = PresetRecall(rawValue: 0x08)
+    /// A preset saved before this existed brings these back.
+    static let usual: PresetRecall = [.input, .listeningVolume]
+    static let all: PresetRecall = [.input, .listeningVolume, .masterVolume, .wiring]
 }
 
 /// STORE.TEMPORARY: device settings a knob or an automation changed.  They
@@ -184,6 +199,8 @@ final class DeviceSaving: ObservableObject {
     @Published private(set) var policy: SavePolicy?
     @Published private(set) var startupVolume: StartupVolume?
     @Published private(set) var temporary = TemporaryChanges()
+    /// The last save or clear of a preset that the device can take back.
+    @Published private(set) var presetUndo: PresetUndo?
 
     private let transport: any DeviceTransport
     private let reads = DispatchQueue(label: "com.weeblabs.dspi.save-state", qos: .utility)
@@ -195,6 +212,10 @@ final class DeviceSaving: ObservableObject {
 
     /// A limiter or other device setting that is not stored until the audio stops.
     var deviceWaitsForSilence: Bool { status == .atSilence(volumeOnly: false) }
+
+    var soundChanged: Bool { state?.flags.contains(.soundChanged) == true }
+    /// Wiring changes go to the active preset, not to the device's settings.
+    var wiringIsPresets: Bool { state?.flags.contains(.presetWiring) == true }
 
     // MARK: Reads
 
@@ -219,7 +240,10 @@ final class DeviceSaving: ObservableObject {
         policy = nil
         startupVolume = nil
         temporary = TemporaryChanges()
+        presetUndo = nil
     }
+
+    func apply(_ undo: PresetUndo?) { if presetUndo != undo { presetUndo = undo } }
 
     /// NOTIFY_EVT_SAVE_STATE and every read end here.
     func apply(_ new: DeviceSaveState?) {

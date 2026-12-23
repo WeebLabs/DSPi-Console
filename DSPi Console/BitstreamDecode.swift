@@ -2,7 +2,7 @@
 //  BitstreamDecode.swift
 //  DSPi Console
 //
-//  AC-3 and DTS core decoding on the S/PDIF input (firmware 1.1.7, wire V37).
+//  AC-3 and DTS core decoding on the S/PDIF input (firmware 1.1.7).
 //  The firmware's ac3_decoding_spec.md is the contract: INPUT.DECODE_CONFIG
 //  holds three settings, INPUT.SPDIF_RX_BITSTREAM_STATUS reports what the
 //  receiver sees, and NOTIFY_EVT_SPDIF_FORMAT announces every change of format,
@@ -14,10 +14,9 @@ import Foundation
 
 // MARK: - Wire constants
 
-/// WireDecodeParams (V37): enabled, drc_mode and dialnorm_mode, each stored
-/// plus one so an all-zero section from an older host reads as "absent", then
-/// five reserved bytes.  The last section, so it ends the image.
-let BULK_DECODE_OFFSET: Int        = 5912
+/// WireAc3Params: enabled, drc_mode and dialnorm_mode, then five reserved
+/// bytes.  The last section, so it ends the image.
+let BULK_DECODE_OFFSET: Int        = 5684
 let WIRE_DECODE_PARAMS_SIZE: Int   = 8
 
 let DECODE_DRC_OFF: UInt8  = 0
@@ -51,9 +50,7 @@ let DECODED_CHANNEL_LABELS = ["L", "R", "C", "LFE", "Ls", "Rs"]
 
 // MARK: - Settings
 
-/// The three decode settings.  They follow output_config_mode like the output
-/// limiter: saved with each preset in with-preset mode, in the directory
-/// (STORE.SAVE_OUTPUT_CONFIG) in independent mode.
+/// The three decode settings, which belong to the device and not to a preset.
 struct DecodeConfig: Equatable {
     var enabled: Bool = true
     var drcMode: UInt8 = DECODE_DRC_FULL
@@ -82,16 +79,15 @@ struct DecodeConfig: Equatable {
         return c
     }
 
-    /// Parse the plus-one bulk section.  Each 0 (absent) or out-of-range field
-    /// takes its default.
+    /// The bulk section.  An out-of-range field takes its default.
     static func fromBulk(_ data: Data, at offset: Int) -> DecodeConfig {
         var c = DecodeConfig()
         guard data.count >= offset + 3 else { return c }
         let b = data.startIndex + offset
         let en = data[b], drc = data[b + 1], dn = data[b + 2]
-        if en == 1 || en == 2 { c.enabled = en == 2 }
-        if (1...3).contains(drc) { c.drcMode = drc - 1 }
-        if dn == 1 || dn == 2 { c.dialnormMode = dn - 1 }
+        c.enabled = en != 0
+        if drc <= DECODE_DRC_HALF { c.drcMode = drc }
+        if dn <= DECODE_DIALNORM_APPLY { c.dialnormMode = dn }
         return c
     }
 }
@@ -226,10 +222,8 @@ struct SpdifBitstreamStatus: Equatable {
 
 extension DSPViewModel {
 
-    /// Read INPUT.DECODE_CONFIG.  A failed read on firmware older than V37
-    /// means no feature, which hides the settings; on V37 (the bulk image
-    /// already proved support) it is transient and changes nothing.  Also
-    /// refreshes the bitstream status.
+    /// Read INPUT.DECODE_CONFIG and the bitstream status.  A failed read
+    /// changes nothing once the bulk image has proved support.
     func fetchDecodeConfig() {
         guard let d = transport.getData(VC.INPUT.DECODE_CONFIG, length: UInt16(DECODE_CONFIG_SIZE)),
               let config = DecodeConfig.fromData(d) else {
@@ -275,16 +269,15 @@ extension DSPViewModel {
     }
 
     /// Apply a decode setting the device announced (PARAM_CHANGED at
-    /// BULK_DECODE_OFFSET..+2, stored plus one).  Returns false for any other
-    /// offset.
+    /// BULK_DECODE_OFFSET..+2).  Returns false for any other offset.
     func applyNotifiedDecodeParam(offset: Int, payload: Data) -> Bool {
         guard offset >= BULK_DECODE_OFFSET, offset < BULK_DECODE_OFFSET + 3,
-              let raw = payload.first, raw != 0 else { return false }
+              let raw = payload.first else { return false }
         var c = decodeConfig
         switch offset - BULK_DECODE_OFFSET {
-        case 0: if raw <= 2 { c.enabled = raw == 2 }
-        case 1: if raw <= 3 { c.drcMode = raw - 1 }
-        default: if raw <= 2 { c.dialnormMode = raw - 1 }
+        case 0: c.enabled = raw != 0
+        case 1: if raw <= DECODE_DRC_HALF { c.drcMode = raw }
+        default: if raw <= DECODE_DIALNORM_APPLY { c.dialnormMode = raw }
         }
         decodeConfigSupported = true
         if c != decodeConfig { decodeConfig = c }

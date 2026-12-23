@@ -297,14 +297,13 @@ private enum ParamOffsetDecoder {
             return ("header+0x\(String(format: "%02X", off))", fmtHex(payload))
         }
 
-        // Global (16..31)
         switch off {
-        case 16: return ("global.preamp_gain_db", fmtFloat(payload, suffix: " dB"))
-        case 20: return ("global.bypass", fmtBool(payload))
-        case 21: return ("global.loudness_enabled", fmtBool(payload))
-        case 22: return ("global.loudness_output_mask", fmtHex(payload))
-        case 24: return ("global.loudness_ref_spl", fmtFloat(payload, suffix: " dB SPL"))
-        case 28: return ("global.loudness_intensity_pct", fmtFloat(payload, suffix: "%"))
+        case BULK_BYPASS_OFFSET: return ("bypass.enabled", fmtBool(payload))
+        case BULK_LOUDNESS_OFFSET: return ("loudness.enabled", fmtBool(payload))
+        case BULK_LOUDNESS_OFFSET + 1: return ("loudness.treble_enabled", fmtBool(payload))
+        case BULK_LOUDNESS_OFFSET + 2: return ("loudness.output_mask", fmtHex(payload))
+        case BULK_LOUDNESS_OFFSET + 4: return ("loudness.ref_spl", fmtFloat(payload, suffix: " dB SPL"))
+        case BULK_LOUDNESS_OFFSET + 8: return ("loudness.intensity_pct", fmtFloat(payload, suffix: "%"))
         default: break
         }
 
@@ -318,15 +317,6 @@ private enum ParamOffsetDecoder {
         default: break
         }
 
-        // Legacy channels (48..63)
-        if off >= 48 && off <= 59 && (off - 48) % 4 == 0 && sz == 4 {
-            return ("legacy.gain_db[\((off - 48) / 4)]", fmtFloat(payload, suffix: " dB"))
-        }
-        if off >= 60 && off <= 62 && sz == 1 {
-            return ("legacy.mute[\(off - 60)]", fmtBool(payload))
-        }
-
-        // --- V38 flat layout offsets ---
         let outs = WIRE_MAX_OUTPUT_CHANNELS
         let chans = WIRE_MAX_CHANNELS
 
@@ -377,17 +367,8 @@ private enum ParamOffsetDecoder {
             return (name, value)
         }
 
-        if off == BULK_PINS_OFFSET && sz == 1 { return ("pins.num_pin_outputs", fmtUInt8(payload)) }
-        if off >= BULK_PINS_OFFSET + 1 && off < BULK_PINS_R_OFFSET && sz == 1 {
-            return ("pins.pins[\(off - BULK_PINS_OFFSET - 1)]", fmtUInt8(payload))
-        }
-        if off >= BULK_PINS_R_OFFSET && off < BULK_PWM_LEVELS_OFFSET && sz == 1 {
-            return ("pins.pins_r[\(off - BULK_PINS_R_OFFSET)]", fmtUInt8(payload))
-        }
-        if off >= BULK_PWM_LEVELS_OFFSET && off < BULK_PWM_LEVELS_OFFSET + WIRE_MAX_PIN_OUTPUTS && sz == 1 {
-            let level = Int(payload.first ?? 0)
-            let label = ["Low", "Medium", "High"].indices.contains(level) ? ["Low", "Medium", "High"][level] : "?"
-            return ("pins.pwm_levels[\(off - BULK_PWM_LEVELS_OFFSET)]", "\(level) (\(label))")
+        if off >= BULK_WIRING_OFFSET && off < BULK_WIRING_OFFSET + WIRING_RECORD_SIZE && sz == 1 {
+            return wiring(off, payload)
         }
 
         if off >= BULK_EQ_OFFSET && off < BULK_EQ_OFFSET + chans * 12 * 16 {
@@ -412,21 +393,6 @@ private enum ParamOffsetDecoder {
         if off >= BULK_CHANNEL_NAMES_OFFSET && off < BULK_CHANNEL_NAMES_OFFSET + chans * 32 && (off - BULK_CHANNEL_NAMES_OFFSET) % 32 == 0 && sz == 32 {
             let ch = (off - BULK_CHANNEL_NAMES_OFFSET) / 32
             return ("channel_names[\(ch)]", fmtString(payload))
-        }
-
-        if off >= BULK_I2S_OFFSET && off <= BULK_I2S_OFFSET + 3 && sz == 1 {
-            let idx = off - BULK_I2S_OFFSET
-            let label = payload.first == OUTPUT_TYPE_PWM ? "PWM" : payload.first == OUTPUT_TYPE_I2S ? "I2S" : "SPDIF"
-            return ("i2s_config.output_types[\(idx)]", "\(payload.first ?? 0) (\(label))")
-        }
-        switch off {
-        case BULK_I2S_OFFSET + 4: return ("i2s_config.bck_pin", fmtUInt8(payload))
-        case BULK_I2S_OFFSET + 5: return ("i2s_config.mck_pin", fmtUInt8(payload))
-        case BULK_I2S_OFFSET + 6: return ("i2s_config.mck_enabled", fmtBool(payload))
-        case BULK_I2S_OFFSET + 7:
-            let raw = payload.first ?? 0
-            return ("i2s_config.mck_multiplier", "\(raw) (\(raw == 1 ? "256x" : "128x"))")
-        default: break
         }
 
         // Volume leveller
@@ -454,44 +420,13 @@ private enum ParamOffsetDecoder {
             return ("master_volume.master_volume_db", v)
         }
 
-        // Input config
-        if off == BULK_INPUT_CONFIG_OFFSET && sz == 1 {
+        if off == BULK_INPUT_SOURCE_OFFSET && sz == 1 {
             let src = payload.first ?? 0
             let names: [UInt8: String] = [0: "USB", 1: "SPDIF", 2: "I2S", 3: "ADAT",
                                           4: "SPDIF2", 5: "SPDIF3", 6: "SPDIF4"]
-            return ("input_config.input_source", "\(src) (\(names[src] ?? "?"))")
+            return ("input.source", "\(src) (\(names[src] ?? "?"))")
         }
-        if off == BULK_INPUT_CONFIG_OFFSET + 1 && sz == 1 {
-            return ("input_config.spdif_rx_pin", fmtUInt8(payload))
-        }
-        if off == BULK_INPUT_CONFIG_OFFSET + 2 && sz == 1 {
-            return ("input_config.i2s_rx_pin", fmtUInt8(payload))
-        }
-        if off == BULK_INPUT_CONFIG_OFFSET + 3 && sz == 1 {
-            let raw = payload.first ?? 0
-            let hz = raw < 3 ? ["44100", "48000", "96000"][Int(raw)] : "?"
-            return ("input_config.i2s_input_rate", "\(raw) (\(hz) Hz)")
-        }
-        if off == BULK_INPUT_ADAT_PIN_OFFSET && sz == 1 {
-            let v = payload.first ?? 0
-            return ("input_config.adat_input_pin", v == 0 ? "unset" : "GPIO \(v)")
-        }
-        if off == BULK_INPUT_ENABLE_P1_OFFSET && sz == 1 {
-            let v = payload.first ?? 0
-            guard v != 0 else { return ("input_config.input_enable_p1", "0 (absent)") }
-            let mask = v - 1
-            let on = [(INPUT_ENABLE_SPDIF, "S/PDIF"), (INPUT_ENABLE_I2S, "I2S"), (INPUT_ENABLE_ADAT, "ADAT")]
-                .filter { mask & $0.0 != 0 }.map(\.1)
-            return ("input_config.input_enable_p1", "\(v) (\(on.isEmpty ? "all off" : on.joined(separator: ", ")))")
-        }
-        if off == BULK_INPUT_SPDIF_RX_COUNT_OFFSET && sz == 1 {
-            return ("input_config.spdif_rx_count", "\(payload.first ?? 0)")
-        }
-        if off == BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET && sz == 1 {
-            let v = payload.first ?? 0
-            let label = v == 0 ? "absent" : (v == 2 ? "slave" : "master")
-            return ("input_config.adat_clock_mode_p1", "\(v) (\(label))")
-        }
+        if off == BULK_PRESET_RECALL_OFFSET && sz == 1 { return ("preset.recall", fmtHex(payload)) }
 
         // LG Sound Sync: first 4 bytes are meaningful; rest reserved.
         if off == BULK_LG_OFFSET && sz == 1 { return ("lg_sound_sync.enabled", fmtBool(payload)) }
@@ -512,14 +447,6 @@ private enum ParamOffsetDecoder {
             return ("user_volume.user_mute", fmtBool(payload))
         }
 
-        // ADAT bulk output config: enable at +0, data pin at +1.
-        if off == BULK_ADAT_OFFSET && sz == 1 { return ("adat_config.enabled", fmtBool(payload)) }
-        if off == BULK_ADAT_OFFSET + 1 && sz == 1 {
-            let v = payload.first ?? 0
-            return ("adat_config.pin", v == 0 ? "default" : "GPIO \(v)")
-        }
-
-        // Psychoacoustic Bass: WirePsybassParams
         if off >= BULK_PSYBASS_OFFSET && off < BULK_PSYBASS_OFFSET + 24 {
             switch off - BULK_PSYBASS_OFFSET {
             case 0:  return ("psybass.enabled", fmtBool(payload))
@@ -588,20 +515,13 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // Upmixer v2 - profile 0's extension, then profile 1 whole.
-        if off >= BULK_UPMIX2_OFFSET && off < BULK_UPMIX2_OFFSET + WIRE_UPMIX2_PARAMS_SIZE {
-            var rel = off - BULK_UPMIX2_OFFSET
-            let profile: Int
-            var isExt = true
-            if rel < UPMIX_CONFIG_EXT_SIZE {
-                profile = 0
-            } else {
-                profile = 1
-                rel -= UPMIX_CONFIG_EXT_SIZE
-                if rel < UPMIX_CONFIG_PACKET_SIZE { isExt = false } else { rel -= UPMIX_CONFIG_PACKET_SIZE }
-            }
+        // Upmixer: per profile the base, then its extension.
+        if off >= BULK_UPMIX_OFFSET && off < BULK_UPMIX_OFFSET + UPMIX_NUM_PROFILES * WIRE_UPMIX_PROFILE_SIZE {
+            let profile = (off - BULK_UPMIX_OFFSET) / WIRE_UPMIX_PROFILE_SIZE
+            var rel = (off - BULK_UPMIX_OFFSET) % WIRE_UPMIX_PROFILE_SIZE
             let pfx = "upmix.p\(profile)"
-            if !isExt { return ("\(pfx).base+\(rel)", fmtHex(payload)) }
+            if rel < UPMIX_CONFIG_PACKET_SIZE { return ("\(pfx).base+\(rel)", fmtHex(payload)) }
+            rel -= UPMIX_CONFIG_PACKET_SIZE
             switch rel {
             case 0: return ("\(pfx).src_a", fmtHex(payload))
             case 1: return ("\(pfx).src_b", fmtHex(payload))
@@ -629,13 +549,14 @@ private enum ParamOffsetDecoder {
             }
         }
 
-        // AC-3 / DTS decode settings, each stored plus one.
+        // AC-3 / DTS decode settings.
         if off >= BULK_DECODE_OFFSET && off < BULK_DECODE_OFFSET + WIRE_DECODE_PARAMS_SIZE {
             let raw = Int(payload.first ?? 0)
+            func label(_ names: [String]) -> String { names.indices.contains(raw) ? names[raw] : "\(raw)" }
             switch off - BULK_DECODE_OFFSET {
-            case 0: return ("decode.enabled_p1", raw == 0 ? "0 (absent)" : (raw == 2 ? "on" : "off"))
-            case 1: return ("decode.drc_mode_p1", ["absent", "off", "full", "half"].indices.contains(raw) ? ["absent", "off", "full", "half"][raw] : "\(raw)")
-            case 2: return ("decode.dialnorm_mode_p1", ["absent", "ignore", "apply"].indices.contains(raw) ? ["absent", "ignore", "apply"][raw] : "\(raw)")
+            case 0: return ("decode.enabled", fmtBool(payload))
+            case 1: return ("decode.drc_mode", label(["off", "full", "half"]))
+            case 2: return ("decode.dialnorm_mode", label(["ignore", "apply"]))
             default: break
             }
         }
@@ -659,6 +580,52 @@ private enum ParamOffsetDecoder {
 
         // Fallback — unknown offset
         return (String(format: "offset=0x%04X size=%d", off, sz), fmtHex(payload))
+    }
+
+    /// One byte of the wiring record.
+    private static func wiring(_ off: Int, _ payload: Data) -> (String, String) {
+        let v = payload.first ?? 0
+        let arrays: [(start: Int, count: Int, name: String)] = [
+            (BULK_OUTPUT_PINS_OFFSET, 8, "output_pins"),
+            (BULK_OUTPUT_TYPES_OFFSET, 4, "output_types"),
+            (BULK_I2S_RX_PIN_EXT_OFFSET, 3, "i2s_rx_pin_ext"),
+            (BULK_SPDIF_RX_PIN_EXT_OFFSET, 2, "spdif_rx_pin_ext"),
+            (BULK_OUTPUT_PINS_R_OFFSET, 4, "output_pins_r"),
+            (BULK_PWM_LEVELS_OFFSET, 4, "output_pwm_levels"),
+        ]
+        for a in arrays where off >= a.start && off < a.start + a.count {
+            var text = "\(v)"
+            if a.start == BULK_OUTPUT_TYPES_OFFSET {
+                text += v == OUTPUT_TYPE_PWM ? " (PWM)" : v == OUTPUT_TYPE_I2S ? " (I2S)" : " (SPDIF)"
+            } else if a.start == BULK_PWM_LEVELS_OFFSET, v <= 2 {
+                text += " (\(["Low", "Medium", "High"][Int(v)]))"
+            }
+            return ("wiring.\(a.name)[\(off - a.start)]", text)
+        }
+        func pin(_ unset: UInt8 = 0) -> String { v == unset ? "unset" : "GPIO \(v)" }
+        let clock = v == 1 ? "slave" : "master"
+        switch off {
+        case BULK_I2S_BCK_PIN_OFFSET:          return ("wiring.i2s_bck_pin", pin())
+        case BULK_MCK_PIN_OFFSET:              return ("wiring.i2s_mck_pin", pin())
+        case BULK_MCK_ENABLED_OFFSET:          return ("wiring.i2s_mck_enabled", fmtBool(payload))
+        case BULK_MCK_MULTIPLIER_OFFSET:       return ("wiring.i2s_mck_multiplier", v == 1 ? "256x" : "128x")
+        case BULK_SPDIF_RX_PIN_OFFSET:         return ("wiring.spdif_rx_pin", pin())
+        case BULK_I2S_RX_PIN_OFFSET:           return ("wiring.i2s_rx_pin", pin())
+        case BULK_I2S_INPUT_RATE_P1_OFFSET:    return ("wiring.i2s_input_rate", v == 0 ? "unset" : "\(i2sRateEnumToHz(v - 1)) Hz")
+        case BULK_I2S_INPUT_CHANNELS_OFFSET:   return ("wiring.i2s_input_channels", "\(v)")
+        case BULK_ADAT_ENABLED_OFFSET:         return ("wiring.adat_enabled", fmtBool(payload))
+        case BULK_ADAT_PIN_OFFSET:             return ("wiring.adat_pin", pin())
+        case BULK_INPUT_BLOCKS_OFFSET:
+            let b = InputBlocks(v)
+            return ("wiring.input_blocks", "S/PDIF \(b.spdifOn ? "on" : "off") x\(b.spdifCount), I2S \(b.i2sOn ? "on" : "off")")
+        case BULK_I2S_CLOCK_MODE_OFFSET:       return ("wiring.i2s_clock_mode", clock)
+        case BULK_I2S_CLOCK_PIN_MODE_OFFSET:   return ("wiring.i2s_clock_pin_mode", v == 1 ? "split" : "unified")
+        case BULK_I2S_BCK_PIN_SLAVE_OFFSET:    return ("wiring.i2s_bck_pin_slave", pin())
+        case BULK_ADAT_INPUT_PIN_OFFSET:       return ("wiring.adat_input_pin", pin(ADAT_INPUT_PIN_UNSET))
+        case BULK_ADAT_INPUT_ENABLED_OFFSET:   return ("wiring.adat_input_enabled", fmtBool(payload))
+        case BULK_ADAT_INPUT_CLOCK_MODE_OFFSET: return ("wiring.adat_input_clock_mode", clock)
+        default:                               return ("wiring.spdif_rx_pin4", pin())
+        }
     }
 
     // MARK: - Small value formatters

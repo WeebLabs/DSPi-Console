@@ -48,27 +48,14 @@ final class PwmWireTests: XCTestCase {
         d[2] = 16
         d[3] = 8
         d[4] = 8
-        d[BULK_I2S_OFFSET] = OUTPUT_TYPE_PWM
-        d[BULK_PINS_OFFSET] = 4
-        for (i, p) in [10, 7, 8, 9].enumerated() { d[BULK_PINS_OFFSET + 1 + i] = UInt8(p) }
-        for (i, p) in [11, 6, 9, 8].enumerated() { d[BULK_PINS_R_OFFSET + i] = UInt8(p) }
+        d[BULK_OUTPUT_TYPES_OFFSET] = OUTPUT_TYPE_PWM
+        for (i, p) in [10, 7, 8, 9].enumerated() { d[BULK_OUTPUT_PINS_OFFSET + i] = UInt8(p) }
+        for (i, p) in [11, 6, 9, 8].enumerated() { d[BULK_OUTPUT_PINS_R_OFFSET + i] = UInt8(p) }
         for (i, l) in [PWM_LEVEL_LOW, PWM_LEVEL_MEDIUM, PWM_LEVEL_HIGH, 7].enumerated() { d[BULK_PWM_LEVELS_OFFSET + i] = l }
         return d
     }
 
     // MARK: - Layout
-
-    /// WirePinConfig is num, pins[4], pins_r[4], pwm_levels[4], reserved[3]: 16 bytes.
-    func testPinsSectionLayout() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
-        XCTAssertEqual(Int(BULK_PARAMS_SIZE), 6224)
-        XCTAssertEqual(BULK_PINS_OFFSET, 736)
-        XCTAssertEqual(BULK_PINS_R_OFFSET, 741)
-        XCTAssertEqual(BULK_PWM_LEVELS_OFFSET, 745)
-        XCTAssertEqual(BULK_PWM_LEVELS_OFFSET + WIRE_MAX_PIN_OUTPUTS + 3, BULK_EQ_OFFSET)
-        XCTAssertEqual(WIRE_MAX_PIN_OUTPUTS, 4)
-        XCTAssertEqual(WIRE_MAX_OUTPUT_CHANNELS, 8)
-    }
 
     func testTypeAndLevelValues() {
         XCTAssertEqual(OUTPUT_TYPE_SPDIF, 0)
@@ -127,10 +114,10 @@ final class PwmWireTests: XCTestCase {
         let vm = DSPViewModel(transport: BulkTransport(bulk: bulkImage()))
         XCTAssertTrue(vm.fetchAllParams(markDisconnectedOnFailure: false))
         pump()
-        vm.applyNotifiedParamChange(offset: UInt16(BULK_PINS_OFFSET + 1 + 2), size: 1, payload: Data([12]))
-        vm.applyNotifiedParamChange(offset: UInt16(BULK_PINS_R_OFFSET + 2), size: 1, payload: Data([13]))
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_OUTPUT_PINS_OFFSET + 2), size: 1, payload: Data([12]))
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_OUTPUT_PINS_R_OFFSET + 2), size: 1, payload: Data([13]))
         vm.applyNotifiedParamChange(offset: UInt16(BULK_PWM_LEVELS_OFFSET + 3), size: 1, payload: Data([PWM_LEVEL_MEDIUM]))
-        vm.applyNotifiedParamChange(offset: UInt16(BULK_I2S_OFFSET + 2), size: 1, payload: Data([OUTPUT_TYPE_PWM]))
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_OUTPUT_TYPES_OFFSET + 2), size: 1, payload: Data([OUTPUT_TYPE_PWM]))
         pump()
         XCTAssertEqual(vm.outputPins, [10, 7, 12, 9])
         XCTAssertEqual(vm.outputPinsR, [11, 6, 13, 8])

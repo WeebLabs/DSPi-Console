@@ -27,7 +27,7 @@ extension FileMenuActions {
         // Loading the other slots would throw away an unsaved sound, and the file
         // would hold temporary values as if they were chosen.
         let occupied = (0..<DeviceRestorePlanner.presetSlotCount).filter { vm.presetOccupied & UInt16(1 << $0) != 0 }
-        if vm.hasUnsavedChanges || (!occupied.isEmpty && !occupied.contains(vm.activePresetSlot)) {
+        if vm.hasUnsavedChanges || vm.hasAutomaticChanges || (!occupied.isEmpty && !occupied.contains(vm.activePresetSlot)) {
             return backupAlert("The current sound is not saved to a preset. Save or revert it first, then back up again.",
                                style: .warning, title: "Back Up Device")
         }
@@ -160,6 +160,8 @@ extension FileMenuActions {
             and device settings. Audio is interrupted while it runs. Preset slots the backup does \
             not contain are left as they are.
             """)
+
+        if vm.hasUnsavedChanges { paragraphs.append("Unsaved changes to the current sound are lost.") }
 
         let platformDiffers = backup.meta.platform.map {
             !$0.isEmpty && $0.caseInsensitiveCompare(vm.platformName) != .orderedSame

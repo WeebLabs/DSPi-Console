@@ -69,6 +69,20 @@ final class SettingsHistory: ObservableObject {
                 self.lastSerial = serial
             }
             .store(in: &cancellables)
+        // Wiring belongs to the device or to one preset.  An earlier value must
+        // not be written to another owner.
+        let vm = AppState.shared.viewModel
+        vm.saving.$state.combineLatest(vm.$activePresetSlot)
+            .map { state, slot in state?.flags.contains(.presetWiring) == true ? slot : -1 }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.forgetWiring() }
+            .store(in: &cancellables)
+    }
+
+    private func forgetWiring() {
+        entries.removeAll { if case .wiring = $0 { return true } else { return false } }
     }
 
     var canUndo: Bool { !entries.isEmpty && !isUndoing && !csBusy && vm.isDeviceConnected }

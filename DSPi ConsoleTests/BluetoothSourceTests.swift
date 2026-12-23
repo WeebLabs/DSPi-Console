@@ -357,11 +357,11 @@ final class BluetoothSourceTests: XCTestCase {
         board.airplay = 0x09
         fetch()
         vm.inputSource = INPUT_SOURCE_USB
-        vm.applyNotifiedParamChange(offset: UInt16(BULK_INPUT_CONFIG_OFFSET), size: 1, payload: Data([UInt8(INPUT_SOURCE_AIRPLAY)]))
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_INPUT_SOURCE_OFFSET), size: 1, payload: Data([UInt8(INPUT_SOURCE_AIRPLAY)]))
         pump()
         XCTAssertEqual(vm.inputSource, INPUT_SOURCE_AIRPLAY)
         XCTAssertEqual(vm.inputSourceOptions.last, INPUT_SOURCE_AIRPLAY)
-        vm.applyNotifiedParamChange(offset: UInt16(BULK_INPUT_CONFIG_OFFSET), size: 1, payload: Data([UInt8(INPUT_SOURCE_USB)]))
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_INPUT_SOURCE_OFFSET), size: 1, payload: Data([UInt8(INPUT_SOURCE_USB)]))
         pump()
         XCTAssertEqual(vm.inputSource, INPUT_SOURCE_USB)
     }

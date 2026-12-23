@@ -37,6 +37,7 @@ extension PresetDocument {
         doc.global.masterVolumeDb = vm.masterVolumeDB
         doc.global.userVolumeDb = vm.userVolumeDB
         doc.global.inputSource = vm.inputSource
+        doc.global.recall = Int(vm.presetRecall.rawValue)
         doc.global.lgSoundSyncEnabled = vm.lgSoundSyncEnabled
         doc.global.inputPairLinked = (0..<PresetDocument.GlobalBlock.inputPairCount).map {
             2 * $0 + 1 < vm.chOut1
@@ -262,6 +263,10 @@ struct PresetApplyOptions {
     /// Off by default - these describe a board, not a listening setup.
     var hardwareIO = false
 
+    /// With `hardwareIO`, only the wiring a preset can have of its own, so not
+    /// the limiters, the decode settings or LG Sound Sync.
+    var onlyPresetWiring = false
+
     /// Restoring a backup slot rather than importing a file.  An import
     /// leaves alone whatever the document does not mention; a restore must
     /// not, or each slot would inherit whatever the previous one left live.
@@ -458,8 +463,10 @@ enum PresetDocumentApply {
             }
             steps.append(Step(blocking: true) { applyIO(doc, vm: vm, applySource: options.audioProcessing,
                                                                 report: report) })
-            steps.append(Step(blocking: false) { applyLimiters(byRef, vm: vm, report: report) })
-            steps.append(Step(blocking: false) { applyDecode(doc, vm: vm, report: report) })
+            if !options.onlyPresetWiring {
+                steps.append(Step(blocking: false) { applyLimiters(byRef, vm: vm, report: report) })
+                steps.append(Step(blocking: false) { applyDecode(doc, vm: vm, report: report) })
+            }
             // A backup keeps it apart from the wiring.
             if !options.restoreMode {
                 steps.append(Step(blocking: false) { applyLgSoundSync(doc, vm: vm, report: report) })

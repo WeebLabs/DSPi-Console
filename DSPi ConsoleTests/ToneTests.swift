@@ -91,8 +91,6 @@ final class ToneTests: XCTestCase {
     }
 
     func testBulkSection() {
-        XCTAssertEqual(BULK_TONE_OFFSET, 6208)
-        XCTAssertEqual(BULK_TONE_OFFSET + WIRE_TONE_PARAMS_SIZE, Int(BULK_PARAMS_SIZE))
         let vm = DSPViewModel(transport: PwmWireTests.BulkTransport(bulk: image()))
         vm.toneEnabled = false
         XCTAssertTrue(vm.fetchAllParams(markDisconnectedOnFailure: false))

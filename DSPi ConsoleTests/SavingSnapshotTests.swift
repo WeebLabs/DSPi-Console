@@ -4,7 +4,8 @@ import XCTest
 @testable import DSPi_Console
 
 /// Dark renders of what shows the device's saving: the Settings foot, the
-/// Global page, the main window's reminder and the limiter popover.
+/// Global page, the main window's reminder, the limiter popover and what a
+/// preset brings back.
 @MainActor
 final class SavingSnapshotTests: XCTestCase {
     private let names = { (o: Int) in ["Woofer L", "Woofer R", "Tweeter L", "Tweeter R"].indices.contains(o)
@@ -41,6 +42,21 @@ final class SavingSnapshotTests: XCTestCase {
             "save_bar_temporary_automation", height: 90, undo: true)
         DarkSnapshot.write(DeviceSaveBar(saving: DeviceSaving(transport: SavingFakeTransport(flags: [])), outputName: names),
                            name: "save_bar_old_firmware", size: CGSize(width: 450, height: 44))
+    }
+
+    func testPresetWiringOnASettingsPage() {
+        for (name, flags) in [("clean", DeviceSaveState.Flags.presetWiring), ("dirty", [.presetWiring, .soundChanged])] {
+            DarkSnapshot.write(DeviceSaveBar(saving: saving(flags), outputName: names, wiringPreset: "Living Room"),
+                               name: "save_bar_wiring_\(name)", size: CGSize(width: 450, height: 90))
+        }
+    }
+
+    func testPresetOptions() {
+        for (name, recall, dirty) in [("usual", PresetRecall.usual, false), ("own_wiring", .all, true)] {
+            DarkSnapshot.write(PresetOptionsView(title: "Living Room", recall: recall, hasUnsavedChanges: dirty,
+                                                 set: { _ in }, save: {}),
+                               name: "preset_options_\(name)", size: CGSize(width: 320, height: dirty ? 290 : 230))
+        }
     }
 
     func testGlobalPage() {

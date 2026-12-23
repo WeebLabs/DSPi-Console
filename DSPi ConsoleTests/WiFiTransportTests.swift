@@ -16,7 +16,8 @@ final class WiFiTransportTests: XCTestCase {
     private var cancellables = Set<AnyCancellable>()
 
     private static let serial = "0123456789ABCDEF"
-    private static let bulkSize = 6224
+    private static let bulkSize = Int(BULK_PARAMS_SIZE)
+    private static let bulkChunks = (bulkSize + 511) / 512
 
     private func fast(resend: TimeInterval = 0.05) -> UDPControlTuning {
         var t = UDPControlTuning()
@@ -224,21 +225,21 @@ final class WiFiTransportTests: XCTestCase {
         XCTAssertEqual(r.status, .ok)
         XCTAssertEqual(r.payload, blob)
         let chunks = fake.received.filter { $0.command == VC.STORE.ALL_PARAMS_CHUNK }
-        XCTAssertEqual(chunks.count, 13)
-        XCTAssertEqual(chunks.map { Int($0.request.wValue) }, (0..<13).map { $0 * 512 })
-        XCTAssertEqual(chunks.last?.request.wLength, UInt16(Self.bulkSize - 12 * 512))
+        XCTAssertEqual(chunks.count, Self.bulkChunks)
+        XCTAssertEqual(chunks.map { Int($0.request.wValue) }, (0..<Self.bulkChunks).map { $0 * 512 })
+        XCTAssertEqual(chunks.last?.request.wLength, UInt16(Self.bulkSize - (Self.bulkChunks - 1) * 512))
     }
 
     func testBulkGetRestartsWhenTheFinalReplyIsLost() throws {
         let (fake, link) = try setup()
         let blob = WiFiFakeDevice.patternBlob(Self.bulkSize)
         fake.bulkBlob = blob
-        fake.dropReply { $0.command == VC.STORE.ALL_PARAMS_CHUNK && $0.request.wValue == 12 * 512 }
+        fake.dropReply { $0.command == VC.STORE.ALL_PARAMS_CHUNK && Int($0.request.wValue) == (Self.bulkChunks - 1) * 512 }
         let r = link.execute(get(VC.STORE.ALL_PARAMS, length: Self.bulkSize))
         XCTAssertEqual(r.status, .ok)
         XCTAssertEqual(r.payload, blob)
         let chunks = fake.received.filter { $0.command == VC.STORE.ALL_PARAMS_CHUNK }
-        XCTAssertEqual(chunks.count, 13 + 1 + 13)
+        XCTAssertEqual(chunks.count, 2 * Self.bulkChunks + 1)
     }
 
     func testBulkGetRetriesABusyChunk() throws {
@@ -260,8 +261,8 @@ final class WiFiTransportTests: XCTestCase {
         XCTAssertEqual(r.status, .ok)
         XCTAssertEqual(fake.committedBulkSet, image)
         let chunks = fake.received.filter { $0.command == VC.STORE.ALL_PARAMS_CHUNK }
-        XCTAssertEqual(chunks.count, 14, "13 chunks and one resend answered by dedupe")
-        XCTAssertEqual(fake.executedSeqs.count, 13)
+        XCTAssertEqual(chunks.count, Self.bulkChunks + 1, "one resend, answered by dedupe")
+        XCTAssertEqual(fake.executedSeqs.count, Self.bulkChunks)
     }
 
     // MARK: Notifications

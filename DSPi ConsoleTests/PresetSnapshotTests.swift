@@ -21,7 +21,10 @@ final class PresetSnapshotTests: XCTestCase {
         channelFilters: [Int: [SnapshotFilterParams]] = [:],
         crossoverFilters: [Int: [SnapshotFilterParams]] = [:],
         channelNames: [String] = ["USB L", "USB R", "Out L", "Out R", "Sub"],
-        outputSlotTypes: [UInt8] = [0, 0, 0, 0]
+        outputSlotTypes: [UInt8] = [0, 0, 0, 0],
+        inputSource: Int? = nil,
+        recall: PresetRecall = .usual,
+        ownWiring: PinIOConfig? = nil
     ) -> PresetSnapshot {
         PresetSnapshot(
             preampDB: preampDB,
@@ -97,7 +100,9 @@ final class PresetSnapshotTests: XCTestCase {
             crossoverFilters: crossoverFilters,
             channelNames: channelNames,
             outputSlotTypes: outputSlotTypes,
-            inputSource: nil
+            inputSource: inputSource,
+            recall: recall,
+            ownWiring: ownWiring
         )
     }
 
@@ -109,6 +114,24 @@ final class PresetSnapshotTests: XCTestCase {
         let s = makeSnapshot(channelFilters: [0: [band(.peaking, 1000, 1, 3)]])
         let diff = PresetSnapshot.diff(from: s, to: s, channelNames: names)
         XCTAssertFalse(diff.hasChanges, "identical snapshots must produce no changes")
+    }
+
+    private func categories(_ old: PresetSnapshot, _ new: PresetSnapshot) -> [String] {
+        PresetSnapshot.diff(from: old, to: new, channelNames: names).changes.map(\.category)
+    }
+
+    func testInputCountsOnlyWhereThePresetRecallsIt() {
+        XCTAssertEqual(categories(makeSnapshot(inputSource: 0), makeSnapshot(inputSource: 1)).count, 1)
+        XCTAssertEqual(categories(makeSnapshot(inputSource: 0, recall: []), makeSnapshot(inputSource: 1, recall: [])), [])
+    }
+
+    func testOptionsAndOwnWiringAreListed() {
+        XCTAssertEqual(categories(makeSnapshot(), makeSnapshot(recall: .all, ownWiring: PinIOConfig())), ["Options"],
+                       "wiring that was just copied has not changed")
+        var pins = PinIOConfig()
+        pins.outputPins = [6, 7]
+        XCTAssertEqual(categories(makeSnapshot(recall: .all, ownWiring: PinIOConfig()), makeSnapshot(recall: .all, ownWiring: pins)),
+                       ["Wiring"])
     }
 
     func testEQBandChangeIsDetected() {

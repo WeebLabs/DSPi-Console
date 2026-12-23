@@ -304,17 +304,13 @@ does, not which flags the firmware gives the command: a flash write is not
 device and input source names, the input source and the bulk SET are
 *control*.
 
-Two *control* commands can reach hardware configuration under one device
-setting. When the device's output-config persistence mode is "with preset"
-(set by `STORE.OUTPUT_CONFIG_MODE` 0x0220, which is *config*), the firmware
-applies the output pins, output types, I2S BCK/MCK pins, S/PDIF RX pin and
-ADAT configuration carried in a bulk blob (`STORE.ALL_PARAMS` SET, 0x0240) or
-a preset slot (`STORE.PRESET_LOAD` 0x0211), so a `control` session can change
-the wiring through those two commands. In the default "independent" mode they
-change live parameters only. This is an accepted trade-off: the two commands
-stay *control* because they are the normal way a control user restores a
-configuration, and an admin who wants control users kept away from the
-wiring leaves the device in independent mode.
+Two *control* commands can reach hardware configuration. A bulk blob
+(`STORE.ALL_PARAMS` SET, 0x0240) with the device flag in its header applies
+the output pins, output types, I2S BCK/MCK pins, S/PDIF RX pin and ADAT
+configuration it carries. `STORE.PRESET_LOAD` (0x0211) does the same for a
+preset that has its own wiring, which only `STORE.PRESET_RECALL` (0x0218, a
+*config* command) can turn on. This is an accepted trade-off, because the two
+commands are the normal way a control user restores a configuration.
 
 A command with both directions has one class per direction, and the two
 usually differ: `DYN.LIMITER_THRESHOLD` (0x0711) is *control* to set and

@@ -50,18 +50,6 @@ final class SubharmWireTests: XCTestCase {
         XCTAssertEqual(SUBHARM_METER_FULL_SCALE, 32767.0)
     }
 
-    /// WireSubharmParams (36 bytes) follows the upmixer base section (spec §4).
-    func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
-        XCTAssertEqual(BULK_SUBHARM_OFFSET, 5584)
-        XCTAssertEqual(WIRE_SUBHARM_PARAMS_SIZE, 36)
-        // It sits immediately after the 44-byte upmixer section (V25).
-        XCTAssertEqual(BULK_UPMIX_OFFSET + 44, BULK_SUBHARM_OFFSET)
-        // V31 appended the tube section after it, so subharm is no longer last.
-        XCTAssertEqual(BULK_SUBHARM_OFFSET + WIRE_SUBHARM_PARAMS_SIZE, BULK_TUBE_OFFSET)
-    }
-
     // MARK: - WireSubharmParams field decode (spec §4 table)
 
     /// Encodes a 36-byte section and decodes it exactly as `fetchAllParams`

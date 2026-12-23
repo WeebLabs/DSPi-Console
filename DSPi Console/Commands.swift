@@ -2196,7 +2196,7 @@ extension DSPViewModel {
     /// the firmware applies it in its main loop (instantly when ADAT is not the
     /// active source, otherwise under a muted receiver restart).  Returns the
     /// PIN_CONFIG_* status byte; the live mode is confirmed via the
-    /// adat_clock_mode_p1 PARAM_CHANGED (or the next NOTIFY 0x0B).
+    /// ADAT clock mode's PARAM_CHANGED (or the next NOTIFY 0x0B).
     @discardableResult
     func setAdatInputClockMode(_ mode: UInt8) -> UInt8 {
         let clamped: UInt8 = mode == ADAT_INPUT_CLOCK_MODE_SLAVE ? ADAT_INPUT_CLOCK_MODE_SLAVE : ADAT_INPUT_CLOCK_MODE_MASTER
@@ -2353,7 +2353,7 @@ extension DSPViewModel {
         // An input block that is on already holds its pins, so the switch runs
         // no pin check.  It is refused (VC_ERR_STATE) only when the source's
         // block is off; the refusal notice resyncs the picker.  No follow-up
-        // fetch: the firmware notifies input_config.input_source once the
+        // fetch: the firmware notifies the input source once the
         // deferred switch completes (applyNotifiedParamChange).
         guard DSPViewModel.wirelessInputSources.contains(source) else {
             transport.send(VC.INPUT.SOURCE, data: byte)
@@ -2580,7 +2580,7 @@ extension DSPViewModel {
     /// (0x88), OUT 1 byte.  Fire-and-forget: the firmware defers the transition
     /// to its main loop and only applies it while I2S is the input source (it is
     /// otherwise recorded and applies at the next switch into I2S).  The live
-    /// mode is confirmed via the input_config.i2s_clock_mode PARAM_CHANGED (or
+    /// mode is confirmed via its PARAM_CHANGED (or
     /// the first NOTIFY 0x09) - we optimistically mirror it here for a snappy UI.
     /// `setI2SClockMode` that waits for the verdict: moving running clocks to
     /// the other pair is pin-checked.  Blocking: call off main.
@@ -3486,19 +3486,13 @@ extension DSPViewModel {
         default: platform = "RP2040"
         }
 
-        // --- Global (offset 16) ---
-        let preamp: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_GLOBAL_OFFSET, as: Float.self) }
-        let bypassVal = data[BULK_GLOBAL_OFFSET + 4] != 0
-        let loudnessByte = data[BULK_GLOBAL_OFFSET + 5]
-        let loudnessEn = loudnessByte != 0
-        // Bit 1 is the treble-off flag, carried only while loudness is on; otherwise ask the command.
-        let trebleSupported = transport.implements(VC.DYN.LOUDNESS_TREBLE, set: true) == true
-        let loudnessTreble: Bool? = !trebleSupported ? true
-            : loudnessEn ? (loudnessByte & 2) == 0
-            : transport.getData(VC.DYN.LOUDNESS_TREBLE, length: 1).flatMap { $0.first.map { $0 != 0 } }
-        let loudnessMask = UInt16(data[BULK_GLOBAL_OFFSET + 6]) | (UInt16(data[BULK_GLOBAL_OFFSET + 7]) << 8)
-        let loudnessRef: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_GLOBAL_OFFSET + 8, as: Float.self) }
-        let loudnessInt: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_GLOBAL_OFFSET + 12, as: Float.self) }
+        // --- Bypass and loudness ---
+        let bypassVal = data[BULK_BYPASS_OFFSET] != 0
+        let loudnessEn = data[BULK_LOUDNESS_OFFSET] != 0
+        let loudnessTreble = data[BULK_LOUDNESS_OFFSET + 1] != 0
+        let loudnessMask = UInt16(data[BULK_LOUDNESS_OFFSET + 2]) | (UInt16(data[BULK_LOUDNESS_OFFSET + 3]) << 8)
+        let loudnessRef: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_LOUDNESS_OFFSET + 4, as: Float.self) }
+        let loudnessInt: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_LOUDNESS_OFFSET + 8, as: Float.self) }
 
         // --- Crossfeed (offset 32) ---
         let cfEnabled = data[BULK_CROSSFEED_OFFSET] != 0
@@ -3543,14 +3537,14 @@ extension DSPViewModel {
             outDelay[output] = data.withUnsafeBytes { $0.load(fromByteOffset: base + 8, as: Float.self) }
         }
 
-        // --- Pin config: data (PWM left) pins, PWM right pins, PWM levels ---
-        let numPins = min(Int(data[BULK_PINS_OFFSET]), WIRE_MAX_PIN_OUTPUTS)
+        // --- Wiring: output pins (PWM left), PWM right pins and PWM levels ---
+        let numPins = numOutCh / 2
         var pins = OUTPUT_PIN_DEFAULTS
         var pinsR = OUTPUT_PIN_R_DEFAULTS
         var pwmLevels = [UInt8](repeating: PWM_LEVEL_DEFAULT, count: WIRE_MAX_PIN_OUTPUTS)
-        for i in 0..<numPins {
-            pins[i] = data[BULK_PINS_OFFSET + 1 + i]
-            pinsR[i] = data[BULK_PINS_R_OFFSET + i]
+        for i in 0..<min(numPins, WIRE_MAX_PIN_OUTPUTS) {
+            pins[i] = data[BULK_OUTPUT_PINS_OFFSET + i]
+            pinsR[i] = data[BULK_OUTPUT_PINS_R_OFFSET + i]
             pwmLevels[i] = min(data[BULK_PWM_LEVELS_OFFSET + i], PWM_LEVEL_HIGH)
         }
 
@@ -3601,19 +3595,15 @@ extension DSPViewModel {
             }
         }
 
-        // --- I2S Config ---
+        // --- Wiring: output types and I2S clocks ---
         var slotTypes: [UInt8] = [0, 0, 0, 0]
-        for i in 0..<4 { slotTypes[i] = data[BULK_I2S_OFFSET + i] }
-        let bckPin = data[BULK_I2S_OFFSET + 4]
-        let mckPinVal = data[BULK_I2S_OFFSET + 5]
-        let mckEn = data[BULK_I2S_OFFSET + 6] != 0
-        let mckMult = data[BULK_I2S_OFFSET + 7] == 1 ? 256 : 128
-        // Clock-pin mode + slave pair claim former reserved bytes (+8/+9), wire
-        // version unchanged (18).  clock_pin_mode_p1 is +1 encoded (0=absent on
-        // firmware without the feature - the feature-detection signal); slave
-        // BCK is a plain GPIO (0=absent → keep the live default).
-        let clockPinModeP1 = data[BULK_I2S_OFFSET + 8]
-        let bckPinSlaveRaw = data[BULK_I2S_OFFSET + 9]
+        for i in 0..<4 { slotTypes[i] = data[BULK_OUTPUT_TYPES_OFFSET + i] }
+        let bckPin = data[BULK_I2S_BCK_PIN_OFFSET]
+        let mckPinVal = data[BULK_MCK_PIN_OFFSET]
+        let mckEn = data[BULK_MCK_ENABLED_OFFSET] != 0
+        let mckMult = data[BULK_MCK_MULTIPLIER_OFFSET] == 1 ? 256 : 128
+        let clockPinMode = data[BULK_I2S_CLOCK_PIN_MODE_OFFSET]
+        let bckPinSlaveRaw = data[BULK_I2S_BCK_PIN_SLAVE_OFFSET]
 
         // --- Volume Leveller ---
         let lvlEnabled = data[BULK_LEVELLER_OFFSET] != 0
@@ -3634,33 +3624,26 @@ extension DSPViewModel {
         // --- Master Volume ---
         let masterVol: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_MASTER_VOLUME_OFFSET, as: Float.self) }
 
-        // --- Input Config ---
-        let bulkInputSource = Int(data[BULK_INPUT_CONFIG_OFFSET])
-        let bulkSpdifRxPin = data[BULK_INPUT_CONFIG_OFFSET + 1]
-        let bulkI2SRxPin = data[BULK_INPUT_CONFIG_OFFSET + 2]   // pair 0
-        let bulkI2SInputRateHz = i2sRateEnumToHz(data[BULK_INPUT_CONFIG_OFFSET + 3])
-        // V16+ multichannel I2S: count at +4 (0 = absent), pairs 1..3 at +5..+7
-        // (0 = unset → keep the live default).
-        let bulkI2SInputChannels = Int(data[BULK_INPUT_CONFIG_OFFSET + 4])
-        let bulkI2SRxPinsExt: [UInt8] = [data[BULK_INPUT_CONFIG_OFFSET + 5],
-                                         data[BULK_INPUT_CONFIG_OFFSET + 6],
-                                         data[BULK_INPUT_CONFIG_OFFSET + 7]]
-        // Optional S/PDIF inputs 2/3/4: pins at +8/+9/+10 (0 = keep live), and
-        // the S/PDIF block count at +11 (V34, 1..4, 0 = absent).
-        let bulkSpdifRxPinsExt: [UInt8] = [data[BULK_INPUT_CONFIG_OFFSET + 8],
-                                           data[BULK_INPUT_CONFIG_OFFSET + 9],
-                                           data[BULK_INPUT_CONFIG_OFFSET + 10]]
-        let bulkSpdifRxCount = Int(data[BULK_INPUT_SPDIF_RX_COUNT_OFFSET])
-        // V21+ I2S clock mode at +12 (0=master, 1=slave).
-        let bulkI2SClockMode = data[BULK_INPUT_I2S_CLOCK_MODE_OFFSET]
-        // ADAT input pin at +13 (0 = unset; 0xFF never on the wire) and clock mode
-        // at +15, and the input block switch mask at +14 (V34).  Both +1 encoded
-        // (0 = absent/keep live).
-        let bulkAdatInputPinRaw = data[BULK_INPUT_ADAT_PIN_OFFSET]
-        let bulkAdatInputPin: UInt8 = bulkAdatInputPinRaw == 0 ? ADAT_INPUT_PIN_UNSET : bulkAdatInputPinRaw
-        let bulkInputEnableP1 = data[BULK_INPUT_ENABLE_P1_OFFSET]
-        let bulkAdatInputClockModeP1 = data[BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET]
+        // --- Input source, and the wiring of every input (a pin or count of 0
+        // is unset and keeps the live default) ---
+        let bulkInputSource = Int(data[BULK_INPUT_SOURCE_OFFSET])
+        let bulkSpdifRxPin = data[BULK_SPDIF_RX_PIN_OFFSET]
+        let bulkSpdifRxPinsExt: [UInt8] = [data[BULK_SPDIF_RX_PIN_EXT_OFFSET],
+                                           data[BULK_SPDIF_RX_PIN_EXT_OFFSET + 1],
+                                           data[BULK_SPDIF_RX_PIN4_OFFSET]]
+        let bulkInputBlocks = InputBlocks(data[BULK_INPUT_BLOCKS_OFFSET])
+        let bulkI2SRxPin = data[BULK_I2S_RX_PIN_OFFSET]
+        let bulkI2SRxPinsExt = (0..<3).map { data[BULK_I2S_RX_PIN_EXT_OFFSET + $0] }
+        let bulkI2SInputRateP1 = data[BULK_I2S_INPUT_RATE_P1_OFFSET]
+        let bulkI2SInputChannels = Int(data[BULK_I2S_INPUT_CHANNELS_OFFSET])
+        let bulkI2SClockMode = data[BULK_I2S_CLOCK_MODE_OFFSET]
+        let bulkAdatInputPin = data[BULK_ADAT_INPUT_PIN_OFFSET]
+        let bulkAdatInputEnabled = data[BULK_ADAT_INPUT_ENABLED_OFFSET] != 0
+        let bulkAdatInputClockMode = data[BULK_ADAT_INPUT_CLOCK_MODE_OFFSET] == 1
+            ? ADAT_INPUT_CLOCK_MODE_SLAVE : ADAT_INPUT_CLOCK_MODE_MASTER
 
+        // --- What the active preset recalls ---
+        let bulkRecall = PresetRecall(rawValue: data[BULK_PRESET_RECALL_OFFSET])
 
         // --- LG Sound Sync: only `enabled` honoured on SET ---
         let bulkLgEnabled = data[BULK_LG_OFFSET] != 0
@@ -3671,14 +3654,13 @@ extension DSPViewModel {
         // --- DAC Hardware Mute (16 bytes) ---
         let bulkDacHwMute = DacHwMuteConfig.fromData(data.subdata(in: BULK_DAC_HW_MUTE_OFFSET..<(BULK_DAC_HW_MUTE_OFFSET + 16))) ?? DacHwMuteConfig()
 
-        // --- Crossover Config (crossovers[16][4]) ---
-        // Input rows (ch < chOut1) come back zeroed; stored as FLAT and hidden.
+        // --- Crossovers, one row per output, kept by EQ channel ---
         var bulkCrossovers = [Int: [FilterParams]]()
-        for ch in 0..<numCh {
+        for output in 0..<numOutCh {
             var bands: [FilterParams] = []
             bands.reserveCapacity(WIRE_MAX_XOVER_BANDS)
             for band in 0..<WIRE_MAX_XOVER_BANDS {
-                let base = BULK_CROSSOVER_OFFSET + (ch * WIRE_MAX_XOVER_BANDS + band) * WIRE_BAND_PARAMS_SIZE
+                let base = BULK_CROSSOVER_OFFSET + (output * WIRE_MAX_XOVER_BANDS + band) * WIRE_BAND_PARAMS_SIZE
                 let typeByte = data[base]
                 let bypassByte = data[base + 1]
                 let freq: Float = data.withUnsafeBytes { $0.load(fromByteOffset: base + 4, as: Float.self) }
@@ -3692,14 +3674,12 @@ extension DSPViewModel {
                     bypass: bypassByte == 1
                 ))
             }
-            bulkCrossovers[ch] = bands
+            bulkCrossovers[numInCh + output] = bands
         }
 
-        // --- ADAT bulk output config (WireAdatConfig) ---
-        // Live config: enabled + data pin (pin 0 => platform default).  RP2040
-        // reports zeros; ADAT support is gated on platform below.
-        let bulkAdatEnabled = data[BULK_ADAT_OFFSET] != 0
-        let bulkAdatPinRaw = data[BULK_ADAT_OFFSET + 1]
+        // --- Wiring: ADAT output (a pin of 0 is the platform default) ---
+        let bulkAdatEnabled = data[BULK_ADAT_ENABLED_OFFSET] != 0
+        let bulkAdatPinRaw = data[BULK_ADAT_PIN_OFFSET]
         let bulkAdatPin = bulkAdatPinRaw == 0 ? ADAT_PIN_DEFAULT : bulkAdatPinRaw
 
         // --- Psychoacoustic Bass (WirePsybassParams, 24 bytes) ---
@@ -3711,13 +3691,13 @@ extension DSPViewModel {
         let pbCharacter: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PSYBASS_OFFSET + 16, as: Float.self) }
         let pbOriginal: Float = data.withUnsafeBytes { $0.load(fromByteOffset: BULK_PSYBASS_OFFSET + 20, as: Float.self) }
 
-        // --- Stereo Upmixer: profile 0's base (44 bytes), then in the v2 section
-        // profile 0's extension, profile 1's base and its extension ---
+        // --- Stereo Upmixer: each profile's base, then its extension ---
         var umProfiles = [UpmixProfile](repeating: UpmixProfile(), count: UPMIX_NUM_PROFILES)
-        umProfiles[0].decodeBase(data, at: BULK_UPMIX_OFFSET)
-        umProfiles[0].decodeExt(data, at: BULK_UPMIX2_OFFSET)
-        umProfiles[1].decodeBase(data, at: BULK_UPMIX2_OFFSET + UPMIX_CONFIG_EXT_SIZE)
-        umProfiles[1].decodeExt(data, at: BULK_UPMIX2_OFFSET + UPMIX_CONFIG_EXT_SIZE + UPMIX_CONFIG_PACKET_SIZE)
+        for p in 0..<UPMIX_NUM_PROFILES {
+            let base = BULK_UPMIX_OFFSET + p * WIRE_UPMIX_PROFILE_SIZE
+            umProfiles[p].decodeBase(data, at: base)
+            umProfiles[p].decodeExt(data, at: base + UPMIX_CONFIG_PACKET_SIZE)
+        }
 
         // --- Stereo Spatializer (WireSpatialParams, 32 bytes) ---
         let spConfig = SpatialConfig(packet: data, at: BULK_SPATIAL_OFFSET)
@@ -3781,7 +3761,6 @@ extension DSPViewModel {
         DispatchQueue.main.async {
             self.platformName = platform
             self.numInputChannels = numInCh
-            _ = preamp  // legacy global preamp; per-input preamp is authoritative
 
             self.preampDB = preampAll
             self.masterVolumeDB = masterVol
@@ -3790,8 +3769,8 @@ extension DSPViewModel {
             self.loudness.outputMask = loudnessMask
             self.loudness.refSPL = loudnessRef
             self.loudness.intensity = loudnessInt
-            self.loudnessTrebleSupported = trebleSupported
-            if let t = loudnessTreble { self.loudness.trebleEnabled = t }
+            self.loudnessTrebleSupported = true
+            self.loudness.trebleEnabled = loudnessTreble
 
             self.toneEnabled = tnEnabled
             self.tone.outputMask = tnOutputMask
@@ -3871,13 +3850,9 @@ extension DSPViewModel {
             self.mckPin = mckPinVal
             self.mckEnabled = mckEn
             self.mckMultiplier = mckMult
-            // Clock-pin mode: a nonzero +1-encoded value is the feature-detection
-            // signal (older firmware leaves the reserved byte 0).  Slave BCK 0
-            // means "unset"; keep the live default in that case.
-            if clockPinModeP1 != 0 {
-                self.i2sClockPinModeSupported = true
-                self.i2sClockPinMode = clockPinModeP1 - 1
-            }
+            // Slave BCK 0 is unset, so the live default stays.
+            self.i2sClockPinModeSupported = true
+            self.i2sClockPinMode = clockPinMode
             if bckPinSlaveRaw != 0 { self.i2sBckPinSlave = bckPinSlaveRaw }
 
             self.levellerEnabled = lvlEnabled
@@ -3895,26 +3870,19 @@ extension DSPViewModel {
             self.inputSource = bulkInputSource
             self.inputSourceSupported = true
             self.spdifRxPin = bulkSpdifRxPin
-            // S/PDIF block: the count and ext pins (0 = absent, keep live).  The
-            // build's input limit comes from SPDIF_RX_CONFIG
+            // The build's input limit comes from SPDIF_RX_CONFIG
             // (fetchSpdifInputConfig); assume the full limit until it lands.
-            if bulkSpdifRxCount != 0 {
-                self.multiSpdifSupported = true
-                if self.spdifInputCount < 2 { self.spdifInputCount = SPDIF_RX_NUM_INPUTS }
-                self.spdifRxCount = min(bulkSpdifRxCount, SPDIF_RX_NUM_INPUTS)
-                for i in 0..<(SPDIF_RX_NUM_INPUTS - 1) where bulkSpdifRxPinsExt[i] != 0 {
-                    self.spdifRxPinsExt[i] = bulkSpdifRxPinsExt[i]
-                }
+            self.multiSpdifSupported = true
+            if self.spdifInputCount < 2 { self.spdifInputCount = SPDIF_RX_NUM_INPUTS }
+            self.spdifRxCount = min(bulkInputBlocks.spdifCount, SPDIF_RX_NUM_INPUTS)
+            for i in 0..<(SPDIF_RX_NUM_INPUTS - 1) where bulkSpdifRxPinsExt[i] != 0 {
+                self.spdifRxPinsExt[i] = bulkSpdifRxPinsExt[i]
             }
-            if bulkInputEnableP1 != 0 {
-                let mask = bulkInputEnableP1 - 1
-                self.spdifRxEnabled = mask & INPUT_ENABLE_SPDIF != 0
-                self.i2sInputEnabled = mask & INPUT_ENABLE_I2S != 0
-                if platform == "RP2350" {
-                    let en = mask & INPUT_ENABLE_ADAT != 0
-                    self.adatInputEnabled = en
-                    self.adatInputStatus.enabled = en
-                }
+            self.spdifRxEnabled = bulkInputBlocks.spdifOn
+            self.i2sInputEnabled = bulkInputBlocks.i2sOn
+            if platform == "RP2350" {
+                self.adatInputEnabled = bulkAdatInputEnabled
+                self.adatInputStatus.enabled = bulkAdatInputEnabled
             }
             self.i2sInputSupported = true
             self.i2sRxPins[0] = bulkI2SRxPin
@@ -3922,10 +3890,8 @@ extension DSPViewModel {
                 self.i2sRxPins[pair] = bulkI2SRxPinsExt[pair - 1]
             }
             if bulkI2SInputChannels != 0 { self.i2sInputChannels = bulkI2SInputChannels }
-            self.i2sInputRateHz = bulkI2SInputRateHz
-            // Clock mode: the bulk payload is V21 by definition (strict version
-            // gate above), so the device supports the clock-slave feature.  The
-            // richer live lock state arrives via fetchI2SClockMode/0x09.
+            if bulkI2SInputRateP1 != 0 { self.i2sInputRateHz = i2sRateEnumToHz(bulkI2SInputRateP1 - 1) }
+            // The live lock state arrives via fetchI2SClockMode / NOTIFY 0x09.
             self.i2sClockModeSupported = true
             self.i2sClockMode = bulkI2SClockMode
             self.i2sSlaveStatus.clockMode = bulkI2SClockMode
@@ -3944,23 +3910,17 @@ extension DSPViewModel {
             self.adatStatus.enabled = bulkAdatEnabled
             self.adatStatus.pin = bulkAdatPin
 
-            // ADAT input (V24+): same RP2350 gate as the bulk output.  The +1
-            // encoded enable / clock-mode fields decode as absent (keep live) when
-            // zero; fetchAdatInputConfig() refines this with the live lock status
-            // right after the bulk fetch.
+            // ADAT input, RP2350 only as well.  fetchAdatInputConfig() adds the
+            // live lock status right after the bulk fetch.
             self.adatInputSupported = (platform == "RP2350")
             self.adatInputPin = bulkAdatInputPin
             self.adatInputStatus.pin = bulkAdatInputPin
-            if bulkAdatInputClockModeP1 != 0 {
-                let mode = bulkAdatInputClockModeP1 == 2 ? ADAT_INPUT_CLOCK_MODE_SLAVE : ADAT_INPUT_CLOCK_MODE_MASTER
-                self.adatInputClockMode = mode
-                self.adatInputStatus.clockMode = mode
-            }
+            self.adatInputClockMode = bulkAdatInputClockMode
+            self.adatInputStatus.clockMode = bulkAdatInputClockMode
+            self.presetRecall = bulkRecall
 
             self.firmwareWireFormatVersion = Int(formatVersion)
 
-            // V16 always carries crossover state (input rows zeroed); types use
-            // the V13+ 32..63 numbering that matches FilterType.
             self.firmwareSupportsCrossover = true
             self.xoverData = bulkCrossovers
 
@@ -3984,7 +3944,7 @@ extension DSPViewModel {
                 self.channelLinks = bulkLinks
                 self.refreshLinkedVisibility()
             }
-            self.updateSavedSnapshot()
+            self.adoptFetchedSnapshot()
             // After the snapshot, so a link moved out of the app's settings shows as
             // a change to save.
             self.adoptStoredPairLinks()
@@ -4013,7 +3973,14 @@ extension DSPViewModel {
                 self.presetNames[slot] = ""
             }
         }
+        fetchPresetUndo()
         return occupied
+    }
+
+    private func fetchPresetUndo() {
+        let undo = transport.implements(VC.STORE.PRESET_UNDO, set: false) == false ? nil
+            : transport.getData(VC.STORE.PRESET_UNDO, length: PresetUndo.replyLength).flatMap(PresetUndo.init(reply:))
+        DispatchQueue.main.async { self.saving.apply(undo) }
     }
 
     func fetchPresetName(slot: Int) {
@@ -4062,82 +4029,111 @@ extension DSPViewModel {
         slot == activeSlot ? "Saving to flash" : "Saving preset"
     }
 
+    /// Save Preset for the active slot, which gets a name if it has none.
+    func saveActivePreset(_ slot: Int) -> UInt8 {
+        if presetNames[slot].isEmpty { setPresetName(slot: slot, name: "Preset \(slot + 1)") }
+        return savePreset(slot: slot, activeSlot: slot)
+    }
+
     /// The save itself, for callers that already hold the lock.  Taking it
     /// again here would release it early, since a release is not counted.
-    private func savePresetUnlocked(slot: Int) -> UInt8 {
-        guard let data = transport.legacyAction(VC.STORE.PRESET_SAVE, value: UInt16(slot), family: .preset) else { return 0xFF }
-        let status = data[0]
-        if status == PRESET_OK {
-            DispatchQueue.main.async {
-                self.activePresetSlot = slot
-                self.presetOccupied |= UInt16(1 << slot)
-                self.updateSavedSnapshot()
-            }
+    /// Returns when the device has stored the preset or failed to.
+    func savePresetUnlocked(slot: Int) -> UInt8 {
+        let before = readSaveState()
+        guard let status = transport.legacyAction(VC.STORE.PRESET_SAVE, value: UInt16(slot), family: .preset)?.first else { return 0xFF }
+        guard status == PRESET_OK else { return status }
+        if let before {
+            // The device stores its list first and counts that as a save, so
+            // only the result says whether the preset followed.
+            guard let after = waitForSaveState(timeout: 5, {
+                ($0.saves != before.saves && !$0.listPending) || ($0.state.lastResult != 0 && before.state.lastResult == 0)
+            }) else { return before.state.lastResult != 0 ? before.state.lastResult : 0xFF }
+            DispatchQueue.main.async { self.saving.apply(after.state) }
+            guard after.state.lastResult == 0 else { return after.state.lastResult }
         }
-        return status
+        DispatchQueue.main.async {
+            self.activePresetSlot = slot
+            self.presetOccupied |= UInt16(1 << slot)
+        }
+        fetchPresetUndo()
+        return PRESET_OK
+    }
+
+    /// `listPending`: an accepted preset request has not run yet.
+    private typealias SaveReading = (state: DeviceSaveState, saves: UInt32, listPending: Bool)
+
+    private func readSaveState() -> SaveReading? {
+        guard let reply = transport.getData(VC.STORE.SAVE_STATE, length: DeviceSaveState.replyLength),
+              let state = DeviceSaveState(reply: reply) else { return nil }
+        return (state, reply.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) },
+                reply[reply.startIndex + 8] & 0x02 != 0)
+    }
+
+    /// Polls until `done`.  Nil after the timeout.
+    private func waitForSaveState(timeout: TimeInterval, _ done: (SaveReading) -> Bool) -> SaveReading? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+            if let now = readSaveState(), done(now) { return now }
+        }
+        return nil
     }
 
     /// Copy the current live DSP state into `destinationSlot` while leaving
-    /// `sourceSlot` as the active preset.
-    ///
-    /// Mechanism:
-    ///   1. Save live → destination.  Wait for the deferred firmware save to
-    ///      finish (signaled by STORE.PRESET_ACTIVE returning destinationSlot).
-    ///   2. Re-save live → source.  Wait for that save to finish.
-    ///
-    /// The wait between the two saves is essential: STORE.PRESET_SAVE is
-    /// deferred on the firmware (the USB handler queues a single pending
-    /// slot and returns PRESET_OK immediately, with the actual flash work
-    /// happening in the main loop).  Without the wait, the second save
-    /// overwrites `pending_preset_save_slot` before the first one has been
-    /// processed, so the first slot is never written — the user sees the
-    /// destination slot getting a name (from setPresetName, which writes
-    /// the directory directly) but factory-default parameters when loaded.
-    ///
-    /// One lock covers both saves and both waits, so no other session can
-    /// write between the destination and source snapshots.
-    ///
-    /// Returns PRESET_OK on success, an error code on failure.
+    /// `sourceSlot` as the active preset.  A save makes its slot active, so the
+    /// source is saved again after the destination.  One lock covers both, so
+    /// no other session can write between them.
     @discardableResult
     func copyPreset(from sourceSlot: Int, to destinationSlot: Int) -> UInt8 {
         transport.withDeviceLock(reason: "Copying preset", timeout: 10) {
-            copyPresetUnlocked(from: sourceSlot, to: destinationSlot)
+            let generation = transport.generation
+            let status = savePresetUnlocked(slot: destinationSlot)
+            // A device switch during the save must not let the second one run
+            // against the new device.
+            guard status == PRESET_OK, transport.generation == generation else { return status == PRESET_OK ? 0xFF : status }
+            return savePresetUnlocked(slot: sourceSlot)
         } ?? PRESET_STATUS_LOCKED
     }
 
-    private func copyPresetUnlocked(from sourceSlot: Int, to destinationSlot: Int) -> UInt8 {
-        let generation = transport.generation
-        let dstStatus = savePresetUnlocked(slot: destinationSlot)
-        guard dstStatus == PRESET_OK else { return dstStatus }
-        guard waitForPresetActivation(slot: destinationSlot) else { return 0xFF }
+    enum PresetUndoResult { case done, superseded, failed }
 
-        // A device switch during the deferred wait must not let the source
-        // re-save (which also moves last_active) run against the new device.
-        guard transport.generation == generation else { return 0xFF }
+    /// Puts back what the last save or clear replaced, unless something else
+    /// has been saved since `undo` was read.  Blocks.
+    func undoPreset(_ undo: PresetUndo) -> PresetUndoResult {
+        transport.withDeviceLock(reason: "Undoing a preset change", timeout: 5) { undoPresetUnlocked(undo) } ?? .failed
+    }
 
-        let srcStatus = savePresetUnlocked(slot: sourceSlot)
-        guard srcStatus == PRESET_OK else { return srcStatus }
-        _ = waitForPresetActivation(slot: sourceSlot)
-
-        return PRESET_OK
+    private func undoPresetUnlocked(_ undo: PresetUndo) -> PresetUndoResult {
+        guard let now = transport.getData(VC.STORE.PRESET_UNDO, length: PresetUndo.replyLength) else { return .failed }
+        guard PresetUndo(reply: now) == undo else { fetchPresetUndo(); return .superseded }
+        guard transport.setAndWait(VC.STORE.PRESET_UNDO, data: Data()) == .ok else { return .failed }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+            guard let reply = transport.getData(VC.STORE.PRESET_UNDO, length: PresetUndo.replyLength),
+                  PresetUndo(reply: reply) == nil else { continue }
+            if fetchPresetDirectory() & UInt16(1 << undo.slot) != 0 { fetchPresetName(slot: undo.slot) }
+            // An active slot is loaded again, which the device announces.
+            return .done
+        }
+        return .failed
     }
 
     @discardableResult
     func loadPreset(slot: Int) -> UInt8 {
-        print("[PRESET] loadPreset(\(slot)) starting")
         // We refetch everything below, so drop the PRESET_LOADED /
         // BULK_INVALIDATED pair the device is about to send rather than pay for
         // a second bulk read of the state we are already fetching.  Armed
         // before the request so the notification can never beat it.
         suppressDeviceResync()
-        guard let status = transport.legacyAction(VC.STORE.PRESET_LOAD, value: UInt16(slot), family: .preset)?.first else {
+        defer { endResyncSuppression() }
+        guard let status = transport.legacyAction(VC.STORE.PRESET_LOAD, value: UInt16(slot), family: .preset,
+                                                  overrides: [.vcState: PRESET_ERR_CRC])?.first else {
             // nil = USB request failed; empty Data = device returned no status
             // byte (e.g. it reset/disconnected mid-transfer).  Treat both as a
             // failure rather than indexing [0] on an empty buffer (which traps).
-            print("[PRESET] loadPreset(\(slot)) USB request failed (nil/empty)")
             return 0xFF
         }
-        print("[PRESET] loadPreset(\(slot)) device status=\(status)")
         if status == PRESET_OK {
             // Publish the new active slot BEFORE the bulk refresh so the UI
             // converges quickly and the NSPopUpButton's native click-set
@@ -4157,20 +4153,17 @@ extension DSPViewModel {
             // slot the device is now on" uniform across both ops.
             DispatchQueue.main.async {
                 self.activePresetSlot = slot
+                self.savedSnapshotIsStale = true
             }
             Thread.sleep(forTimeInterval: 0.1)
-            fetchAllParams()
-            // Rebase the unsaved-changes baseline to the just-loaded slot.
-            // Without this, savedSnapshot still reflects whatever slot was
-            // active before this load, and hasUnsavedChanges will spuriously
-            // report differences (firing the "save changes?" dialog on the
-            // very next preset switch).  Queued AFTER fetchAllParams so that
-            // all of fetchAllParams's main.async writes have settled by the
-            // time captureSnapshot() runs — FIFO ordering on the main queue
-            // guarantees this.
-            DispatchQueue.main.async {
-                self.updateSavedSnapshot()
+            // A load that also moves the wiring takes longer than that.
+            _ = waitForPresetActivation(slot: slot)
+            // Loading the active preset again shows only here.
+            if let now = waitForSaveState(timeout: 1, { $0.state.flags.isDisjoint(with: [.soundChanged, .soundAutomatic]) })
+                ?? readSaveState() {
+                DispatchQueue.main.async { self.saving.apply(now.state) }
             }
+            fetchAllParams()
         }
         return status
     }
@@ -4203,13 +4196,8 @@ extension DSPViewModel {
     /// Poll STORE.DIRECTORY until the firmware has actually finished
     /// processing a deferred delete for `slot` (slot_occupied bit cleared).
     ///
-    /// Like preset save, STORE.PRESET_DELETE is deferred — the USB handler sets
-    /// `preset_delete_mask |= bit(slot)` and returns PRESET_OK immediately,
-    /// while the actual flash erase + directory flush happens in the main
-    /// loop.  Callers that need to read post-delete directory state (e.g.,
-    /// to refresh `presetOccupied` / `presetNames`) must wait for the bit
-    /// to clear, otherwise they'll race the deferred work and overwrite
-    /// their optimistic local state with the firmware's stale value.
+    /// STORE.PRESET_DELETE is queued and answered at once.  A read before the
+    /// bit clears would overwrite the optimistic local state with the old one.
     ///
     /// Returns true on observed completion, false on timeout (default 1.5 s
     /// of polling at 20 ms intervals).
@@ -4217,7 +4205,7 @@ extension DSPViewModel {
     func waitForPresetDeletion(slot: Int, timeout: TimeInterval = 1.5) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if let data = transport.getData(VC.STORE.DIRECTORY, length: 7),
+            if let data = transport.getData(VC.STORE.DIRECTORY, length: 5),
                data.count >= 2 {
                 let occupied = UInt16(data[0]) | (UInt16(data[1]) << 8)
                 if (occupied & UInt16(1 << slot)) == 0 {
@@ -4354,19 +4342,17 @@ extension DSPViewModel {
             return
         }
 
-        // Crossover band updates: 16 channels x 4 bands x 16 bytes at
-        // BULK_CROSSOVER_OFFSET.  Layout mirrors PEQ
-        // but in its own WireCrossoverConfig section.  Input rows (ch < chOut1)
-        // come through zeroed and we just store-but-don't-render them.
+        // Crossover band updates: one row of 4 bands per output, each band
+        // packed like a PEQ band.
         let xoverBase = BULK_CROSSOVER_OFFSET
         let xoverChannelStride = WIRE_MAX_XOVER_BANDS * WIRE_BAND_PARAMS_SIZE
         if sz == WIRE_BAND_PARAMS_SIZE,
            off >= xoverBase,
-           off < xoverBase + WIRE_MAX_CHANNELS * xoverChannelStride,
+           off < xoverBase + WIRE_MAX_OUTPUT_CHANNELS * xoverChannelStride,
            (off - xoverBase) % WIRE_BAND_PARAMS_SIZE == 0,
            payload.count >= WIRE_BAND_PARAMS_SIZE {
             let flatIdx = (off - xoverBase) / WIRE_BAND_PARAMS_SIZE
-            let ch = flatIdx / WIRE_MAX_XOVER_BANDS
+            let ch = self.chOut1 + flatIdx / WIRE_MAX_XOVER_BANDS
             let localBand = flatIdx % WIRE_MAX_XOVER_BANDS
             if var bands = self.xoverData[ch], localBand < bands.count {
                 let typeByte = payload[0]
@@ -4408,7 +4394,7 @@ extension DSPViewModel {
             return
         }
 
-        // dac_hw_mute (V16 offset 4760, full 16-byte struct).  Emitted by the
+        // dac_hw_mute (full 16-byte struct).  Emitted by the
         // firmware on a successful OUTPUT.DAC_MUTE_CONFIG or after a
         // factory-reset rewrite of the directory.  Mirror back so the UI
         // stays in sync with non-HOST writes.
@@ -4419,7 +4405,7 @@ extension DSPViewModel {
             return
         }
 
-        // user_volume.user_volume_db (BULK_USER_VOLUME_OFFSET = 4744, 4 bytes float dB).
+        // user_volume.user_volume_db (4 bytes float dB).
         // Fired on ROUTE.USER_VOLUME (PARAM_SRC_HOST_SET — ignored
         // upstream as our own echo), bulk apply, and — crucially — on
         // OS volume-slider moves via UAC1, which the firmware reports
@@ -4436,7 +4422,7 @@ extension DSPViewModel {
             return
         }
 
-        // lg_sound_sync.enabled (BULK_LG_OFFSET = 4728, 1 byte).  Fired by
+        // lg_sound_sync.enabled (1 byte).  Fired by
         // lg_sound_sync_set_enabled() on the firmware side, and on bulk
         // apply.  Mirrors the user-controlled gate so external hosts /
         // preset loads flow into our Settings toggle without a re-poll.
@@ -4449,14 +4435,14 @@ extension DSPViewModel {
             return
         }
 
-        // input_config.input_source (BULK_INPUT_CONFIG_OFFSET, 1 byte).  Fired at the
+        // input.source (1 byte).  Fired at the
         // tail of the firmware's deferred input-source switch handler —
         // i.e. after all per-source thaw/init work has run (including
         // the SPDIF→USB audio_set_volume() thaw).  Use this as the
         // "switch complete" trigger to refresh user volume so the
         // slider lands on the firmware's authoritative value, regardless
         // of which direction we switched.
-        if off == BULK_INPUT_CONFIG_OFFSET && sz == 1 && payload.count >= 1 {
+        if off == BULK_INPUT_SOURCE_OFFSET && sz == 1 && payload.count >= 1 {
             let src = Int(payload[0])
             if self.inputSource != src {
                 self.inputSource = src
@@ -4474,44 +4460,51 @@ extension DSPViewModel {
             return
         }
 
-        // input_config.i2s_rx_pin (+2, 1 byte) — pair 0 data pin.
+        // What the active preset recalls besides its sound.
+        if off == BULK_PRESET_RECALL_OFFSET && sz == 1 && payload.count >= 1 {
+            let recall = PresetRecall(rawValue: payload[0])
+            if self.presetRecall != recall { self.presetRecall = recall }
+            return
+        }
+
+        // Wiring: the I2S pair 0 data pin.
         // Fires when 0xF1 (pair 0) succeeds, bulk apply, or a preset load.
-        if off == BULK_INPUT_CONFIG_OFFSET + 2 && sz == 1 && payload.count >= 1 {
+        if off == BULK_I2S_RX_PIN_OFFSET && sz == 1 && payload.count >= 1 {
             self.i2sInputSupported = true
             self.i2sRxPins[0] = payload[0]
             return
         }
 
-        // input_config.i2s_input_rate (+3, 1 byte, enum 0/1/2) —
+        // Wiring: the I2S input rate, stored plus one,
         // fires when 0xED accepts a rate.
-        if off == BULK_INPUT_CONFIG_OFFSET + 3 && sz == 1 && payload.count >= 1 {
+        if off == BULK_I2S_INPUT_RATE_P1_OFFSET && sz == 1 && payload.count >= 1, payload[0] != 0 {
             self.i2sInputSupported = true
-            self.i2sInputRateHz = i2sRateEnumToHz(payload[0])
+            self.i2sInputRateHz = i2sRateEnumToHz(payload[0] - 1)
             return
         }
 
-        // input_config.i2s_input_channels (offset 4716, 1 byte: 2/4/6/8) —
+        // Wiring: the I2S input channels (2/4/6/8),
         // fires when 0xF3 changes the active I2S channel count.
-        if off == BULK_INPUT_CONFIG_OFFSET + 4 && sz == 1 && payload.count >= 1, payload[0] != 0 {
+        if off == BULK_I2S_INPUT_CHANNELS_OFFSET && sz == 1 && payload.count >= 1, payload[0] != 0 {
             self.i2sInputSupported = true
             self.i2sInputChannels = Int(payload[0])
             return
         }
 
-        // input_config.i2s_rx_pin_ext[0..2] (offsets 4717..4719) — data pins for
+        // Wiring: the I2S data pins for
         // stereo pairs 1..3.  Fires when 0xF1 (pair >= 1) succeeds, bulk, preset.
-        if off >= BULK_INPUT_CONFIG_OFFSET + 5 && off <= BULK_INPUT_CONFIG_OFFSET + 7 && sz == 1 && payload.count >= 1 {
-            let pair = off - (BULK_INPUT_CONFIG_OFFSET + 5) + 1   // 1..3
+        if off >= BULK_I2S_RX_PIN_EXT_OFFSET && off < BULK_I2S_RX_PIN_EXT_OFFSET + 3 && sz == 1 && payload.count >= 1 {
+            let pair = off - BULK_I2S_RX_PIN_EXT_OFFSET + 1   // 1..3
             self.i2sInputSupported = true
             if self.i2sRxPins.indices.contains(pair) { self.i2sRxPins[pair] = payload[0] }
             return
         }
 
-        // input_config.i2s_clock_mode (offset 4727, 1 byte: 0=master/1=slave).
+        // Wiring: the I2S clock mode (0=master/1=slave).
         // Fired at the tail of the firmware's deferred mode-change transition
         // (not at SET time) - i.e. the "mode is now live" confirmation.  A
         // NOTIFY 0x09 with the fresh lock state follows; refresh the full status.
-        if off == BULK_INPUT_I2S_CLOCK_MODE_OFFSET && sz == 1 && payload.count >= 1 {
+        if off == BULK_I2S_CLOCK_MODE_OFFSET && sz == 1 && payload.count >= 1 {
             let mode = payload[0]
             self.i2sClockModeSupported = true
             self.i2sInputSupported = true
@@ -4523,44 +4516,40 @@ extension DSPViewModel {
             return
         }
 
-        // input_config.adat_input_pin (offset 4728, 1 byte: raw GPIO, 0 = unset).
+        // Wiring: the ADAT input pin (0xFF = unset).
         // Fires when 0x6A re-routes the RX pin, on bulk apply, and on preset load.
-        if off == BULK_INPUT_ADAT_PIN_OFFSET && sz == 1 && payload.count >= 1 {
-            let pin = payload[0] == 0 ? ADAT_INPUT_PIN_UNSET : payload[0]
+        if off == BULK_ADAT_INPUT_PIN_OFFSET && sz == 1 && payload.count >= 1 {
+            let pin = payload[0]
             if self.adatInputPin != pin { self.adatInputPin = pin }
             self.adatInputStatus.pin = pin
             return
         }
 
-        // input_config.input_enable_p1: the S/PDIF / I2S / ADAT block switches as
-        // a mask plus one.  Fires on every block switch SET (any of the three).
-        if off == BULK_INPUT_ENABLE_P1_OFFSET && sz == 1 && payload.count >= 1, payload[0] != 0 {
-            let mask = payload[0] - 1
-            let spdif = mask & INPUT_ENABLE_SPDIF != 0
-            let i2s = mask & INPUT_ENABLE_I2S != 0
-            let adat = mask & INPUT_ENABLE_ADAT != 0
-            if self.spdifRxEnabled != spdif { self.spdifRxEnabled = spdif }
-            if self.i2sInputEnabled != i2s { self.i2sInputEnabled = i2s }
+        // Wiring: the S/PDIF count and the S/PDIF and I2S switches share a byte.
+        if off == BULK_INPUT_BLOCKS_OFFSET && sz == 1 && payload.count >= 1 {
+            let blocks = InputBlocks(payload[0])
+            let count = min(blocks.spdifCount, SPDIF_RX_NUM_INPUTS)
+            if self.spdifRxCount != count { self.spdifRxCount = count }
+            if self.spdifRxEnabled != blocks.spdifOn { self.spdifRxEnabled = blocks.spdifOn }
+            if self.i2sInputEnabled != blocks.i2sOn { self.i2sInputEnabled = blocks.i2sOn }
+            return
+        }
+
+        // Wiring: the ADAT input switch.
+        if off == BULK_ADAT_INPUT_ENABLED_OFFSET && sz == 1 && payload.count >= 1 {
+            let on = payload[0] != 0
             if self.adatInputSupported {
-                if self.adatInputEnabled != adat { self.adatInputEnabled = adat }
-                self.adatInputStatus.enabled = adat
+                if self.adatInputEnabled != on { self.adatInputEnabled = on }
+                self.adatInputStatus.enabled = on
             }
             return
         }
 
-        // input_config.spdif_rx_count (1..4).  Fires on INPUT.SPDIF_RX_COUNT.
-        if off == BULK_INPUT_SPDIF_RX_COUNT_OFFSET && sz == 1 && payload.count >= 1, payload[0] != 0 {
-            let count = min(Int(payload[0]), SPDIF_RX_NUM_INPUTS)
-            if self.spdifRxCount != count { self.spdifRxCount = count }
-            return
-        }
-
-        // input_config.adat_clock_mode_p1 (offset 4730, +1 encoded: 1=master,
-        // 2=slave).  Fired at the tail of the firmware's deferred clock-mode apply
+        // Wiring: the ADAT input clock mode (0=master, 1=slave).  Fired at the tail of the firmware's deferred clock-mode apply
         // (the "mode is now live" confirmation); a NOTIFY 0x0B follows, so refresh
         // the full status.
-        if off == BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET && sz == 1 && payload.count >= 1, payload[0] != 0 {
-            let mode = payload[0] == 2 ? ADAT_INPUT_CLOCK_MODE_SLAVE : ADAT_INPUT_CLOCK_MODE_MASTER
+        if off == BULK_ADAT_INPUT_CLOCK_MODE_OFFSET && sz == 1 && payload.count >= 1 {
+            let mode = payload[0] == 1 ? ADAT_INPUT_CLOCK_MODE_SLAVE : ADAT_INPUT_CLOCK_MODE_MASTER
             if self.adatInputClockMode != mode { self.adatInputClockMode = mode }
             self.adatInputStatus.clockMode = mode
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -4571,77 +4560,75 @@ extension DSPViewModel {
 
         // Output slot pins: data (left) pins, PWM right pins and PWM levels.
         // A left-pin SET that drags the right pin notifies both.
-        if sz == 1 && payload.count >= 1 && off > BULK_PINS_OFFSET
-            && off < BULK_PWM_LEVELS_OFFSET + WIRE_MAX_PIN_OUTPUTS {
-            if off < BULK_PINS_R_OFFSET {
-                let i = off - BULK_PINS_OFFSET - 1
-                if self.outputPins.indices.contains(i) { self.outputPins[i] = payload[0] }
-            } else if off < BULK_PWM_LEVELS_OFFSET {
-                let i = off - BULK_PINS_R_OFFSET
-                if self.outputPinsR.indices.contains(i) { self.outputPinsR[i] = payload[0] }
-            } else {
-                let i = off - BULK_PWM_LEVELS_OFFSET
-                if self.pwmLevels.indices.contains(i) { self.pwmLevels[i] = min(payload[0], PWM_LEVEL_HIGH) }
+        if sz == 1, let value = payload.first {
+            switch off {
+            case BULK_OUTPUT_PINS_OFFSET..<BULK_OUTPUT_PINS_OFFSET + WIRE_MAX_PIN_OUTPUTS:
+                self.outputPins[off - BULK_OUTPUT_PINS_OFFSET] = value
+                return
+            case BULK_OUTPUT_PINS_R_OFFSET..<BULK_OUTPUT_PINS_R_OFFSET + WIRE_MAX_PIN_OUTPUTS:
+                self.outputPinsR[off - BULK_OUTPUT_PINS_R_OFFSET] = value
+                return
+            case BULK_PWM_LEVELS_OFFSET..<BULK_PWM_LEVELS_OFFSET + WIRE_MAX_PIN_OUTPUTS:
+                self.pwmLevels[off - BULK_PWM_LEVELS_OFFSET] = min(value, PWM_LEVEL_HIGH)
+                return
+            default: break
             }
-            return
         }
 
-        // i2s_config.output_types[0..3]: notified when a TYPE SET is accepted,
+        // Wiring: output types, notified when a TYPE SET is accepted,
         // against the type the slot will run once the main loop applies it.
-        if off >= BULK_I2S_OFFSET && off < BULK_I2S_OFFSET + 4 && sz == 1 && payload.count >= 1 {
-            let slot = off - BULK_I2S_OFFSET
+        if off >= BULK_OUTPUT_TYPES_OFFSET && off < BULK_OUTPUT_TYPES_OFFSET + 4 && sz == 1 && payload.count >= 1 {
+            let slot = off - BULK_OUTPUT_TYPES_OFFSET
             if self.outputSlotTypes.indices.contains(slot), self.outputSlotTypes[slot] != payload[0] {
                 self.outputSlotTypes[slot] = payload[0]
             }
             return
         }
 
-        // i2s_config.bck_pin (BULK_I2S_OFFSET + 4, 1 byte).  Fired when 0xC2
+        // Wiring: the I2S BCK pin.  Fired when 0xC2
         // role 0 re-routes the master/unified BCK pair, on bulk, and on preset.
-        if off == BULK_I2S_OFFSET + 4 && sz == 1 && payload.count >= 1 {
+        if off == BULK_I2S_BCK_PIN_OFFSET && sz == 1 && payload.count >= 1 {
             if self.i2sBckPin != payload[0] { self.i2sBckPin = payload[0] }
             return
         }
 
-        // i2s_config.clock_pin_mode_p1 (BULK_I2S_CLOCK_PIN_MODE_OFFSET, 1 byte,
-        // +1 encoded: 1=unified, 2=split).  Fired when 0xFE applies, on bulk, and
+        // Wiring: the I2S clock pin mode (0=unified, 1=split).  Fired when 0xFE applies, on bulk, and
         // on preset load.  0xFE applies synchronously so this is a confirmation.
-        if off == BULK_I2S_CLOCK_PIN_MODE_OFFSET && sz == 1 && payload.count >= 1, payload[0] != 0 {
-            let mode = payload[0] - 1
+        if off == BULK_I2S_CLOCK_PIN_MODE_OFFSET && sz == 1 && payload.count >= 1 {
+            let mode = payload[0]
             self.i2sClockPinModeSupported = true
             if self.i2sClockPinMode != mode { self.i2sClockPinMode = mode }
             return
         }
 
-        // i2s_config.bck_pin_slave (BULK_I2S_BCK_PIN_SLAVE_OFFSET, 1 byte, plain
-        // GPIO).  Fired when 0xC2 role 1 moves the slave pair, on bulk, preset.
+        // Wiring: the split mode's slave BCK pin (plain GPIO).  Fired when 0xC2 role 1 moves the slave pair, on bulk, preset.
         if off == BULK_I2S_BCK_PIN_SLAVE_OFFSET && sz == 1 && payload.count >= 1, payload[0] != 0 {
             if self.i2sBckPinSlave != payload[0] { self.i2sBckPinSlave = payload[0] }
             return
         }
 
-        // adat_config.enabled (BULK_ADAT_OFFSET, 1 byte).  Fired when 0xCA
+        // Wiring: the ADAT output switch.  Fired when 0xCA
         // toggles the stream, on bulk apply, and on preset load.  The richer
         // live state (active / rate_ok) arrives via NOTIFY_EVT_ADAT_STATE and
         // fetchAdatStatus(); here we just mirror the persisted enable intent.
-        if off == BULK_ADAT_OFFSET && sz == 1 && payload.count >= 1 {
+        if off == BULK_ADAT_ENABLED_OFFSET && sz == 1 && payload.count >= 1 {
             let en = payload[0] != 0
             if self.adatEnabled != en { self.adatEnabled = en }
             self.adatStatus.enabled = en
             return
         }
 
-        // adat_config.pin (BULK_ADAT_OFFSET + 1, 1 byte).  Fired when 0xCC
+        // Wiring: the ADAT output pin.  Fired when 0xCC
         // re-routes the data pin, on bulk apply, and on preset load.  A stored
         // 0 means "unset — use the platform default".
-        if off == BULK_ADAT_OFFSET + 1 && sz == 1 && payload.count >= 1 {
+        if off == BULK_ADAT_PIN_OFFSET && sz == 1 && payload.count >= 1 {
             let pin = payload[0] == 0 ? ADAT_PIN_DEFAULT : payload[0]
             if self.adatPin != pin { self.adatPin = pin }
             self.adatStatus.pin = pin
             return
         }
 
-        // decode settings (BULK_DECODE_OFFSET..+2, stored plus one).
+        // decode settings (BULK_DECODE_OFFSET..+2).
         if sz == 1 && applyNotifiedDecodeParam(offset: off, payload: payload) {
             return
         }
@@ -4684,6 +4671,7 @@ extension DSPViewModel {
         // fetchAll() below covers the rewrite; drop the device's own
         // BULK_INVALIDATED(source=FACTORY) so it doesn't duplicate that work.
         suppressDeviceResync()
+        defer { endResyncSuppression() }
         if let data = transport.legacyAction(VC.STORE.RESET_SOUND, family: .flash) {
             let result = data[0]
             if result == FLASH_OK {

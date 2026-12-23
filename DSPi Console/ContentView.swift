@@ -88,6 +88,7 @@ struct ContentView: View {
     @State private var sourceRenameTarget = 0
     @State private var sourceRenameText = ""
     @State private var presetSwitchInFlight = false
+    @State private var showPresetOptions = false
     @State private var settingsWindowOpen = false
 
     /// Whether the tour opened the Matrix Mixer, so it is only closed again if
@@ -196,109 +197,11 @@ struct ContentView: View {
         return trimmed.isEmpty ? "Preset \(slot + 1)" : trimmed
     }
 
-    private func saveActivePreset(vm: DSPViewModel) {
-        let slot = vm.activePresetSlot
-        DispatchQueue.global(qos: .userInitiated).async {
-            if vm.presetNames[slot].isEmpty {
-                vm.setPresetName(slot: slot, name: "Preset \(slot + 1)")
-            }
-            let status = vm.savePreset(slot: slot, activeSlot: slot)
-            if status != PRESET_OK {
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Save Failed"
-                    alert.informativeText = "Failed to save preset (\(presetFailureText(status)))."
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: "OK")
-                    alert.runModal()
-                }
-            }
-        }
-    }
-
-    /// Copy the current preset's parameters into another slot.
-    ///
-    /// Implementation:
-    ///  1. If there are unsaved changes, prompt with the standard alert
-    ///     (Save / Discard / Cancel) so the user picks how to handle them.
-    ///  2. Save the live state to `destinationSlot` (writes the current
-    ///     parameters into that slot's flash sector).
-    ///  3. Re-save the live state back to the source slot.  This is the
-    ///     trick that keeps the active selection (and the firmware-side
-    ///     `last_active_slot`) on the source — `preset_save` always sets
-    ///     `last_active = slot`, so without this second write the firmware
-    ///     would consider the destination slot active and a boot in
-    ///     `LAST_ACTIVE` startup mode would land on the wrong preset.
-    ///     Data-wise it's a no-op (writes the same bytes back to source).
-    private func copyActivePreset(to destinationSlot: Int) {
-        let sourceSlot = vm.activePresetSlot
-        guard destinationSlot != sourceSlot else { return }
-
-        enum PreOp { case save, discard, none }
-        let preOp: PreOp
-        if vm.isDeviceConnected && vm.hasUnsavedChanges {
-            let action = PresetAlerts.showUnsavedChangesAlert(diff: vm.computeDiff())
-            switch action {
-            case .save:    preOp = .save
-            case .discard: preOp = .discard
-            case .cancel:  return
-            }
-        } else {
-            preOp = .none
-        }
-
-        // Scope the whole flow to the device it started on - the deferred
-        // flash saves give a device switch time to land mid-flow.
-        let generation = vm.transport.generation
-        DispatchQueue.global(qos: .userInitiated).async {
-            // Pre-op: align live state to source-slot semantics if needed.
-            switch preOp {
-            case .save:
-                if vm.presetNames[sourceSlot].isEmpty {
-                    vm.setPresetName(slot: sourceSlot, name: "Preset \(sourceSlot + 1)")
-                }
-                _ = vm.savePreset(slot: sourceSlot, activeSlot: sourceSlot)
-            case .discard:
-                _ = vm.loadPreset(slot: sourceSlot)
-            case .none:
-                break
-            }
-
-            guard vm.transport.generation == generation else { return }
-
-            // Default the destination's name if it has none yet, so the
-            // dropdown stops showing "Empty" for it post-copy.  We don't
-            // overwrite an existing destination name — the destination
-            // keeps its identity, only its parameters change.
-            if vm.presetNames[destinationSlot].isEmpty {
-                vm.setPresetName(slot: destinationSlot, name: "Preset \(destinationSlot + 1)")
-            }
-
-            // copyPreset handles the deferred-save sequencing: save→wait→
-            // save→wait, so the firmware actually processes both slot
-            // writes instead of the second one overwriting the first's
-            // pending slot before main-loop dispatch.
-            let status = vm.copyPreset(from: sourceSlot, to: destinationSlot)
-            guard vm.transport.generation == generation else { return }
-            guard status == PRESET_OK else {
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Copy Failed"
-                    alert.informativeText = "Failed to copy preset (\(presetFailureText(status)))."
-                    alert.alertStyle = .warning
-                    alert.addButton(withTitle: "OK")
-                    alert.runModal()
-                }
-                return
-            }
-        }
-    }
-
     private func showPresetClearConfirmation(vm: DSPViewModel, slot: Int) {
         let alert = NSAlert()
         alert.messageText = "Clear Preset?"
-        alert.informativeText = "Clear \"\(presetLabel(slot))\" and restore factory defaults? This cannot be undone."
-        alert.alertStyle = .critical
+        alert.informativeText = "Clear \"\(presetLabel(slot))\" and return it to the default sound? You can bring it back with Undo until you save or clear another preset."
+        alert.alertStyle = .warning
         alert.addButton(withTitle: "Clear")
         alert.addButton(withTitle: "Cancel")
 
@@ -311,21 +214,10 @@ struct ContentView: View {
             let generation = vm.transport.generation
             let status = vm.deletePreset(slot: slot)
             if status == PRESET_OK {
-                // Wait for the firmware's deferred delete to complete before
-                // any followup reads — otherwise fetchPresetDirectory would
-                // observe pre-delete state (slot still occupied) and overwrite
-                // our optimistic local "empty" with that, leaving the UI
-                // showing the slot as still populated.  Firmware clears the
-                // slot name during preset_delete itself, so we don't need a
-                // separate setPresetName(slot, "") call.
+                // The device clears the name itself, and loads the defaults when
+                // the slot was active, which it announces.
                 _ = vm.waitForPresetDeletion(slot: slot)
-                if vm.transport.generation == generation {
-                    vm.fetchPresetDirectory()
-                    // If we cleared the active slot, reload it to apply factory defaults
-                    if vm.activePresetSlot == slot {
-                        _ = vm.loadPreset(slot: slot)
-                    }
-                }
+                if vm.transport.generation == generation { vm.fetchPresetDirectory() }
             }
             DispatchQueue.main.async {
                 if status != PRESET_OK {
@@ -343,7 +235,7 @@ struct ContentView: View {
     private func showPresetClearAllConfirmation(vm: DSPViewModel) {
         let alert = NSAlert()
         alert.messageText = "Clear All Presets?"
-        alert.informativeText = "This will erase all preset data and names, restoring every slot to factory defaults. This cannot be undone."
+        alert.informativeText = "This clears every preset and its name. Only the last one can be brought back with Undo."
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Clear All")
         alert.addButton(withTitle: "Cancel")
@@ -355,11 +247,6 @@ struct ContentView: View {
             // single-slot clear above) - with up to 10 slots to drain, this
             // is the longest window for a mid-flow device switch.
             let generation = vm.transport.generation
-            // Enqueue a delete for every occupied slot — firmware accumulates
-            // them all into preset_delete_mask and processes them in a single
-            // main-loop pass.  Wait once for everything to drain by polling
-            // each slot's bit until cleared (or timeout).  Same race rationale
-            // as the single-slot clear path.
             let toDelete = (0..<10).filter { vm.isPresetOccupied($0) }
             for slot in toDelete {
                 vm.deletePreset(slot: slot)
@@ -369,8 +256,6 @@ struct ContentView: View {
             }
             guard vm.transport.generation == generation else { return }
             vm.fetchPresetDirectory()
-            // Reload active slot to apply factory defaults.
-            _ = vm.loadPreset(slot: vm.activePresetSlot)
         }
     }
 
@@ -583,6 +468,23 @@ struct ContentView: View {
                         // Preset Picker
                         HStack {
                             Text("Preset").font(.caption2).foregroundColor(.secondary)
+                            Button { showPresetOptions = true } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .frame(width: 18, height: 14)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                            .disabled(!vm.isDeviceConnected)
+                            .help("Choose what this preset brings back besides its sound")
+                            .accessibilityLabel("Preset options")
+                            .popover(isPresented: $showPresetOptions, arrowEdge: .bottom) {
+                                PresetOptionsView(title: vm.presetTitle(vm.activePresetSlot), recall: vm.presetRecall,
+                                                  hasUnsavedChanges: vm.hasUnsavedChanges,
+                                                  set: { vm.setPresetRecall($0) },
+                                                  save: { showPresetOptions = false; PresetActions.save(vm) })
+                            }
                             Spacer()
                             BorderlessPopUpButton(
                                 items: Array(0..<10),
@@ -602,92 +504,39 @@ struct ContentView: View {
                                     get: { vm.activePresetSlot },
                                     set: { slot in
                                         let previousSlot = vm.activePresetSlot
-                                        print("[PRESET] set closure: slot=\(slot) previous=\(previousSlot) inFlight=\(presetSwitchInFlight) connected=\(vm.isDeviceConnected) unsaved=\(vm.hasUnsavedChanges)")
                                         guard slot != previousSlot else {
-                                            print("[PRESET] SKIP: same slot")
                                             return
                                         }
                                         guard !presetSwitchInFlight else {
-                                            print("[PRESET] SKIP: switch in flight")
                                             return
                                         }
 
-                                        let showLoadFailed: (UInt8) -> Void = { status in
-                                            vm.fetchPresetActive()
-                                            let alert = NSAlert()
-                                            alert.messageText = "Load Failed"
-                                            alert.informativeText = status == PRESET_ERR_CRC
-                                                ? "Preset data is corrupted."
-                                                : "Failed to load preset (error \(status))."
-                                            alert.alertStyle = .warning
-                                            alert.addButton(withTitle: "OK")
-                                            alert.runModal()
+                                        let load = {
+                                            DispatchQueue.global(qos: .userInitiated).async {
+                                                let status = vm.loadPreset(slot: slot)
+                                                if status != PRESET_OK { vm.fetchPresetActive() }
+                                                DispatchQueue.main.async {
+                                                    if status != PRESET_OK { PresetActions.loadFailed(status) }
+                                                    presetSwitchInFlight = false
+                                                }
+                                            }
                                         }
 
                                         presetSwitchInFlight = true
-                                        print("[PRESET] inFlight = true")
                                         if vm.isDeviceConnected && vm.hasUnsavedChanges {
-                                            let diff = vm.computeDiff()
-                                            let action = PresetAlerts.showUnsavedChangesAlert(diff: diff)
-                                            switch action {
+                                            switch PresetAlerts.showUnsavedChangesAlert(vm.unsavedChanges) {
                                             case .save:
-                                                DispatchQueue.global(qos: .userInitiated).async {
-                                                    if vm.presetNames[previousSlot].isEmpty {
-                                                        vm.setPresetName(slot: previousSlot, name: "Preset \(previousSlot + 1)")
-                                                    }
-                                                    let saveStatus = vm.savePreset(slot: previousSlot, activeSlot: previousSlot)
-                                                    guard saveStatus == PRESET_OK else {
-                                                        DispatchQueue.main.async {
-                                                            vm.activePresetSlot = previousSlot
-                                                            let alert = NSAlert()
-                                                            alert.messageText = "Save Failed"
-                                                            alert.informativeText = "Failed to save preset (\(presetFailureText(saveStatus))). Preset switch aborted."
-                                                            alert.alertStyle = .warning
-                                                            alert.addButton(withTitle: "OK")
-                                                            alert.runModal()
-                                                            presetSwitchInFlight = false
-                                                        }
-                                                        return
-                                                    }
-                                                    let loadStatus = vm.loadPreset(slot: slot)
-                                                    DispatchQueue.main.async {
-                                                        if loadStatus != PRESET_OK {
-                                                            showLoadFailed(loadStatus)
-                                                        }
-                                                        presetSwitchInFlight = false
-                                                    }
+                                                PresetActions.store(vm, aborting: "The preset was not switched.") {
+                                                    if $0 { load() } else { presetSwitchInFlight = false }
                                                 }
                                             case .discard:
-                                                DispatchQueue.global(qos: .userInitiated).async {
-                                                    let status = vm.loadPreset(slot: slot)
-                                                    DispatchQueue.main.async {
-                                                        if status != PRESET_OK {
-                                                            showLoadFailed(status)
-                                                        }
-                                                        presetSwitchInFlight = false
-                                                    }
-                                                }
+                                                load()
                                             case .cancel:
                                                 presetSwitchInFlight = false
-                                                return
                                             }
                                         } else {
-                                            print("[PRESET] no unsaved changes, loading slot \(slot)")
                                             vm.activePresetSlot = slot
-                                            DispatchQueue.global(qos: .userInitiated).async {
-                                                let status = vm.loadPreset(slot: slot)
-                                                print("[PRESET] loadPreset returned status=\(status)")
-                                                DispatchQueue.main.async {
-                                                    if status != PRESET_OK {
-                                                        print("[PRESET] load FAILED status=\(status)")
-                                                        showLoadFailed(status)
-                                                    } else {
-                                                        print("[PRESET] load OK, activeSlot=\(vm.activePresetSlot)")
-                                                    }
-                                                    presetSwitchInFlight = false
-                                                    print("[PRESET] inFlight = false")
-                                                }
-                                            }
+                                            load()
                                         }
                                     }
                                 )
@@ -724,7 +573,10 @@ struct ContentView: View {
                                 isStartupSpecified: vm.presetStartupMode == 0,
                                 defaultSlot: vm.presetDefaultSlot,
                                 isDeviceConnected: vm.isDeviceConnected,
-                                onSave: { saveActivePreset(vm: vm) },
+                                undoTitle: vm.saving.presetUndo?.title,
+                                onSave: { PresetActions.save(vm) },
+                                onUndo: { PresetActions.undo(vm) },
+                                onOptions: { showPresetOptions = true },
                                 onRename: {
                                     presetRenameSlot = vm.activePresetSlot
                                     presetRenameText = vm.presetNames[vm.activePresetSlot]
@@ -737,7 +589,7 @@ struct ContentView: View {
                                         vm.setPresetStartup(mode: 0, defaultSlot: slot)
                                     }
                                 },
-                                onCopyTo: { destSlot in copyActivePreset(to: destSlot) },
+                                onCopyTo: { PresetActions.copy(vm, to: $0) },
                                 onClearActive: {
                                     showPresetClearConfirmation(vm: vm, slot: vm.activePresetSlot)
                                 },
@@ -1419,8 +1271,11 @@ private struct PresetContextMenuItems: View, Equatable {
     let isStartupSpecified: Bool          // presetStartupMode == 0
     let defaultSlot: Int
     let isDeviceConnected: Bool
+    let undoTitle: String?
 
     let onSave: () -> Void
+    let onUndo: () -> Void
+    let onOptions: () -> Void
     let onRename: () -> Void
     let onSetDefault: () -> Void
     let onCopyTo: (Int) -> Void
@@ -1435,11 +1290,16 @@ private struct PresetContextMenuItems: View, Equatable {
             && lhs.isStartupSpecified == rhs.isStartupSpecified
             && lhs.defaultSlot == rhs.defaultSlot
             && lhs.isDeviceConnected == rhs.isDeviceConnected
+            && lhs.undoTitle == rhs.undoTitle
     }
 
     var body: some View {
         Group {
             Button("Save", action: onSave)
+            if let undoTitle { Button(undoTitle, action: onUndo) }
+            Divider()
+            Button("Preset Options…", action: onOptions)
+                .disabled(!isDeviceConnected)
             Button("Rename…", action: onRename)
             Button("Set as Default", action: onSetDefault)
                 .disabled(isStartupSpecified && defaultSlot == activeSlot)

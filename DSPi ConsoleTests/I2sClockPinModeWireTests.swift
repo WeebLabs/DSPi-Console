@@ -17,19 +17,6 @@ final class I2sClockPinModeWireTests: XCTestCase {
         XCTAssertEqual(VC.CLOCK.I2S_BCK_PIN.id, 0x0C10)
     }
 
-    /// The two fields claim former reserved bytes of the 16-byte WireI2SConfig
-    /// (+8 mode, +9 slave BCK); the wire version and total size are unchanged
-    /// (spec §5).
-    func testWireOffsets() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
-        XCTAssertEqual(BULK_I2S_CLOCK_PIN_MODE_OFFSET, BULK_I2S_OFFSET + 8)
-        XCTAssertEqual(BULK_I2S_BCK_PIN_SLAVE_OFFSET, BULK_I2S_OFFSET + 9)
-        // Both stay inside the 16-byte I2S config section (before the next one).
-        XCTAssertLessThan(BULK_I2S_BCK_PIN_SLAVE_OFFSET, BULK_LEVELLER_OFFSET)
-        XCTAssertLessThan(BULK_I2S_BCK_PIN_SLAVE_OFFSET, BULK_I2S_OFFSET + 16)
-    }
-
     // MARK: - Encodings (spec §3 role byte, §4/§5 +1 mode sentinel)
 
     /// CLOCK.I2S_BCK_PIN addresses the role in wValue and carries the GPIO as

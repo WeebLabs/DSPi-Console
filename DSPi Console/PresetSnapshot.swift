@@ -108,6 +108,9 @@ struct PresetSnapshot: Equatable {
     /// Only to tell a default channel name from a chosen one.
     let outputSlotTypes: [UInt8]
     let inputSource: Int?  // nil when firmware doesn't support input switching
+    var recall: PresetRecall = .usual
+    /// The wiring, when it belongs to the preset.
+    var ownWiring: PinIOConfig?
 }
 
 // MARK: - Diff
@@ -479,8 +482,15 @@ extension PresetSnapshot {
             changes.append(.init(category: "Names", description: "'\(old.channelNames[i])' → '\(new.channelNames[i])'"))
         }
 
-        // Input source
-        if let oldSrc = old.inputSource, let newSrc = new.inputSource, oldSrc != newSrc {
+        if old.recall != new.recall {
+            changes.append(.init(category: "Options", description: "Preset options changed"))
+        }
+        if let before = old.ownWiring, let after = new.ownWiring, before != after {
+            changes.append(.init(category: "Wiring", description: "Inputs, outputs and pins of this preset changed"))
+        }
+
+        // The input, which only a preset that recalls it stores.
+        if new.recall.contains(.input), let oldSrc = old.inputSource, let newSrc = new.inputSource, oldSrc != newSrc {
             changes.append(.init(category: "Input", description: "Input source: \(sourceTitle(oldSrc)) → \(sourceTitle(newSrc))"))
         }
 
@@ -506,10 +516,10 @@ enum UnsavedChangesAction {
 }
 
 enum PresetAlerts {
-    static func showUnsavedChangesAlert(diff: PresetDiff) -> UnsavedChangesAction {
+    static func showUnsavedChangesAlert(_ changes: UnsavedChanges) -> UnsavedChangesAction {
         let alert = NSAlert()
         alert.messageText = "Unsaved Changes"
-        alert.informativeText = "The current preset has unsaved changes:\n\n\(diff.summary)\n\nSave before continuing?"
+        alert.informativeText = changes.text
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Discard")

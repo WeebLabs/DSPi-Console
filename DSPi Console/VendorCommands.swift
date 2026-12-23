@@ -63,9 +63,9 @@ enum VC {
         static let page: UInt8 = 0x02
         /// Save the live state to a slot and make it active. SET.
         static let PRESET_SAVE = VendorCommand(0x0210)
-        /// Load a slot; an empty slot loads factory defaults. SET.
+        /// Load a slot; an empty slot loads the defaults. SET.
         static let PRESET_LOAD = VendorCommand(0x0211)
-        /// Erase a slot. SET.
+        /// Empty a slot; PRESET_UNDO brings it back. SET.
         static let PRESET_DELETE = VendorCommand(0x0212)
         /// Slot name, NUL padded; a SET keeps at most 31 bytes. GET and SET.
         static let PRESET_NAME = VendorCommand(0x0213)
@@ -75,6 +75,10 @@ enum VC {
         static let DIRECTORY = VendorCommand(0x0215)
         /// Preset at power on: u8 mode (0 fixed slot, 1 last used), u8 slot for mode 0. GET and SET.
         static let STARTUP = VendorCommand(0x0216)
+        /// GET: what can be undone, u8 kind (0 nothing, 1 a save, 2 a delete), u8 slot. SET: undo it; VC_ERR_STATE when there is nothing. GET and SET.
+        static let PRESET_UNDO = VendorCommand(0x0217)
+        /// What the live preset stores besides the sound: 1 input, 2 listening volume, 4 master volume, 8 its own wiring. GET and SET.
+        static let PRESET_RECALL = VendorCommand(0x0218)
         /// When device settings are saved: u8 mode (0 after a delay, 1 when silent), u8 seconds 1 to 60. GET and SET.
         static let SAVE_POLICY = VendorCommand(0x0220)
         /// u16 flags, u8 last result, u8 seconds until the save (0xFF: silence), u32 saves, u32 pending records, 4 reserved. GET.
@@ -87,7 +91,9 @@ enum VC {
         static let TEMPORARY = VendorCommand(0x0224)
         /// Reset the live sound to its defaults; nothing is stored until PRESET_SAVE. SET.
         static let RESET_SOUND = VendorCommand(0x0230)
-        /// WireBulkParams V40; a SET must be the whole struct and applies the device sections only with header flag bit 0. GET and SET.
+        /// Erase and restart: u8 what (1 presets, 2 device settings, 4 wireless settings), u32 0x45524153 to confirm. SET.
+        static let ERASE = VendorCommand(0x0231)
+        /// WireBulkParams V41; a SET must be the whole struct and applies the device sections only with header flag bit 0. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
         /// WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order. GET and SET.
         static let ALL_PARAMS_CHUNK = VendorCommand(0x0241)
@@ -774,7 +780,7 @@ enum VC {
 extension VendorCommandRegistry {
     static let pages: [VendorPageInfo] = [
         VendorPageInfo(number: 0x01, name: "SYS", revision: 3),
-        VendorPageInfo(number: 0x02, name: "STORE", revision: 2),
+        VendorPageInfo(number: 0x02, name: "STORE", revision: 3),
         VendorPageInfo(number: 0x03, name: "INPUT", revision: 3),
         VendorPageInfo(number: 0x04, name: "OUTPUT", revision: 1),
         VendorPageInfo(number: 0x05, name: "ROUTE", revision: 2),
@@ -883,7 +889,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.STORE.PRESET_DELETE, pageName: "STORE", name: "PRESET_DELETE",
                           hasGet: false, hasSet: true, address: .preset,
                           getLength: .none, setMin: 0, setMax: 0,
-                          flags: [.deferred, .flash, .restart], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.PRESET_NAME, pageName: "STORE", name: "PRESET_NAME",
                           hasGet: true, hasSet: true, address: .preset,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
@@ -900,6 +906,14 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(2), setMin: 2, setMax: 2,
                           flags: [], build: nil),
+        VendorCommandInfo(command: VC.STORE.PRESET_UNDO, pageName: "STORE", name: "PRESET_UNDO",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(2), setMin: 0, setMax: 0,
+                          flags: [.deferred, .restart], build: nil),
+        VendorCommandInfo(command: VC.STORE.PRESET_RECALL, pageName: "STORE", name: "PRESET_RECALL",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.SAVE_POLICY, pageName: "STORE", name: "SAVE_POLICY",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(2), setMin: 2, setMax: 2,
@@ -924,9 +938,13 @@ extension VendorCommandRegistry {
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
                           flags: [.deferred, .restart], build: nil),
+        VendorCommandInfo(command: VC.STORE.ERASE, pageName: "STORE", name: "ERASE",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 5, setMax: 5,
+                          flags: [.usbOnly, .deferred, .flash, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS, pageName: "STORE", name: "ALL_PARAMS",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(6224), setMin: 0, setMax: 0,
+                          getLength: .fixed(5692), setMin: 0, setMax: 0,
                           flags: [.bulk, .deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS_CHUNK, pageName: "STORE", name: "ALL_PARAMS_CHUNK",
                           hasGet: true, hasSet: true, address: .offset,

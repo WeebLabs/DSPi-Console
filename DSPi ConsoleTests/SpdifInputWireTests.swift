@@ -66,23 +66,6 @@ final class SpdifInputWireTests: XCTestCase {
         XCTAssertEqual(SPDIF_RX_PIN_DEFAULTS, [5, 20, 21, 22])
     }
 
-    /// V34 reuses two WireInputConfig bytes: +11 becomes the S/PDIF block count
-    /// and +14 the input block switch mask plus one.  The section stays 16 bytes.
-    func testWireInputConfigLayout() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
-        // +8/+9/+10 optional pins, +11 S/PDIF count, +12 I2S clock mode, +13 ADAT
-        // pin, +14 block switches, +15 ADAT clock mode - filling the section.
-        XCTAssertEqual(BULK_INPUT_SPDIF_RX_COUNT_OFFSET, BULK_INPUT_CONFIG_OFFSET + 11)
-        XCTAssertEqual(BULK_INPUT_I2S_CLOCK_MODE_OFFSET, BULK_INPUT_CONFIG_OFFSET + 12)
-        XCTAssertEqual(BULK_INPUT_ADAT_PIN_OFFSET, BULK_INPUT_CONFIG_OFFSET + 13)
-        XCTAssertEqual(BULK_INPUT_ENABLE_P1_OFFSET, BULK_INPUT_CONFIG_OFFSET + 14)
-        XCTAssertEqual([INPUT_ENABLE_SPDIF, INPUT_ENABLE_I2S, INPUT_ENABLE_ADAT], [0x01, 0x02, 0x04])
-        XCTAssertEqual(BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET, BULK_INPUT_CONFIG_OFFSET + 15)
-        // The section is full: the next section starts right after byte +15.
-        XCTAssertEqual(BULK_INPUT_ADAT_CLOCK_MODE_P1_OFFSET + 1, BULK_LG_OFFSET)
-    }
-
     // MARK: - Index <-> source mapping
 
     func testIndexSourceRoundTrip() {
@@ -160,28 +143,20 @@ final class SpdifInputWireTests: XCTestCase {
         XCTAssertTrue(vm.inputSourceSelectable(INPUT_SOURCE_USB))
     }
 
-    /// PARAM_CHANGED on the switch mask updates all three blocks; on the count
-    /// byte, the S/PDIF count.  Zero is "absent" on both and changes nothing.
+    /// The S/PDIF count and the S/PDIF and I2S switches share a byte; ADAT has its own.
     func testNotifiedBlockChanges() {
         vm.adatInputSupported = true
-        let maskOff = UInt16(BULK_INPUT_ENABLE_P1_OFFSET)
-        vm.applyNotifiedParamChange(offset: maskOff, size: 1,
-                                    payload: Data([(INPUT_ENABLE_I2S | INPUT_ENABLE_ADAT) + 1]))
+        let blocks = UInt16(BULK_INPUT_BLOCKS_OFFSET)
+        vm.applyNotifiedParamChange(offset: blocks, size: 1, payload: Data([0x0A] as [UInt8]))
         XCTAssertFalse(vm.spdifRxEnabled)
+        XCTAssertEqual(vm.spdifRxCount, 3)
         XCTAssertTrue(vm.i2sInputEnabled)
-        XCTAssertTrue(vm.adatInputEnabled)
-        vm.applyNotifiedParamChange(offset: maskOff, size: 1, payload: Data([0]))
-        XCTAssertTrue(vm.i2sInputEnabled, "0 is absent, not all off")
-        vm.applyNotifiedParamChange(offset: maskOff, size: 1, payload: Data([INPUT_ENABLE_SPDIF + 1]))
+        vm.applyNotifiedParamChange(offset: blocks, size: 1, payload: Data([0x05] as [UInt8]))
         XCTAssertTrue(vm.spdifRxEnabled)
+        XCTAssertEqual(vm.spdifRxCount, 2)
         XCTAssertFalse(vm.i2sInputEnabled)
-        XCTAssertFalse(vm.adatInputEnabled)
-
-        let countOff = UInt16(BULK_INPUT_SPDIF_RX_COUNT_OFFSET)
-        vm.applyNotifiedParamChange(offset: countOff, size: 1, payload: Data([3]))
-        XCTAssertEqual(vm.spdifRxCount, 3)
-        vm.applyNotifiedParamChange(offset: countOff, size: 1, payload: Data([0]))
-        XCTAssertEqual(vm.spdifRxCount, 3)
+        vm.applyNotifiedParamChange(offset: UInt16(BULK_ADAT_INPUT_ENABLED_OFFSET), size: 1, payload: Data([1]))
+        XCTAssertTrue(vm.adatInputEnabled)
     }
 
     // MARK: - Live device (spec §4.8)

@@ -72,6 +72,27 @@ private enum DeviceSteps {
     }
 
     static func onMain<T>(_ body: () -> T) -> T { DispatchQueue.main.sync(execute: body) }
+
+    /// Sets what the active preset recalls and waits until the wiring has
+    /// followed.  Nil when done, or why not.
+    static func setRecall(_ vm: DSPViewModel, _ recall: PresetRecall) -> String? {
+        let transport = vm.transport
+        let status = transport.setAndWait(VC.STORE.PRESET_RECALL, data: Data([recall.rawValue]))
+        guard status == .ok else { return VendorRefusal(command: VC.STORE.PRESET_RECALL, value: 0, status: status).reason }
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            let state = transport.getData(VC.STORE.SAVE_STATE, length: DeviceSaveState.replyLength)
+                .flatMap(DeviceSaveState.init(reply:))
+            if let state, state.flags.contains(.presetWiring) == recall.contains(.wiring) {
+                // The pins themselves follow on the device's main loop.
+                Thread.sleep(forTimeInterval: 0.3)
+                vm.fetchAllParams()
+                return nil
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return "the device did not change the wiring"
+    }
 }
 
 // MARK: - Backup
@@ -150,11 +171,22 @@ enum DeviceBackupCapture {
                 backup.presets.append(DeviceStepsCapture.entry(vm: vm, slot: active))
             }
 
+            // The device's own wiring shows only while no preset replaces it.
+            var deviceIO: PresetDocument.IoBlock?
+            func noteDeviceIO() {
+                DeviceSteps.onMain {
+                    guard deviceIO == nil, !vm.presetRecall.contains(.wiring) else { return }
+                    deviceIO = PresetDocument.capture(from: vm).io.sharedWiring
+                }
+            }
+            noteDeviceIO()
+
             let others = slots.filter { $0 != active }
             var mute = DeviceRuntimeMute(prior: nil)
-            if !others.isEmpty { mute = DeviceRuntimeMute.engage(transport) }
+            if !others.isEmpty || deviceIO == nil { mute = DeviceRuntimeMute.engage(transport) }
 
             var failure: String?
+            var reload = !others.isEmpty
             for (i, slot) in others.enumerated() {
                 report("Reading preset \(slot + 1)...", Double(i + 1) / Double(others.count + 1))
                 guard transport.generation == generation else { failure = "The device changed during the backup."; break }
@@ -171,17 +203,27 @@ enum DeviceBackupCapture {
                 vm.fetchAllParams()
                 guard transport.generation == generation else { failure = "The device changed during the backup."; break }
                 backup.presets.append(DeviceStepsCapture.entry(vm: vm, slot: slot))
+                noteDeviceIO()
             }
+            if deviceIO == nil, failure == nil {
+                // Every preset has its own.  The reload below undoes this.
+                reload = true
+                let recall = DeviceSteps.onMain { vm.presetRecall }
+                if let why = DeviceSteps.setRecall(vm, recall.subtracting(.wiring)) {
+                    failure = "The device's own wiring could not be read (\(why))."
+                }
+                noteDeviceIO()
+            }
+            if let deviceIO { backup.device.outputConfig?.io = deviceIO }
 
             // Put the original slot back, success or not.
-            if !others.isEmpty, transport.generation == generation {
+            if reload, transport.generation == generation {
                 report("Reloading the original preset...", 1)
                 _ = DeviceSteps.renewLock(transport, reason: reason)
                 if vm.loadPreset(slot: active) == PRESET_OK {
                     _ = DeviceSteps.waitForActive(transport, slot: active, timeout: 5)
                     Thread.sleep(forTimeInterval: 0.3)
                     vm.fetchAllParams()
-                    DispatchQueue.main.async { vm.updateSavedSnapshot() }
                 } else if failure == nil {
                     failure = "The original preset slot \(active + 1) could not be reloaded."
                 }
@@ -366,7 +408,7 @@ final class DeviceRestoreEngine {
     private var automationsWereArmed = false
     /// The preset and input an early stop goes back to.
     private var before = (slot: 0, input: INPUT_SOURCE_USB)
-    private var soundReplaced = false, soundReloaded = false
+    private var soundReplaced = false
     /// Source settings refused with VC_ERR_STATE (turning off the current
     /// input), tried again after the presets, which may change the input.
     private var wirelessRetry: [DeviceBackup.WirelessBlock.SourceSettings] = []
@@ -503,11 +545,12 @@ final class DeviceRestoreEngine {
             DispatchQueue.main.async { self.progress("Saving...", 1) }
             if report.aborted != nil {
                 if hold?.discard() != true { report.skip("The earlier device settings could not all be put back") }
-                soundReloaded = soundReplaced && reloadSound()
-                if !soundReplaced { putInputBack() }
+                if soundReplaced { reloadSound() } else { putInputBack() }
             } else if hold?.save() != true {
                 report.skip("The device settings are active but could not be stored. Use Save Now in Settings to try again")
             }
+            // Its own wiring gave way to the device's, and no restored preset took its place.
+            if report.aborted == nil, soundReplaced, backup.presets.isEmpty { reloadSound() }
         }
         hold = nil
         phase = ""
@@ -518,25 +561,20 @@ final class DeviceRestoreEngine {
         }
         transport.releaseDeviceLock()
         guard sameDevice else { return }
-        // The live sound is the last saved or reloaded preset, unless a stop
-        // left another one in its place: that stays marked as unsaved.
-        let soundIsStored = report.aborted == nil ? !backup.presets.isEmpty : soundReloaded
         DeviceSteps.onMain {
-            if soundIsStored { vm.updateSavedSnapshot() }
             SettingsHistory.shared.forget()
             AppState.shared.wirelessSwitches.refresh(discardingEdits: true)
         }
     }
 
-    /// After an early stop: the preset that was active, in place of a half-restored one.
-    private func reloadSound() -> Bool {
+    /// The preset that was active, in place of a half-restored one or without its wiring.
+    private func reloadSound() {
         guard vm.loadPreset(slot: before.slot) == PRESET_OK,
               DeviceSteps.waitForActive(transport, slot: before.slot, timeout: 5) else {
             report.skip("The preset that was active could not be loaded again")
-            return false
+            return
         }
         putInputBack()
-        return true
     }
 
     private func putInputBack() {
@@ -647,7 +685,7 @@ final class DeviceRestoreEngine {
         for entry in entries { applySource(entry, list: list, final: final) }
         // The source picker (and a preset's Bluetooth source) follows this.
         vm.fetchWirelessInputConfig()
-        _ = DeviceSteps.onMain { () }
+        DeviceSteps.onMain {}
     }
 
     private func applyVbanName(_ name: String, list: WirelessSources) {
@@ -698,6 +736,16 @@ final class DeviceRestoreEngine {
     private func wiring(then next: @escaping () -> Void) {
         guard var doc = backup.wiring else { next(); return }
         doc.io.dacHwMute = nil
+        // The writes must not land in a preset that has its own.
+        let recall = DeviceSteps.onMain { vm.presetRecall }
+        if recall.contains(.wiring) {
+            soundReplaced = true
+            if let why = DeviceSteps.setRecall(vm, recall.subtracting(.wiring)) {
+                report.skip("Inputs and outputs (\(why))")
+                next()
+                return
+            }
+        }
         let options = PresetApplyOptions(audioProcessing: false, volumeLevels: false,
                                          hardwareIO: true, restoreMode: true)
         // An input cannot be switched off while it plays, and each preset chooses its own.
@@ -729,15 +777,28 @@ final class DeviceRestoreEngine {
 
     private func preset(_ slot: Int, then next: @escaping () -> Void) {
         guard let entry = backup.presets.first(where: { $0.slot == slot }) else { next(); return }
-        let doc = entry.document
+        var doc = entry.document
+        doc.io.dacHwMute = nil
         let label = "Preset \(presetLabel(slot))"
         let lost = backup.settingsLost(of: entry)
         if !lost.isEmpty {
             report.skip("\(label): its own \(ListFormatter.localizedString(byJoining: lost)) (now one setting for the whole device, taken from the startup preset)")
         }
         soundReplaced = true
+        var recall = backup.recall(of: entry)
+        let current = DeviceSteps.onMain { vm.presetRecall }
+        // Own wiring starts from the device's, not from the preset restored before this one.
+        let why = recall.contains(.wiring) && current.contains(.wiring)
+            ? DeviceSteps.setRecall(vm, current.subtracting(.wiring)) : nil
+        if let why = why ?? DeviceSteps.setRecall(vm, recall) {
+            report.skip("\(label): what it brings back besides its sound (\(why))")
+            recall.remove(.wiring)
+        }
+        if let db = recall.contains(.masterVolume) ? doc.global.masterVolumeDb : backup.masterVolumeDb {
+            DeviceSteps.onMain { vm.setMasterVolume(db) }
+        }
         let options = PresetApplyOptions(audioProcessing: true, volumeLevels: true,
-                                         hardwareIO: false, restoreMode: true)
+                                         hardwareIO: recall.contains(.wiring), onlyPresetWiring: true, restoreMode: true)
         DispatchQueue.main.async { [self] in
             PresetDocumentApply.apply(doc, to: vm, options: options, holdingLock: true) { [self] applied in
                 work.async { [self] in
@@ -749,25 +810,15 @@ final class DeviceRestoreEngine {
         }
     }
 
-    /// Runs on `work`.  PRESET_SAVE is deferred on the device, so wait for it
-    /// to finish before the next slot's writes start.
+    /// Runs on `work`, and returns when the device has stored the preset.
     private func savePreset(_ slot: Int, name: String, label: String) {
         DeviceSteps.waitForBands(vm)
         // Settle the other deferred writes the apply queued.
         Thread.sleep(forTimeInterval: 0.3)
         guard transport.generation == generation else { return }
-        let wasActive = transport.getData(VC.STORE.PRESET_ACTIVE, length: 1)?.first.map(Int.init) == slot
-        let status = transport.legacyAction(VC.STORE.PRESET_SAVE, value: UInt16(slot), family: .preset)?.first ?? 0xFF
+        let status = vm.savePresetUnlocked(slot: slot)
         guard status == PRESET_OK else {
             report.skip("\(label) could not be saved (\(presetFailureText(status)))")
-            return
-        }
-        if wasActive {
-            // Saving the already-active slot changes nothing readable, so give the
-            // deferred flash write time to run.
-            Thread.sleep(forTimeInterval: 1.0)
-        } else if !DeviceSteps.waitForActive(transport, slot: slot, timeout: 5) {
-            report.skip("\(label): the device did not confirm the save")
             return
         }
         vm.setPresetName(slot: slot, name: name)

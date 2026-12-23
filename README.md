@@ -63,8 +63,8 @@ This README is the user guide for Console. It explains every part of the app and
   - [Working with Preset Slots](#working-with-preset-slots)
   - [The Preset Menu](#the-preset-menu)
   - [Unsaved Changes](#unsaved-changes)
-  - [Commit, Revert and Factory Reset](#commit-revert-and-factory-reset)
-  - [Saving Master Volume and Output Configuration](#saving-master-volume-and-output-configuration)
+  - [What a Preset Brings Back](#what-a-preset-brings-back)
+  - [Undo, Revert, Reset and Erase](#undo-revert-reset-and-erase)
 - [Importing and Exporting](#importing-and-exporting)
   - [Filter Files](#filter-files)
   - [Device Configuration Files](#device-configuration-files)
@@ -89,7 +89,7 @@ This README is the user guide for Console. It explains every part of the app and
   - [Interrupt Monitor](#interrupt-monitor)
 - [Settings](#settings)
   - [Opening and Navigating Settings](#opening-and-navigating-settings)
-  - [The Settings Save Bar](#the-settings-save-bar)
+  - [How Settings Are Saved](#how-settings-are-saved)
   - [About](#about)
   - [Advanced](#advanced)
   - [Graphing](#graphing)
@@ -174,7 +174,7 @@ Console connects automatically when a DSPi is plugged in, and reconnects when it
 - The device name reads **DSPi** followed by the last eight characters of its serial number. If more than one DSPi is attached, the name becomes a menu, and choosing another device switches Console to it.
 - **Right-click the device name** to force Console to rescan USB and reconnect. This is useful if a device stops responding.
 
-When you switch between devices, Console first protects your work. If the Settings window holds changes you have not saved, it asks whether to **Discard and Switch** or **Cancel**. If the active preset has unsaved changes, it offers to save them first (see [Unsaved Changes](#unsaved-changes)).
+When you switch between devices, Console first protects your work. If the active preset has unsaved changes, it offers to save them first (see [Unsaved Changes](#unsaved-changes)).
 
 With several inputs over USB (RP2350 only), the number of input channels Console shows follows the format you choose for the DSPi in **Audio MIDI Setup**: 2, 4, 6 or 8 channels. S/PDIF input always shows 2 channels, I2S input shows its configured count, and ADAT shows 8. The RP2040 always has 2 inputs.
 
@@ -192,19 +192,18 @@ Running mismatched versions is not supported, because Console decides which feat
 
 ### How Changes Are Stored
 
-Everything you change in Console is sent to the device **immediately**, so you hear each change as you make it. However, most changes are only held in the device's working memory. They are lost when the board loses power, unless you save them to its flash memory.
+Everything you change in Console is sent to the device **immediately**, so you hear each change as you make it. There are two kinds of storage:
 
-There are three kinds of storage:
-
-| What | Where it is kept | How to save it |
+| What | Where it is kept | How it is saved |
 |---|---|---|
-| Audio settings: EQ, crossovers, gains, delays, routing, effects, channel names | The active **preset slot** (the device has 10) | Save the preset. See [Presets and Saving](#presets-and-saving). |
-| Board settings: startup preset, volume modes, DAC mute, control interfaces, control surfaces | The device's own settings area, separate from presets | The **Save** bar in the Settings window. See [The Settings Save Bar](#the-settings-save-bar). |
-| Hardware wiring (pins, output types, clocks, input configuration, output limiters) and master volume | Either in each preset, or stored once for the whole board, depending on a mode you choose | See [Saving Master Volume and Output Configuration](#saving-master-volume-and-output-configuration) and [Global Parameters](#global-parameters). |
+| The sound: EQ, crossovers, gains, delays, routing, effects, channel names | The active **preset** (the device has 10) | When you save the preset. See [Presets and Saving](#presets-and-saving). |
+| Device settings: pins, output types, inputs, clocks, output limiters, volumes, startup preset, control surfaces | The device's own settings area, separate from presets | By itself, a few seconds after a change. See [How Settings Are Saved](#how-settings-are-saved). |
 
-A trailing `*` on the preset name in the sidebar means the live state differs from what is stored in the active preset. Console warns you before any action that would throw those changes away.
+If your wiring has to change with the preset, a preset can keep its own. See [What a Preset Brings Back](#what-a-preset-brings-back).
 
-Console has no Undo. If you want a safety net before a large change, save the preset or export a [device configuration file](#device-configuration-files) first.
+A trailing `*` on the preset name in the sidebar means the sound differs from what is stored in the active preset. Console warns you before any action that would throw those changes away.
+
+Changes to the sound have no step-by-step undo. If you want a safety net before a large change, save the preset or export a [device configuration file](#device-configuration-files) first.
 
 ---
 
@@ -293,7 +292,7 @@ The heading above the volume slider is a menu. Use it to choose which volume the
 - **User Volume** is the listening volume, from -60 dB to 0 dB. It is the same control as the volume slider macOS shows for the DSPi. Moving the macOS volume moves this slider, but Console never changes your Mac's own system volume. The slider has more travel near the top, where fine control matters most.
 - **Master Volume** is a second, overall level for the whole device, from 0 dB down to -128 dB, which is shown as **-∞** (muted). The slider is red. It moves in 0.1 dB steps near the top, then in coarser steps further down.
 
-Right-click either slider to reset it to 0 dB. Whether master volume is stored with each preset or once for the board is set in [Global Parameters](#global-parameters).
+Right-click either slider to reset it to 0 dB. The device remembers both. A preset can also bring back its own volumes (see [What a Preset Brings Back](#what-a-preset-brings-back)).
 
 ### CPU Meters
 
@@ -373,7 +372,7 @@ The gauge icon under the mute button shows the limiter's state:
 | **Copy to all outputs** | Copies this output's threshold, release and on/off state to every output. It does not copy link groups. |
 | **All outputs** menu | **Link all stereo pairs** puts outputs 1 and 2 in group 1, outputs 3 and 4 in group 2, and so on (PDM stays unlinked). **Unlink all outputs** clears every group. **Switch every limiter off** does what it says. |
 
-Limiter settings are part of the hardware configuration. They are stored with the preset or once for the board, depending on the mode in [Global Parameters](#global-parameters).
+Limiters protect your speakers, so they are a device setting and stay the same when you change presets. The device stores a change by itself the next time the audio stops.
 
 ### The Band List
 
@@ -817,25 +816,23 @@ Arrow-key changes go to the device immediately and are saved a moment after the 
 
 The DSPi stores up to ten **presets**. A preset is a complete set of audio settings: every filter, crossover, gain, delay, mute, the routing, the effects, and the channel names. One preset is active at a time. When the board powers on, it loads its startup preset (chosen in [Global Parameters](#global-parameters)).
 
-Changes you make in Console take effect immediately but are not stored until you save them. The table below summarises where each kind of setting goes.
+Changes take effect immediately. The table below summarises how each kind of setting is stored.
 
 | Setting | Stored in | Saved by |
 |---|---|---|
-| Filters, crossovers, preamps, output gain, delay and mute, routing, all effects, channel names, input source, LG Sound Sync | The active preset | Preset **Save** or **Tools > Commit Parameters...** |
-| Master volume | The preset **or** the board, depending on the Master Volume mode | Preset save, or **File > Save Master Volume** |
-| Hardware configuration: pins, output types, clocks, input configuration, ADAT, output limiters | The preset **or** the board, depending on the Hardware Configuration mode | Preset save, or the Settings **Save** bar, or **File > Save Output Configuration** |
-| Startup preset, volume and hardware modes, DAC mute | The board | Settings **Save** bar |
-| Control interfaces | The board | **Apply** on each interface |
-| Control surfaces, automations, aux outputs | The board | Settings **Save** bar |
+| Filters, crossovers, preamps, output gain, delay and mute, routing, all effects, channel names and links | The active preset | **Save Preset** |
+| Input source and listening volume | The active preset, unless you turn that off in [Preset Options](#what-a-preset-brings-back). The device also remembers the last ones used. | **Save Preset** |
+| Master volume | The device, or a preset that has it turned on | Automatic, or **Save Preset** |
+| Pins, output types, clocks and input configuration | The device, or a preset with its own wiring | Automatic, or **Save Preset** |
+| Output limiters, startup preset, output latency, DAC mute, LG Sound Sync | The device | Automatic |
+| Control interfaces, control surfaces, automations, aux outputs | The device | Automatic, once you click **Apply** |
 | Graph, spectrum and display preferences | Your Mac | Automatic |
-
-Board-level settings survive a change of preset.
 
 ### Working with Preset Slots
 
 To switch presets, choose a slot from the **Preset** menu in the sidebar. If the current preset has unsaved changes, Console asks what to do with them first (see [Unsaved Changes](#unsaved-changes)).
 
-To save your current settings into the active slot, right-click the Preset row and choose **Save**. A slot saved without a name is called **Preset N**.
+To save your current settings into the active slot, choose **Tools > Save Preset**, or right-click the Preset row and choose **Save**. A slot saved without a name is called **Preset N**.
 
 Console also notices when a preset is loaded some other way, for example from a physical control, and updates itself to match.
 
@@ -845,16 +842,18 @@ Right-click the **Preset** row in the sidebar for these commands:
 
 | Command | What it does |
 |---|---|
-| **Save** | Saves the current settings into the active slot. It does not ask for confirmation. |
+| **Save** | Saves the current settings into the active slot. It asks first only when an automation changed the sound. |
+| **Undo Save** or **Undo Clear** | Puts back what the last save or clear replaced. It appears while the device still has that version. |
+| **Preset Options...** | Chooses what the preset brings back besides its sound. The **...** button beside the row opens the same options. |
 | **Rename...** | Opens a dialog to name the preset (up to 31 characters). Press Return to rename or Escape to cancel. |
 | **Set as Default** | Makes this slot the one the board loads at power-on. It is unavailable if the slot already is the default. |
-| **Copy to...** | Copies the current settings into another slot. The current slot stays active. If there are unsaved changes, Console asks about them first. The destination keeps its name, or becomes **Preset N**. |
-| **Clear "N: name"...** | Erases the active slot back to factory defaults, after a confirmation. This cannot be undone. |
-| **Clear All Slots...** | Erases every slot and name, after a confirmation. This cannot be undone. |
+| **Copy to...** | Copies the current settings into another slot. The current slot stays active. If there are unsaved changes, Console asks about them first. The destination keeps its name, or becomes **Preset N**. If it already holds a preset, Console asks before replacing it. |
+| **Clear "N: name"...** | Empties the active slot and goes back to the default sound, after a confirmation. |
+| **Clear All Slots...** | Empties every slot and name, after a confirmation. Only the last one can be brought back with Undo. |
 
 ### Unsaved Changes
 
-When the live settings differ from the active preset, a `*` appears after the preset's name. Before any action that would lose those changes, Console shows the **Unsaved Changes** dialog.
+When the sound differs from the active preset, a `*` appears after the preset's name. Before any action that would lose those changes, Console shows the **Unsaved Changes** dialog.
 
 ![Unsaved Changes dialog](Images/unsaved-changes.png)
 
@@ -866,22 +865,29 @@ The dialog lists what has changed (up to 15 items, then a count of the rest), fo
 
 The dialog appears when you switch presets, use **Copy to...**, switch to another DSPi, or quit Console (including closing the main window). If a save fails, Console tells you and stops the action. When quitting, it asks whether to quit anyway.
 
-Hardware settings count as preset changes only when the Hardware Configuration mode is **With Preset**. Master volume counts only when the Master Volume mode is **With Preset**. Both modes are set in [Global Parameters](#global-parameters).
+Device settings are not part of this list, because the device stores them by itself. Pins, output types and inputs count only for a preset with its own wiring. If an automation changed the sound, the dialog says so, because saving would keep that change too.
 
-### Commit, Revert and Factory Reset
+### What a Preset Brings Back
 
-The **Tools** menu has three preset commands:
+A preset always brings back its sound. **Preset Options...** chooses what else it brings back. Whatever is off stays as it is when you load the preset.
 
-- **Commit Parameters...** saves the live settings into the active preset slot, after asking you to confirm.
-- **Revert to Saved...** reloads the active preset from the board's memory and throws away unsaved changes, after asking you to confirm. If the slot has never been saved, the board keeps its factory defaults.
-- **Factory Reset...** resets the live settings to factory defaults: flat EQ, 0 dB gains and default routing. It **does not** erase your saved presets. To keep the reset state, commit it afterwards. The reset state becomes the new starting point for change tracking, so no `*` appears until you change something.
+- **Input** (on by default): the input that was selected when you saved.
+- **Listening volume** (on by default).
+- **Master volume** (off by default).
+- **Wiring** (off by default): pins, output types, clocks and the setup of the inputs. The preset starts with a copy of the wiring in use now. From then on, changes to those settings belong to this preset. Turning it off goes back to the device's wiring at once.
 
-### Saving Master Volume and Output Configuration
+The options are stored when you save the preset. While a preset with its own wiring is active, the foot of the Settings window says so.
 
-Two items in the **File** menu save settings that can live outside presets:
+> Leave **Wiring** off unless your hardware really changes with the preset. With it off, loading a preset can never move a pin.
 
-- **Save Master Volume** stores the current master volume on the board, so it is applied at the next power-on. This matters when the Master Volume mode is **Independent**. In **With Preset** mode, master volume is saved with the preset instead.
-- **Save Output Configuration** stores the current hardware configuration on the board: pins, output types, I2S clocks, S/PDIF input pins and output limiters. It is applied at the next power-on. This matters when the Hardware Configuration mode is **Independent**. You can also save these from the [Settings Save Bar](#the-settings-save-bar).
+### Undo, Revert, Reset and Erase
+
+The **Tools** menu has these commands:
+
+- **Undo Save of Preset N...** or **Undo Clear of Preset N...** puts back what the last save or clear replaced. The device keeps one earlier version, even through a restart.
+- **Revert to Saved...** loads the active preset again and throws away unsaved changes, after asking you to confirm.
+- **Reset Sound...** sets the sound to its defaults: flat EQ, 0 dB gains and default routing. Your saved presets and device settings stay as they are. Save the preset to keep the result.
+- **Erase Device...** sets the parts you tick back to their defaults, and then the device restarts. You can choose presets, device settings and, on a board with a radio, wireless settings. This cannot be undone, so choose **File > Back Up Device...** first if you may want something back.
 
 ---
 
@@ -939,7 +945,7 @@ A device configuration file (`.dspipreset`) captures **everything** about the de
 
 ![Import Device Configuration dialog](Images/import-configuration-dialog.png)
 
-Imported settings are live but **not** saved. Save them to a preset slot to keep them.
+Imported sound settings are live but **not** saved. Save the preset to keep them. The device stores imported hardware settings by itself.
 
 ---
 
@@ -1363,23 +1369,19 @@ The sidebar groups the pages:
 
 A page appears only when the connected device supports it. The **Back** and **Forward** arrows in the title bar move through the pages you have visited, like a web browser. Settings reopens on the last page you used.
 
-### The Settings Save Bar
+### How Settings Are Saved
 
-When Settings holds changes that are not yet stored on the device, a bar appears at the bottom of the window. It reads **Unsaved changes**, with the note "Saving writes these settings to the device's flash".
+Settings has no Save button. Every change works at once, and the device then stores it by itself. The foot of the window shows where that stands, such as **All changes saved** or a change that is still waiting.
 
-- **Save** (or Return) writes the pending changes to the device's flash memory.
-- **Revert** discards them and puts the device back as it was.
+- **Save Now** stores waiting changes at once.
+- **Undo** puts back the last change you made on a settings page.
+- If the device could not store a change, the line says so and the button reads **Try Again**.
 
-The bar stays in place as you move between pages, and it survives closing and reopening the window. If you switch to a different DSPi, pending changes are discarded after a warning.
+Storing mutes the audio for a moment. Volume and limiter changes therefore always wait until the audio stops, so adjusting them never interrupts your music. You choose when the other changes are stored under **Saving** in [Global Parameters](#global-parameters).
 
-Different pages use the bar in different ways:
+A knob, a remote or an automation can change a device setting for a while. Such a change lasts until the device restarts. A line at the foot of the window offers **Keep**, which stores it, and **Discard**, which goes back to the stored setting.
 
-- **[Global Parameters](#global-parameters)**: edits are held as a draft and are not sent to the device until you click **Save**.
-- **[Inputs](#inputs), [Outputs](#outputs), [I2S Configuration](#i2s-configuration)** and the [output limiters](#output-limiter): changes apply to the device immediately so you can test them.
-  - In **Independent** hardware mode, **Save** stores them on the board, and **Revert** restores the wiring you started from.
-  - In **With Preset** hardware mode, the bar doesn't appear for these pages. Save the preset instead.
-- **[Control Surfaces](#control-surfaces)** and its related pages: controls you **Apply** are live immediately. **Save** keeps them across a restart.
-- **[Control Interfaces](#control-interfaces)** has its own **Apply** buttons and doesn't use the bar.
+The device also watches the first moments after a new pin or control setting. If it stops working right after one, it restarts with the earlier setting and Console tells you.
 
 ### About
 
@@ -1450,7 +1452,7 @@ Only pins that are actually in use are shown. For example, a disabled optional i
 **S/PDIF Input**
 - **Instances** (on firmware with multiple S/PDIF inputs) chooses how many selectable S/PDIF inputs share the one receiver: up to 3 or 4. Input 1 is always on. Before reducing the count, switch the input source away from any input that would be removed.
 - One pin row per input (**S/PDIF 1**, **S/PDIF 2** and so on, or **SPDIF RX** on older firmware) chooses the GPIO connected to your optical (TOSLINK) receiver module or comparator. The defaults are GPIO 5, 20, 21 and 22.
-- **LG Sound Sync** decodes the volume and mute signals an LG TV sends over optical, and applies them as the volume. Your TV remote then controls the volume. This setting is stored with each preset.
+- **LG Sound Sync** decodes the volume and mute signals an LG TV sends over optical, and applies them as the volume. Your TV remote then controls the volume. This is a device setting, so it stays when you change presets.
 
 **I2S Input** (on firmware that supports it)
 - **Clock Mode**: **Master** means the DSPi generates the clocks and the source must follow. **Slave** means an external device drives the clocks and the DSPi detects the rate automatically.
@@ -1503,13 +1505,18 @@ Only pins that are actually in use are shown. For example, a disabled optional i
 
 ### Global Parameters
 
-**System > Global Parameters** holds board-wide settings that don't belong to any preset. Edits here are a draft until you click **Save** in the [save bar](#the-settings-save-bar).
+**System > Global Parameters** holds device settings that don't belong to any preset. They work at once and the device stores them by itself.
 
 ![Global Parameters](Images/settings-global.png)
 
-**Startup Preset** chooses which preset the board loads at power-on.
-- **Specified Default** always loads the preset chosen in **Default Preset**.
-- **Last Used** loads whichever preset was active last.
+**Power On** chooses what the device starts with.
+- **Preset**: **Always the Same** loads the preset chosen in **Startup Preset**. **Last Used** loads whichever preset was active last.
+- **Master Volume**: **Last Used**, or **Always the Same** with the volume you enter.
+- The input and the listening volume are always the last ones used.
+
+**Saving** chooses when the device stores a changed setting.
+- **After a Delay** waits the number of seconds you set, 3 by default.
+- **When the Audio Stops** waits for silence, so storing never interrupts the audio.
 
 **External Mute Control** can briefly mute an external DAC or amplifier during events that could cause a pop, such as sample-rate changes. It appears with firmware that supports it.
 > **Adjust only with audio stopped.** Changing these settings during playback can send a loud pop to your speakers.
@@ -1518,19 +1525,11 @@ Only pins that are actually in use are shown. For example, a disabled optional i
 - **Mute Pin**: the GPIO wired to the mute input.
 - **Hold Time** (5 to 100 ms): how long the mute is held before the clock stops.
 - **Release Time** (0 to 100 ms): how long to wait after unmuting before audio resumes.
-- **Test > Start** pulses the mute line for one second so you can check the wiring. Save your changes first.
-
-**Master Volume** mode:
-- **Independent**: master volume is stored once on the board and applied at power-on. Loading a preset never changes it. Save it with **File > Save Master Volume**.
-- **With Preset**: master volume is part of each preset.
-
-**Hardware Configuration** mode:
-- **Independent**: pins, output types, clocks, input configuration, ADAT and output limiters are stored once for the board. Loading a preset never changes your wiring. Choose this when your hardware is fixed.
-- **With Preset**: the hardware configuration is part of each preset and changes when you load one.
+- **Test > Start** pulses the mute line for one second so you can check the wiring.
 
 ### Control Interfaces
 
-**Control > Control Interfaces** lets another device, such as a microcontroller, home-automation controller or custom front panel, control the DSPi over a serial link. It appears with firmware that supports it. Both interfaces are off by default. They can only be configured from Console over USB. Their settings survive a factory reset.
+**Control > Control Interfaces** lets another device, such as a microcontroller, home-automation controller or custom front panel, control the DSPi over a serial link. It appears with firmware that supports it. Both interfaces are off by default. They can only be configured from Console over USB. Their settings stay when you reset the sound.
 
 ![Control Interfaces](Images/settings-control-interfaces.png)
 
@@ -1562,7 +1561,7 @@ Control Surfaces live in the **Control** group of the [Settings](#settings) wind
 - **[Automations](#automations)** holds sequences of changes, started by one press or by a trigger.
 - **[Auxiliary Outputs](#auxiliary-outputs)** holds pins that switch or dim external equipment.
 
-The pages appear when the connected firmware supports them. The lists of functions, actions and limits come from the device itself, so what you see always matches your firmware. The wiring is a board setting: it is stored on the device, survives preset changes and survives a factory reset.
+The pages appear when the connected firmware supports them. The lists of functions, actions and limits come from the device itself, so what you see always matches your firmware. Controls are a device setting: they stay when you change presets or reset the sound.
 
 ![Control Surfaces page](Images/control-surfaces.png)
 
@@ -1572,7 +1571,7 @@ Each control is a **card**. Changes go through three stages:
 
 1. **Edit.** Changing anything in a card only edits a draft, and the card's status reads **Pending** (orange).
 2. **Apply.** The card's **Apply** button sends the draft to the device, where it starts working immediately. The status turns **Active** (green). **Revert** on the card discards a draft you haven't applied. If the device rejects the change, the card keeps your draft and shows the reason (see [Control Surface Messages](#control-surface-messages)).
-3. **Save.** Applied controls work straight away but are lost at power-off until you click **Save** in the [save bar](#the-settings-save-bar). The bar's **Revert** restores the last saved set.
+3. The device stores applied controls by itself. **Undo** at the foot of the window puts back the last change (see [How Settings Are Saved](#how-settings-are-saved)).
 
 Some changes skip the Apply stage:
 - **Adding** a control applies it at once with sensible defaults, so it works as soon as you add it.
@@ -1721,7 +1720,7 @@ You can control the DSPi with almost any infrared remote. You teach it each butt
 3. Click **Learn Button**. Point the remote at the receiver and press the button you want to use. The device listens for 10 seconds.
 4. When it hears a code, the card shows it (for example `NEC 0x20DF10EF`) with the message "Learned a NEC code. Apply to keep it." If nothing arrives, you are told to try again. **Cancel** stops listening.
 5. Choose what the remote button does (**Controls**, target, **On Press** and values), just as for a push button.
-6. Click **Apply** on the receiver card, then **Save** in the save bar.
+6. Click **Apply** on the receiver card.
 
 **Re-learn** replaces a button's code. The counter (for example **3/16**) shows how many remote buttons are in use. Supported remote protocols are NEC, RC5 and RC6. Other remotes are recognised by the timing of their signal and shown as **Generic**.
 
@@ -1781,7 +1780,7 @@ An automation runs a short sequence of changes. It can start from a single press
    - the channels and band if needed, and the **Value** or **Step Size**
    - **Wait Before**: a pause after the previous action, up to 655 seconds.
    Use the arrows to reorder actions and the minus button to remove one.
-5. Click **Apply**, then **Save** in the save bar.
+5. Click **Apply**.
 
 **Triggers** and **Conditions** need firmware 1.1.7 or later. On older firmware an automation has only its actions. Each section holds up to three entries, and an entry reads one function: a state, a selection, or a level that is at least or below a threshold.
 
@@ -1795,7 +1794,7 @@ A trigger starts the automation once, at the moment it becomes true. With more t
 | **Start by Itself** | Turn off to keep the triggers without acting on them. |
 | **Check for Manual Runs Too** | Applies the conditions to buttons, remote keys and **Run** as well. |
 
-**Automatic Runs**, at the top of the page, pauses every automation that starts by itself. It takes effect at once, and **Save** keeps it. You can also bind it to a switch or button, under **Tools**.
+**Automatic Runs**, at the top of the page, pauses every automation that starts by itself. It takes effect at once, and the device remembers it. You can also bind it to a switch or button, under **Tools**.
 
 **To start an automation by hand**, bind a push button or remote button to **Tools > Run Automation**, with the action **Set value** and **Set To** the automation's name. An LED bound to **Running Automation** lights while that automation runs. **Run** on the card runs the applied version immediately, for testing, and **Stop** halts it.
 
@@ -1940,8 +1939,8 @@ Each paired client has a role, which you can change at any time from the menu ne
 | Role | What the client can do |
 |---|---|
 | **Viewer** | Watch levels, meters and settings, but change nothing. |
-| **Control** | Change the sound live: EQ, volume, routing, delays and effects. A Control client cannot save presets to the device, change pins or wiring, edit control surfaces or factory reset it. A new Console client pairs as Control. |
-| **Admin** | Everything, including saving presets, pins and wiring, control surfaces and factory reset, and managing the hub: renaming it, and changing or removing its paired clients. |
+| **Control** | Change the sound live: EQ, volume, routing, delays and effects. A Control client cannot save presets to the device, change pins or wiring, edit control surfaces, reset its sound or erase it. A new Console client pairs as Control. |
+| **Admin** | Everything, including saving presets, pins and wiring, control surfaces, reset and erase, and managing the hub: renaming it, and changing or removing its paired clients. |
 
 To save presets or change wiring from another Mac, set that client's role to **Admin** on the hub.
 
@@ -1989,7 +1988,7 @@ An ESP32 bridge turns a common ESP32 development board into a DSPi Link hub. It 
 | **Baud Rate** | 1000000 |
 | **Push Notifications** | On |
 
-The DSPi keeps these settings, even through a factory reset, so this is a one-time step.
+The DSPi keeps these settings, even when you reset the sound, so this is a one-time step.
 
 **2. Wire the bridge to the DSPi.** Connect three wires, keeping them under 30 cm. TX on one board always goes to RX on the other.
 
