@@ -126,6 +126,22 @@ final class SaveCoordinationTests: XCTestCase {
         XCTAssertNil(DeviceSaveState(notification: Data([0x02, 0x17, 0, 9, 0x0A, 0x01, 0xFF, 4])))
     }
 
+    func testCountdownFollowsTheDevice() {
+        let device = SavingFakeTransport(flags: [.devicePending])
+        device.savesAt = Date().addingTimeInterval(3)
+        let saving = DeviceSaving(transport: device)
+        let done = expectation(description: "saved")
+        var seen: [SaveStatus] = []
+        let watch = saving.$state.compactMap { $0.map(SaveStatus.init) }.removeDuplicates().sink {
+            seen.append($0)
+            if $0 == .saved { done.fulfill() }
+        }
+        saving.apply(DeviceSaveState(flags: [.devicePending], seconds: 3))
+        wait(for: [done], timeout: 6)
+        watch.cancel()
+        XCTAssertEqual(seen, [.saving(seconds: 3), .saving(seconds: 2), .saving(seconds: 1), .saved])
+    }
+
     func testStatusShowsTheMostImportantThingFirst() {
         XCTAssertEqual(status([]), .saved)
         XCTAssertEqual(status([.soundChanged, .temporary]), .saved, "neither is a waiting device setting")

@@ -86,6 +86,8 @@ final class SavingSnapshotTests: XCTestCase {
 /// Answers only the reads `DeviceSaving` makes.
 final class SavingFakeTransport: DeviceTransport {
     private let flags: DeviceSaveState.Flags, seconds: UInt8, temporary: Data
+    /// A device that counts down and then has saved.
+    var savesAt: Date?
     init(flags: DeviceSaveState.Flags, seconds: UInt8 = 0, temporary: Data = Data(count: 4)) {
         self.flags = flags; self.seconds = seconds; self.temporary = temporary
     }
@@ -93,6 +95,10 @@ final class SavingFakeTransport: DeviceTransport {
     func getControlResult(request: UInt8, value: UInt16, index: UInt16, length: UInt16) -> Result<Data, LinkStatus> {
         switch VendorCommand((index & 0xFF00) | UInt16(request)) {
         case VC.STORE.SAVE_STATE:
+            if let savesAt {
+                let left = max(0, savesAt.timeIntervalSinceNow)
+                return .success(Data([left > 0 ? UInt8(flags.rawValue & 0xFF) : 0, 0, 0, UInt8(left.rounded(.up))]) + Data(count: 12))
+            }
             return .success(Data([UInt8(flags.rawValue & 0xFF), UInt8(flags.rawValue >> 8), 0, seconds]) + Data(count: 12))
         case VC.STORE.SAVE_POLICY:     return .success(Data([0, 3]))
         case VC.STORE.TEMPORARY:       return .success(temporary)
