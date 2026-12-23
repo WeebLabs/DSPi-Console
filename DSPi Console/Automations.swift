@@ -189,7 +189,7 @@ extension DSPViewModel {
         return st
     }
 
-    /// Apply one trigger (live-only preview; all zero clears it).  Blocks; call off-main.
+    /// Apply one trigger (all zero clears it).  Blocks; call off-main.
     @discardableResult
     func setCsAutoTrigger(_ index: Int, trigger: CsAutoTrigger) -> UInt8 {
         let result = setCsDeferred(VC.CS.AUTO_TRIGGER, value: UInt16(index), data: trigger.toData(),
@@ -239,14 +239,17 @@ extension DSPViewModel {
     /// they were not saved with, so a refused half leaves an automation with none.
     func restoreCsAutomations(macros: [CsMacro], triggers: [CsAutoTrigger],
                               over oldMacros: [CsMacro], _ oldTriggers: [CsAutoTrigger],
+                              isCurrent: () -> Bool = { true },
                               check: (UInt8, String) -> Void, skip: (String) -> Void) {
         var refused: Set<Int> = []
         for (i, m) in macros.enumerated() where i >= oldMacros.count || oldMacros[i] != m {
+            guard isCurrent() else { return }
             let status = setCsMacro(i, macro: m)
             check(status, "Automation \(i + 1)")
             if status != PIN_CONFIG_SUCCESS { refused.insert(i) }
         }
         for (i, t) in triggers.enumerated() {
+            guard isCurrent() else { return }
             let name = "Triggers and conditions of automation \(i + 1)"
             if refused.contains(i) {
                 if t.isConfigured { skip("\(name) (its actions were refused)") }
@@ -254,13 +257,13 @@ extension DSPViewModel {
             } else if i >= oldTriggers.count || oldTriggers[i] != t {
                 let status = setCsAutoTrigger(i, trigger: t)
                 check(status, name)
-                if status != PIN_CONFIG_SUCCESS { setCsAutoTrigger(i, trigger: CsAutoTrigger()) }
+                if status != PIN_CONFIG_SUCCESS, isCurrent() { setCsAutoTrigger(i, trigger: CsAutoTrigger()) }
             }
         }
     }
 
-    /// Set the arm switch with CS_AUTO_ARM_OFF or CS_AUTO_ARM_RESET.  Immediate,
-    /// and part of the config Save stores.  Blocks; call off-main.
+    /// Set the arm switch with CS_AUTO_ARM_OFF or CS_AUTO_ARM_RESET.  Immediate.
+    /// Blocks; call off-main.
     @discardableResult
     func setCsAutoArm(_ mode: UInt8) -> Bool {
         let ok = transport.setAndWait(VC.CS.AUTO_ARM, data: Data([mode])) == .ok

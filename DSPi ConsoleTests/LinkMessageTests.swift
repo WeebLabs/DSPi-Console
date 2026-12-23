@@ -253,7 +253,7 @@ final class LinkMessageTests: XCTestCase {
         XCTAssertEqual(body.session, 12)
         XCTAssertEqual(body.role, .control)
         XCTAssertNil(body.token)
-        // Spec 1.3 example: SYS.ENTER_BOOTLOADER and STORE.FACTORY_RESET, SETs.
+        // Spec 1.3 example: SYS.ENTER_BOOTLOADER and STORE.RESET_SOUND, SETs.
         let denied = body.policy?.deniedCommands ?? []
         XCTAssertEqual(denied.count, 2)
         XCTAssertEqual(denied.first?.id, VC.SYS.ENTER_BOOTLOADER.id)

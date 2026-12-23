@@ -224,31 +224,24 @@ final class LinkLockUsageTests: XCTestCase {
         func get() -> Int { lock.lock(); defer { lock.unlock() }; return value }
     }
 
-    // MARK: Output configuration and flash saves
+    // MARK: Save hold
 
-    func testSaveOutputConfigHoldsTheLock() {
+    /// The device answers each hold with "nothing pending", as after a save.
+    func testSaveHoldTakesSavesAndReportsStored() {
         let rig = makeRig()
-        let rec = instrument(rig, code: VC.STORE.OUTPUT_CONFIG_SAVE) { self.ok($0) }
-        XCTAssertTrue(offMain { rig.vm.saveOutputConfig() })
-        XCTAssertEqual(rec.seenHolders, [LinkHub.localSessionID])
-        XCTAssertEqual(rec.seenProbes, [.locked])
-        XCTAssertNil(holder(rig))
+        rig.device.responsePayload = Data(count: Int(DeviceSaveState.replyLength))
+        let stored = offMain { () -> Bool in
+            guard let hold = try? DeviceSaveHold(rig.transport) else { return false }
+            return hold.save()
+        }
+        XCTAssertTrue(stored)
+        XCTAssertEqual(executed(rig, VC.STORE.SAVE_HOLD), 2)
     }
 
-    func testSaveOutputConfigReleasesOnDeviceError() {
+    func testSaveHoldRefusedByTheDeviceIsNoHold() {
         let rig = makeRig()
-        _ = instrument(rig, code: VC.STORE.OUTPUT_CONFIG_SAVE) { LinkCmdResponse(tag: $0.tag, status: .error) }
-        let result = offMain { rig.vm.saveOutputConfigResult() }
-        guard case .failure(.error) = result else { return XCTFail("expected .error, got \(result)") }
-        XCTAssertNil(holder(rig))
-    }
-
-    func testSaveOutputConfigReportsLockedAndSendsNothing() {
-        let rig = makeRig()
-        XCTAssertTrue(rig.hub.acquireLock(session: rig.remote.id, timeout: 5))
-        let result = offMain { rig.vm.saveOutputConfigResult() }
-        guard case .failure(.locked) = result else { return XCTFail("expected .locked, got \(result)") }
-        XCTAssertEqual(executed(rig, VC.STORE.OUTPUT_CONFIG_SAVE), 0)
+        _ = instrument(rig, code: VC.STORE.SAVE_HOLD) { LinkCmdResponse(tag: $0.tag, status: .error) }
+        XCTAssertNil(offMain { try? DeviceSaveHold(rig.transport) })
     }
 
     // MARK: IR learn

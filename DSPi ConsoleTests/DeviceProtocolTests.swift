@@ -115,8 +115,8 @@ final class DeviceProtocolTests: XCTestCase {
     }
 
     func testPagedRequestsReachOnlyAPagedBoard() {
-        // ROUTE.MASTER_VOLUME_SAVED is 0x0553; on 1.1.6 that number is FACTORY_RESET.
-        let cmd = VC.ROUTE.MASTER_VOLUME_SAVED
+        // ROUTE.STARTUP_VOLUME is 0x0551; on 1.1.6 that number is SAVE_PARAMS.
+        let cmd = VC.ROUTE.STARTUP_VOLUME
         for state in [DeviceProtocolState.unknown, legacy, .unsupported(major: 2)] {
             XCTAssertFalse(ProtocolGate.admits(request: cmd.number, index: cmd.usbIndex, isGet: true, state: state), "\(state)")
             XCTAssertFalse(ProtocolGate.admits(request: 0x30, index: VC.SYS.ENTER_BOOTLOADER.usbIndex, isGet: false, state: state))

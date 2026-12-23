@@ -1153,15 +1153,13 @@ struct ChannelSettingsView: View {
                 isConnected: vm.isDeviceConnected,
                 onToggle: {
                     let on = outputIndex < vm.limiter.outputs.count && vm.limiter.outputs[outputIndex].enabled
-                    // Part of the output configuration in independent mode.
-                    SettingsSaveCoordinator.shared.beginOutputEdit()
                     vm.setLimiterEnabled(output: outputIndex, !on)
                 },
                 onSettings: { showLimiterSettings = true })
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .popover(isPresented: $showLimiterSettings, arrowEdge: .bottom) {
-            OutputLimiterSettings(vm: vm, limiter: vm.limiter, output: outputIndex)
+            OutputLimiterSettings(vm: vm, limiter: vm.limiter, saving: vm.saving, output: outputIndex)
         }
         .onAppear { vm.limiter.watchers += 1 }
         .onDisappear { vm.limiter.watchers -= 1 }

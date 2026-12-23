@@ -7,7 +7,7 @@ import Foundation
 // is a store that cannot conflict; switching a function on, or moving one that
 // runs, is checked against every other active claim.  A sequence of plain SETs
 // in the old order (types, then pins, then enables) is refused part-way, so the
-// document apply, Settings Revert and Reset Pins all go through this routine:
+// document apply, Settings Undo and Reset Pins all go through this routine:
 //
 //   1. release   switch off what is off in the target or about to move
 //   2. store     write the pins of everything now off

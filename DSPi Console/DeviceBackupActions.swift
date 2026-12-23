@@ -24,44 +24,20 @@ extension FileMenuActions {
             return backupAlert("Still identifying the device. Try again in a moment.", style: .warning)
         }
 
-        // A backup is what flash holds.  Loading the other slots would throw
-        // away anything unsaved, and capturing it would put settings in the
-        // file that the device itself does not have.
-        var unsaved: [String] = []
-        if vm.hasUnsavedChanges { unsaved.append("the current preset") }
-        let coordinator = SettingsSaveCoordinator.shared
-        if coordinator.hasPendingChanges || coordinator.outputDirty { unsaved.append("device settings") }
-        if vm.csStatus.dirty || coordinator.csDirty { unsaved.append("control surfaces") }
-
+        // Loading the other slots would throw away an unsaved sound, and the file
+        // would hold temporary values as if they were chosen.
         let occupied = (0..<DeviceRestorePlanner.presetSlotCount).filter { vm.presetOccupied & UInt16(1 << $0) != 0 }
-        if !occupied.isEmpty, !occupied.contains(vm.activePresetSlot) {
-            unsaved.append("the current settings, which are not in a preset slot")
+        if vm.hasUnsavedChanges || (!occupied.isEmpty && !occupied.contains(vm.activePresetSlot)) {
+            return backupAlert("The current sound is not saved to a preset. Save or revert it first, then back up again.",
+                               style: .warning, title: "Back Up Device")
         }
-
-        // In independent mode the master volume is stored apart from the
-        // presets; compare it with the stored copy off the main thread.
-        let checkMaster = vm.presetMasterVolumeMode == MASTER_VOLUME_MODE_INDEPENDENT
-            && vm.transport.implements(VC.ROUTE.MASTER_VOLUME_SAVED, set: false) == true
-        let live = vm.masterVolumeDB
-        DispatchQueue.global(qos: .userInitiated).async {
-            var masterUnsaved = false
-            if checkMaster, let d = vm.transport.getData(VC.ROUTE.MASTER_VOLUME_SAVED, length: 4), d.count >= 4 {
-                let saved = d.withUnsafeBytes { $0.loadUnaligned(as: Float.self) }
-                masterUnsaved = abs(saved - live) > 0.05
-            }
-            DispatchQueue.main.async {
-                if masterUnsaved { unsaved.append("the master volume") }
-                guard unsaved.isEmpty else {
-                    return backupAlert("""
-                        There are unsaved changes to \(ListFormatter.localizedString(byJoining: unsaved)).
-
-                        A backup holds what is stored on the device. Save or revert those changes first, \
-                        then back up again.
-                        """, style: .warning, title: "Back Up Device")
-                }
-                chooseBackupFile(vm: vm)
-            }
+        guard vm.saving.temporary.isEmpty else {
+            return backupAlert("""
+                Some settings were changed by a control or an automation and last only until the device restarts. \
+                Choose Keep or Discard for them at the foot of the Settings window, then back up again.
+                """, style: .warning, title: "Back Up Device")
         }
+        chooseBackupFile(vm: vm)
     }
 
     private static func chooseBackupFile(vm: DSPViewModel) {

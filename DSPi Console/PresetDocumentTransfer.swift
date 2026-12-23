@@ -30,8 +30,6 @@ extension PresetDocument {
         doc.meta.wireFormatVersion = vm.firmwareWireFormatVersion
         doc.meta.inputChannelCount = vm.chOut1
         doc.meta.outputChannelCount = vm.numOutputChannels
-        doc.meta.masterVolumeMode = vm.presetMasterVolumeMode
-        doc.meta.outputConfigMode = vm.presetOutputConfigMode
 
         // Global
         doc.global.inputPreampsDb = vm.preampDB
@@ -255,13 +253,13 @@ struct PresetApplyOptions {
     /// names.  Always applied - it is what a configuration file is for.
     var audioProcessing = true
 
-    /// Master and listening volume.  Off by default: a document from another
+    /// Listening volume.  Off by default: a document from another
     /// system would otherwise change how loud the room gets on import.
     var volumeLevels = false
 
     /// GPIO pin assignments, clocking, ADAT, the S/PDIF & I2S input wiring,
-    /// the output limiters and the AC-3 / DTS decode settings.  Off by default - these describe a board, not a
-    /// listening setup.
+    /// the output limiters, the AC-3 / DTS decode settings and LG Sound Sync.
+    /// Off by default - these describe a board, not a listening setup.
     var hardwareIO = false
 
     /// Restoring a backup slot rather than importing a file.  An import
@@ -444,23 +442,32 @@ enum PresetDocumentApply {
         // a pin-checked start, so it comes after the pins it needs (see PinIOApply).
         let ioOwnsStarts = options.hardwareIO
         if options.audioProcessing {
-            steps += audioSteps(doc, vm: vm, byRef: byRef, report: report, ioOwnsStarts: ioOwnsStarts)
+            steps += audioSteps(doc, vm: vm, byRef: byRef, report: report, ioOwnsStarts: ioOwnsStarts,
+                                restoring: options.restoreMode)
         }
         if options.volumeLevels {
             steps.append(Step(blocking: false) {
-                applyVolumes(doc, vm: vm, report: report, quietIndependent: options.restoreMode)
+                vm.setUserVolume(doc.global.userVolumeDb)
             })
         }
         if options.hardwareIO {
+            // The device stores these by itself, so an import needs a way back.
+            if !options.restoreMode {
+                SettingsHistory.shared.willEditDevice()
+                SettingsHistory.shared.willEditWiring()
+            }
             steps.append(Step(blocking: true) { applyIO(doc, vm: vm, applySource: options.audioProcessing,
                                                                 report: report) })
             steps.append(Step(blocking: false) { applyLimiters(byRef, vm: vm, report: report) })
             steps.append(Step(blocking: false) { applyDecode(doc, vm: vm, report: report) })
+            // A backup keeps it apart from the wiring.
+            if !options.restoreMode {
+                steps.append(Step(blocking: false) { applyLgSoundSync(doc, vm: vm, report: report) })
+            }
         }
 
-        // The device ends up holding the document but nothing is written to
-        // flash, so the preset stays marked dirty - which is what the result
-        // dialog tells the user.
+        // The sound is not stored in a preset, so that stays marked dirty -
+        // which is what the result dialog tells the user.
         //
         // The whole apply holds the device lock (spec 7.7) so no other session
         // interleaves its writes with the document's.  Acquiring may wait on
@@ -517,7 +524,7 @@ enum PresetDocumentApply {
 
     private static func audioSteps(_ doc: PresetDocument, vm: DSPViewModel,
                                    byRef: [PresetChannelRef: PresetDocument.ChannelBlock],
-                                   report: PresetApplyReport, ioOwnsStarts: Bool) -> [Step] {
+                                   report: PresetApplyReport, ioOwnsStarts: Bool, restoring: Bool) -> [Step] {
         var steps: [Step] = []
 
         // No links while the channels are written: the device would carry each
@@ -554,16 +561,14 @@ enum PresetDocumentApply {
         steps.append(Step(blocking: true) { DSPViewModel.waitForLinkWrites() })
 
         steps.append(Step(blocking: false) { applyMatrix(doc, vm: vm, report: report) })
-        steps.append(Step(blocking: false) { applyFeatureBlocks(doc, vm: vm, report: report, setSource: !ioOwnsStarts) })
+        steps.append(Step(blocking: false) { applyFeatureBlocks(doc, vm: vm, report: report, setSource: !ioOwnsStarts,
+                                                                 restoring: restoring) })
         return steps
     }
 
-    /// Output limiters, from each output's block.  They follow the firmware's
-    /// output_config_mode like the pins - a limiter protects the hardware on an
-    /// output - so they come with the hardware I/O option rather than with the
-    /// audio processing.  In independent mode the import leaves them live but
-    /// unsaved, so it marks the output configuration dirty.  Additive: a block
-    /// without a limiter leaves that output's alone.
+    /// Output limiters, from each output's block.  A limiter protects the
+    /// hardware on an output, so they come with the hardware I/O option.  A
+    /// block without a limiter leaves that output's alone.
     private static func applyLimiters(_ byRef: [PresetChannelRef: PresetDocument.ChannelBlock],
                                       vm: DSPViewModel, report: PresetApplyReport) {
         let blocks = (0..<vm.numOutputChannels).compactMap { out in
@@ -574,7 +579,6 @@ enum PresetDocumentApply {
             report.skip("Output limiter (not supported by this firmware)")
             return
         }
-        SettingsSaveCoordinator.shared.beginOutputEdit()
         var targets: [Int: LimiterOutputSettings] = [:]
         for (output, lm) in blocks {
             targets[output] = LimiterOutputSettings(enabled: lm.enabled, thresholdDB: lm.thresholdDb,
@@ -583,9 +587,14 @@ enum PresetDocumentApply {
         vm.applyLimiterSettings(targets)
     }
 
-    /// AC-3 / DTS decode settings.  Like the limiters they follow the
-    /// firmware's output_config_mode, so they travel with the hardware IO, and
-    /// an edit in independent mode marks the output configuration dirty.
+    private static func applyLgSoundSync(_ doc: PresetDocument, vm: DSPViewModel, report: PresetApplyReport) {
+        if vm.lgSoundSyncSupported {
+            vm.setLgSoundSyncEnabled(doc.global.lgSoundSyncEnabled)
+        } else if doc.global.lgSoundSyncEnabled {
+            report.skip("LG Sound Sync (not supported by this firmware)")
+        }
+    }
+
     private static func applyDecode(_ doc: PresetDocument, vm: DSPViewModel, report: PresetApplyReport) {
         guard let block = doc.decode else { return }
         guard vm.decodeConfigSupported else {
@@ -594,7 +603,6 @@ enum PresetDocumentApply {
         }
         let config = block.config
         guard config != vm.decodeConfig else { return }
-        SettingsSaveCoordinator.shared.beginOutputEdit()
         vm.setDecodeConfig(config)
     }
 
@@ -689,7 +697,7 @@ enum PresetDocumentApply {
     }
 
     private static func applyFeatureBlocks(_ doc: PresetDocument, vm: DSPViewModel,
-                                           report: PresetApplyReport, setSource: Bool) {
+                                           report: PresetApplyReport, setSource: Bool, restoring: Bool) {
         // Master EQ bypass and input source.  (The per-input preamps are applied
         // with their channels - see audioSteps.)
         vm.setBypass(doc.global.bypass)
@@ -705,16 +713,12 @@ enum PresetDocumentApply {
             } else if vm.inputSource != src, let reason = wirelessSourceSkip(src, vm: vm) {
                 report.skip(reason)
             } else if vm.inputSource != src {
-                report.skip("Input source \(vm.builtInInputSourceTitle(src)) (its input is switched off on this device; apply Hardware IO too, or turn it on in Settings)")
+                let fix = restoring ? "turn it on in Settings > Inputs, select it and save the preset"
+                                    : "apply Hardware I/O too, or turn it on in Settings"
+                report.skip("Input source \(vm.builtInInputSourceTitle(src)) (its input is switched off on this device; \(fix))")
             }
         } else if doc.global.inputSource != INPUT_SOURCE_USB {
             report.skip("Input source (not supported by this firmware)")
-        }
-
-        if vm.lgSoundSyncSupported {
-            vm.setLgSoundSyncEnabled(doc.global.lgSoundSyncEnabled)
-        } else if doc.global.lgSoundSyncEnabled {
-            report.skip("LG Sound Sync (not supported by this firmware)")
         }
 
         // Each feature sets its parameters before its enable flag, so the device
@@ -851,21 +855,6 @@ enum PresetDocumentApply {
         }
     }
 
-    /// `quietIndependent`: a restore sets the independent master volume
-    /// itself, so it is not a skip worth reporting once per slot.
-    private static func applyVolumes(_ doc: PresetDocument, vm: DSPViewModel,
-                                     report: PresetApplyReport, quietIndependent: Bool) {
-        // Master volume is only per-preset when the device says so; in
-        // independent mode it is device-global and saved separately, so
-        // overwriting it from a file would fight the user's own setting.
-        if vm.presetMasterVolumeMode == MASTER_VOLUME_MODE_WITH_PRESET {
-            vm.setMasterVolume(doc.global.masterVolumeDb)
-        } else if !quietIndependent {
-            report.skip("Master volume (device is in independent master-volume mode)")
-        }
-        vm.setUserVolume(doc.global.userVolumeDb)
-    }
-
     // MARK: Physical IO
 
     /// The GPIO, clocking and input-wiring writes.  Synchronous and blocking -
@@ -961,8 +950,6 @@ enum PresetDocumentApply {
         }
     }
 
-    /// The S/PDIF pin a document holds for an input index, or nil when the
-    /// document predates that input.  Index 3 lives in the additive field.
     /// Why a Bluetooth, AirPlay or VBAN source in the document cannot be selected here, or nil.
     static func wirelessSourceSkip(_ source: Int, vm: DSPViewModel) -> String? {
         guard DSPViewModel.wirelessInputSources.contains(source),

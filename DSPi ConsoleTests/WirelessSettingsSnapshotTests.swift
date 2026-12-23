@@ -1071,29 +1071,6 @@ final class WirelessSettingsSnapshotTests: XCTestCase {
         XCTAssertEqual(radio.vbanNameSets.count, 2, "an unchanged name is not written")
     }
 
-    /// A typed name is a Settings draft like the board name: the orange dot, the shared save bar, no write yet.
-    func testVbanNameEditedWaitsForTheSaveBar() {
-        vbanRadio(0x09, live: 0x02)
-        let s = vbanSwitches()
-        let coordinator = SettingsSaveCoordinator.shared
-        let vm = AppState.shared.viewModel
-        let wasConnected = vm.isDeviceConnected
-        defer { coordinator.vbanNameEdit = nil; vm.isDeviceConnected = wasConnected }
-        let binding = coordinator.vbanNameBinding(stored: "Bench1")
-        binding.wrappedValue = "Bench2"
-        XCTAssertEqual(coordinator.vbanNameEdit, "Bench2")
-        binding.wrappedValue = "Bench1"
-        XCTAssertNil(coordinator.vbanNameEdit, "typing the stored name back is no edit")
-        binding.wrappedValue = "Desk mixer"
-        vm.isDeviceConnected = true   // the bar's Save as a connected board shows it
-        DarkSnapshot.write(Form { WiFiInputsSection(switches: s, readOnly: false, locked: false, inputSource: nil) }
-                               .formStyle(.grouped)
-                               .safeAreaInset(edge: .bottom, spacing: 0) { SettingsSaveBar() },
-                           name: "wifi_inputs_vban_name_edited", size: CGSize(width: pane.width, height: 680))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        XCTAssertTrue(radio.vbanNameSets.isEmpty, "nothing is written until Save")
-    }
-
     func testVbanNameReadOnlyOffUSB() {
         vbanRadio(0x09, live: 0x02)
         let s = wifiSwitches(usb: false)

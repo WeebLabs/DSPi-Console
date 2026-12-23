@@ -2,7 +2,7 @@ import Foundation
 
 /// Everything a device stores, in one `.dspibackup` file: every occupied preset
 /// slot as a full `PresetDocument`, plus the device-wide settings that no preset
-/// carries (names, modes, control surfaces, control interfaces, wireless sources).
+/// carries (names, wiring, control surfaces, control interfaces, wireless sources).
 ///
 /// The file is meant to survive a firmware downgrade, so the schema is
 /// additive-only and the reader is deliberately forgiving: unknown keys are
@@ -16,7 +16,7 @@ import Foundation
 /// round trip through a build that does not model every field.
 struct DeviceBackup: Codable {
 
-    static let currentSchema = 1
+    static let currentSchema = 2
     static let fileExtension = "dspibackup"
 
     var schema: Int = currentSchema
@@ -72,7 +72,7 @@ struct DeviceBackup: Codable {
 
     // MARK: Device-wide settings
 
-    /// Settings stored in the preset directory rather than in a slot.  Every
+    /// Settings the device keeps apart from the preset slots.  Every
     /// field is optional: nil means the source device did not have it, and the
     /// restore leaves the target's value alone.
     struct DeviceBlock: Codable {
@@ -81,17 +81,20 @@ struct DeviceBackup: Codable {
         var startupMode: Int?
         var defaultSlot: Int?
         var activeSlot: Int?
-        var outputConfigMode: Int?
-        var masterVolumeMode: Int?
-        /// The stored independent master volume.  Only meaningful, and only
-        /// written, while the master-volume mode is independent.
-        var savedMasterVolumeDb: Float?
+        /// The master volume at the time of the backup.
+        var masterVolumeDb: Float?
+        var startupVolume: StartupVolume?
+        var savePolicy: SavePolicy?
+        var lgSoundSyncEnabled: Bool?
+        /// Read from older files only, whose firmware could store a master volume
+        /// apart from the presets; the device then always started with it.
+        private(set) var savedMasterVolumeDb: Float?
         var outputLatencyId: Int?
         /// Board-level in the firmware's directory, so it lives here and not
         /// in the presets.
         var dacHwMute: PresetDocument.DacHwMuteBlock?
-        /// The device-wide IO block, written only while the output-config mode
-        /// is independent (in the other mode every preset carries its own).
+        /// Pins, clocks, limiters and decoding.  Nil in older files whose presets
+        /// carried them; see `DeviceBackup.wiring`.
         var outputConfig: OutputConfigBlock?
 
         init() {}
@@ -103,8 +106,10 @@ struct DeviceBackup: Codable {
             startupMode = c.lenient(.startupMode, nil)
             defaultSlot = c.lenient(.defaultSlot, nil)
             activeSlot = c.lenient(.activeSlot, nil)
-            outputConfigMode = c.lenient(.outputConfigMode, nil)
-            masterVolumeMode = c.lenient(.masterVolumeMode, nil)
+            masterVolumeDb = c.lenient(.masterVolumeDb, nil)
+            startupVolume = c.lenient(.startupVolume, nil)
+            savePolicy = c.lenient(.savePolicy, nil)
+            lgSoundSyncEnabled = c.lenient(.lgSoundSyncEnabled, nil)
             savedMasterVolumeDb = c.lenient(.savedMasterVolumeDb, nil)
             outputLatencyId = c.lenient(.outputLatencyId, nil)
             dacHwMute = c.lenient(.dacHwMute, nil)
@@ -117,9 +122,8 @@ struct DeviceBackup: Codable {
         var name: String
     }
 
-    /// The independent-mode IO configuration: pins and clocks, the output
-    /// limiters (by output index) and the AC-3 / DTS decode settings, which
-    /// the firmware stores together.
+    /// The device's inputs and outputs: pins and clocks, the output limiters (by
+    /// output index) and the AC-3 / DTS decode settings.
     struct OutputConfigBlock: Codable {
         var io = PresetDocument.IoBlock()
         var limiters: [PresetDocument.LimiterBlock]?
@@ -150,6 +154,59 @@ struct DeviceBackup: Codable {
             }
             return doc
         }
+    }
+
+    // MARK: Older files
+
+    /// The preset a device from before self-saving settings started with.  What
+    /// is now one setting per device comes from it when an older file kept it
+    /// in the presets, as the firmware does when it takes over its own.
+    private var startupPreset: PresetDocument? { startupEntry?.document }
+
+    private var startupEntry: PresetEntry? {
+        let slot = device.startupMode == 1 ? device.activeSlot : device.defaultSlot
+        return presets.first { $0.slot == slot } ?? presets.first { $0.slot == device.activeSlot } ?? presets.first
+    }
+
+    /// What a preset of an older file kept for itself and a restore cannot give
+    /// it, because the device now has one value taken from the startup preset.
+    func settingsLost(of entry: PresetEntry) -> [String] {
+        guard let kept = startupEntry, kept.slot != entry.slot else { return [] }
+        let a = kept.document, b = entry.document
+        var lost: [String] = []
+        if device.outputConfig == nil {
+            var ioA = a.io, ioB = b.io
+            ioA.dacHwMute = nil   // always the board's
+            ioB.dacHwMute = nil
+            if ioA != ioB { lost.append("inputs, outputs and pins") }
+            let limiters = { (d: PresetDocument) in
+                Dictionary(d.channels.filter(\.isOutput).map { ($0.outputIndex ?? -1, $0.limiter) }) { _, last in last }
+            }
+            if limiters(a) != limiters(b) { lost.append("output limiters") }
+            if a.decode != b.decode { lost.append("AC-3 and DTS decoding") }
+        }
+        if device.lgSoundSyncEnabled == nil, a.global.lgSoundSyncEnabled != b.global.lgSoundSyncEnabled {
+            lost.append("LG Sound Sync")
+        }
+        if device.masterVolumeDb == nil, device.savedMasterVolumeDb == nil, a.global.masterVolumeDb != b.global.masterVolumeDb {
+            lost.append("master volume")
+        }
+        return lost
+    }
+
+    /// Pins, clocks, limiters and decoding to restore.
+    var wiring: PresetDocument? { device.outputConfig?.asDocument() ?? startupPreset }
+
+    var lgSoundSyncEnabled: Bool? { device.lgSoundSyncEnabled ?? startupPreset?.global.lgSoundSyncEnabled }
+
+    var masterVolumeDb: Float? {
+        device.masterVolumeDb ?? device.savedMasterVolumeDb ?? startupPreset?.global.masterVolumeDb
+    }
+
+    var startupVolume: StartupVolume? {
+        if let stored = device.startupVolume { return stored }
+        if let db = device.savedMasterVolumeDb { return StartupVolume(fixed: true, db: db) }
+        return startupPreset == nil ? nil : StartupVolume(fixed: false, db: masterVolumeDb ?? 0)
     }
 
     // MARK: Presets

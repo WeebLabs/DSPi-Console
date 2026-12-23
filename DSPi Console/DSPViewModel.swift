@@ -385,7 +385,7 @@ struct AdatInputStatus: Equatable {
 // `I2cCtrlConfig` / `CtrlIfaceStatus` in control_interfaces_spec.md §2.1.
 // These configure the UART and I2C-target control transports that expose the
 // full vendor-command surface to an external microcontroller.  They are
-// device-level (stored in the preset directory, survive factory reset) and are
+// device settings, kept apart from the presets, and are
 // configured over USB only - the very transport being reconfigured can never
 // lock itself out.  All fields little-endian, packed, no padding.
 
@@ -490,7 +490,7 @@ struct CtrlIfaceStatus: Equatable {
 // (control_surfaces_spec.md §2).  All packed, little-endian, no padding.  A
 // binding attaches one physical component (CsType) to one firmware parameter
 // (CsNoun) through one operation (CsAction) on one or two GPIOs.  The config
-// is device-global (stored in the preset directory; survives factory reset).
+// is a device setting, kept apart from the presets.
 
 /// One user-wired control binding (24 bytes).  The same bytes appear on the
 /// wire (CS.BINDING) and in flash.  Backups below caps v27 hold another layout:
@@ -854,8 +854,7 @@ struct CsIrLearnResult: Equatable {
 //
 // Wire-format structs mirroring firmware `control_surfaces.h`.  A macro is a
 // short sequence of parameter changes a button-shaped event fires.  Macros are
-// device-global, live in the preset directory beside the bindings, and are
-// covered by the same Apply / Save / Revert preview model.
+// device settings like the bindings.
 
 /// Reads a fixed-width NUL-terminated name field, the 32-byte convention
 /// shared by preset, channel, control-surface slot and macro names.
@@ -1758,8 +1757,7 @@ class DSPViewModel: ObservableObject {
     // lightpipe signal on a single GPIO (RP2350 only).  `adatSupported` flips
     // true when the firmware answers OUTPUT.ADAT_TX_STATUS; older firmware
     // and RP2040 STALL / return zeros and the Outputs page hides the section.
-    // Config (enable + pin) is part of the IO block governed by
-    // `presetOutputConfigMode`; `adatStatus` is the live engine state, refreshed
+    // `adatStatus` is the live engine state, refreshed
     // by polling and by the NOTIFY_EVT_ADAT_STATE push.  See adat_output_spec.md.
     @Published var adatSupported: Bool = false
     @Published var adatEnabled: Bool = false
@@ -1790,8 +1788,7 @@ class DSPViewModel: ObservableObject {
     @Published var csBindings: [CsBinding] = Array(repeating: CsBinding(), count: CS_MAX_BINDINGS)
     @Published var csStatus: CsStatusPacket = CsStatusPacket()
     /// Device-persistent per-slot names (spec §3.4), read at connect and written
-    /// on rename.  Empty = unnamed.  These are directory metadata, outside the
-    /// Apply/Save/Revert preview: a name SET persists immediately.
+    /// on rename.  Empty = unnamed.
     @Published var csNames: [String] = Array(repeating: "", count: CS_MAX_BINDINGS)
     /// Learned IR remote-button commands (spec §2.7), one per sub-slot.  Only
     /// meaningful while a CS_TYPE_IR component (the receiver) is configured.
@@ -1811,8 +1808,7 @@ class DSPViewModel: ObservableObject {
     /// the delays applies: the field stays hidden, and zero, below v12.
     var csLedBrightnessSupported: Bool { csCaps.capsVersion >= 12 }
 
-    // Macros (caps v9).  Device-global like the bindings, in
-    // the same directory and under the same Apply / Save / Revert preview.
+    // Macros (caps v9).  Device settings like the bindings.
     @Published var csMacros: [CsMacro] = Array(repeating: CsMacro(), count: CS_MAX_MACROS)
     @Published var csExtStatus: CsExtStatusPacket = CsExtStatusPacket()
     /// True when this device's records carry a channel mask (caps v27).  Older
@@ -1837,7 +1833,7 @@ class DSPViewModel: ObservableObject {
 
     // I2C display (caps v10).  One display per device; its component lives in
     // the ordinary binding table, while what it shows is this config plus a
-    // page table, both device-global and under the same Save / Revert.
+    // page table, both device settings.
     @Published var csDisplayCfg: CsDisplayCfg = CsDisplayCfg()
     @Published var csDisplayPages: [CsDisplayPage] = Array(repeating: CsDisplayPage(), count: CS_MAX_DISPLAY_PAGES)
     @Published var csDisplayStatus: CsDisplayStatus = CsDisplayStatus()
@@ -1870,8 +1866,8 @@ class DSPViewModel: ObservableObject {
         return n > 0 ? min(n, CS_MAX_DISPLAY_PAGES) : CS_MAX_DISPLAY_PAGES
     }
     // Auxiliary outputs (caps v18).  An output is a CS_TYPE_AUX_OUT / _PWM
-    // binding, so its config lives in `csBindings` / `csNames` under the shared
-    // Save / Revert.  Only the live on/off flag and 8.8 level are here, indexed
+    // binding, so its config lives in `csBindings` / `csNames`.
+    // Only the live on/off flag and 8.8 level are here, indexed
     // by binding slot: runtime values that never reach flash on change and are
     // pushed back by NOTIFY_EVT_CS_AUX whenever anything moves one.  See
     // control_surfaces_aux_spec.md.
@@ -1897,66 +1893,18 @@ class DSPViewModel: ObservableObject {
         }
     }
 
+    /// The channel name of a matrix output, counted from 0.
+    func outputName(_ output: Int) -> String {
+        let channel = chOut1 + output
+        return channelNames.indices.contains(channel) ? channelNames[channel] : "Output \(output + 1)"
+    }
+
     /// Display name for a macro slot, falling back to its index when unnamed.
     func csMacroName(_ index: Int) -> String {
         guard csMacros.indices.contains(index) else { return "Automation \(index + 1)" }
         let n = csMacros[index].name
         return n.isEmpty ? "Automation \(index + 1)" : n
     }
-    /// The live Control Surfaces config as of the last moment the device
-    /// reported it clean (matching flash): the connect load, a Save, or a
-    /// Revert.  Compared against the current live config so a false "unsaved
-    /// changes" banner is suppressed when live edits net back to the saved
-    /// state (e.g. add a control then delete it).  The firmware's dirty flag is
-    /// sticky - it's set on every live SET and only cleared by Save/Revert, so
-    /// it cannot represent net-zero churn on its own.  nil until we first
-    /// observe a clean device, in which case we trust the firmware flag.
-    private var csCleanBindings: [CsBinding]? = nil
-    private var csCleanIrCommands: [IrCommand]? = nil
-    private var csCleanNames: [String]? = nil
-    private var csCleanMacros: [CsMacro]? = nil
-    private var csCleanAutoTriggers: [CsAutoTrigger]? = nil
-    private var csCleanArmed: Bool? = nil
-    private var csCleanDisplayCfg: CsDisplayCfg? = nil
-    private var csCleanDisplayPages: [CsDisplayPage]? = nil
-
-    /// True when the live Control Surfaces config has unsaved preview changes.
-    /// Requires the firmware's sticky dirty flag AND a real difference from the
-    /// last-saved baseline, so add-then-remove (which leaves live == flash but
-    /// keeps the firmware flag set) no longer strands the banner.  Names are
-    /// part of the preview (spec 3.4/3.5), so a rename counts here too.
-    var csDirty: Bool {
-        guard csStatus.dirty else { return false }
-        guard let cleanBindings = csCleanBindings, let cleanIr = csCleanIrCommands,
-              let cleanNames = csCleanNames,
-              let cleanMacros = csCleanMacros,
-              let cleanAutoTriggers = csCleanAutoTriggers, let cleanArmed = csCleanArmed,
-              let cleanDisplayCfg = csCleanDisplayCfg,
-              let cleanDisplayPages = csCleanDisplayPages else {
-            return true   // no known-clean baseline: defer to the firmware flag
-        }
-        // Macros share the one dirty flag and the one Save, so an edit to
-        // them has to keep the banner up on its own.
-        return csBindings != cleanBindings || csIrCommands != cleanIr || csNames != cleanNames
-            || csMacros != cleanMacros
-            || csAutoTriggers != cleanAutoTriggers || csAutoStatus.isArmed != cleanArmed
-            || csDisplayCfg != cleanDisplayCfg || csDisplayPages != cleanDisplayPages
-    }
-
-    /// Record the current live config as the clean (== flash) baseline.  Call
-    /// on the main thread once the device reports it matches flash: after the
-    /// connect load, a successful Save, or a Revert.
-    func captureCsCleanSnapshot() {
-        csCleanBindings = csBindings
-        csCleanIrCommands = csIrCommands
-        csCleanNames = csNames
-        csCleanMacros = csMacros
-        csCleanAutoTriggers = csAutoTriggers
-        csCleanArmed = csAutoStatus.isArmed
-        csCleanDisplayCfg = csDisplayCfg
-        csCleanDisplayPages = csDisplayPages
-    }
-
     // Test signal generator (siggen) - onboard measurement/diagnostic signals
     // injected into the output mix buffers.  Transient only: never persisted,
     // stopped by preset load / factory reset.  `siggenSupported` flips true
@@ -1984,8 +1932,6 @@ class DSPViewModel: ObservableObject {
     @Published var activePresetSlot: Int = 0      // 0-9, always valid
     @Published var presetStartupMode: Int = 0     // 0 = specified default, 1 = last active
     @Published var presetDefaultSlot: Int = 0
-    @Published var presetOutputConfigMode: Int = OUTPUT_CONFIG_MODE_WITH_PRESET
-    @Published var presetMasterVolumeMode: Int = MASTER_VOLUME_MODE_INDEPENDENT
 
     // Mirror into the lightweight PlatformInfo.shared so the menu bar can
     // observe the platform without observing this high-frequency object. Both
@@ -2366,6 +2312,9 @@ class DSPViewModel: ObservableObject {
     /// subscribes; see `RtaEngine`.
     let rta: RtaEngine
 
+    /// How the device stores its settings, and what is not stored yet.
+    let saving: DeviceSaving
+
     /// The device's pin map: which GPIOs each function may use and who holds
     /// each one.  The Console keeps no pin rules of its own.
     let pinMap: PinMap
@@ -2476,6 +2425,10 @@ class DSPViewModel: ObservableObject {
                 _ = self.fetchPresetDirectory()
                 self.fetchPresetActive()
                 self.fetchInputSources()
+                // Device settings outside the block, which an undo or a discard moves.
+                self.fetchOutputLatency()
+                self.fetchCsAutoStatus()
+                self.saving.fetch()
                 fetched = true
             }
 
@@ -2540,6 +2493,7 @@ class DSPViewModel: ObservableObject {
         self.transport = transport
         self.rta = RtaEngine(transport: transport)
         self.pinMap = PinMap(transport: transport)
+        self.saving = DeviceSaving(transport: transport)
 
         // Initialize Default Data (V16 unified model: inputs 0..chOut1-1 are
         // first-class EQ channels; outputs chOut1..numChannels-1 add crossover).
@@ -2741,6 +2695,8 @@ class DSPViewModel: ObservableObject {
             self.pollQueue.asyncAfter(deadline: .now() + (probing ? 0.05 : 0)) { self.fetchBitstreamStatus() }
         }
 
+        AppState.shared.interruptMonitor.onSaveState = { [weak self] in self?.saving.apply($0) }
+
         AppState.shared.interruptMonitor.onInputSources = { [weak self] packet in
             self?.applyInputSourcesEvent(packet)
         }
@@ -2797,6 +2753,7 @@ class DSPViewModel: ObservableObject {
                         // installer's verify step read the pre-flash one.
                         self?.firmwareVersion = nil
                         self?.savedSnapshot = nil
+                        self?.saving.clear()
                         self?.siggenStatus = SiggenStatus()
                         self?.presetOccupied = 0
                         self?.presetNames = Array(repeating: "", count: 10)
@@ -2995,9 +2952,6 @@ class DSPViewModel: ObservableObject {
     func captureSnapshot() -> PresetSnapshot {
         PresetSnapshot(
             preampDB: preampDB,
-            masterVolumeDB: masterVolumeDB,
-            masterVolumeMode: presetMasterVolumeMode,
-            outputConfigMode: presetOutputConfigMode,
             platformName: platformName,
             bypass: bypass,
             loudnessEnabled: loudnessEnabled,
@@ -3048,8 +3002,6 @@ class DSPViewModel: ObservableObject {
             tubeXfmrResHz: tube.xfmrResHz,
             tubeMixPct: tube.mixPct,
             tubeTrimDB: tube.trimDB,
-            limiterOutputs: limiter.outputs,
-            decodeConfig: decodeConfig,
             upmixProfiles: upmix.profiles,
             spatial: spatial.config(enabled: spatialEnabled),
             levellerEnabled: levellerEnabled,
@@ -3072,31 +3024,8 @@ class DSPViewModel: ObservableObject {
             crossoverFilters: xoverData.mapValues { $0.map { SnapshotFilterParams(from: $0) } },
             channelNames: channelNames,
             channelLinks: channelLinks,
-            // Output configuration is captured unconditionally; PresetSnapshot.diff
-            // gates the comparison on outputConfigMode so it only contributes to
-            // preset dirtiness in WITH_PRESET mode (the master-volume pattern).
-            outputPins: outputPins,
             outputSlotTypes: outputSlotTypes,
-            i2sBckPin: i2sBckPin,
-            mckEnabled: mckEnabled,
-            mckPin: mckPin,
-            mckMultiplier: mckMultiplier,
-            spdifRxPin: spdifRxPin,
-            spdifRxPinsExt: multiSpdifSupported ? spdifRxPinsExt : nil,
-            spdifRxEnabled: inputSourceSupported ? spdifRxEnabled : nil,
-            spdifRxCount: multiSpdifSupported ? spdifRxCount : nil,
-            i2sInputEnabled: i2sInputSupported ? i2sInputEnabled : nil,
-            inputSource: inputSourceSupported ? inputSource : nil,
-            i2sRxPins: i2sInputSupported ? Array(i2sRxPins.prefix(i2sMaxPairs)) : nil,
-            i2sInputChannels: i2sInputSupported ? i2sInputChannels : nil,
-            i2sInputRate: i2sInputSupported ? i2sInputRateHz : nil,
-            i2sClockMode: i2sClockModeSupported ? i2sClockMode : nil,
-            lgSoundSyncEnabled: lgSoundSyncSupported ? lgSoundSyncEnabled : nil,
-            adatEnabled: adatSupported ? adatEnabled : nil,
-            adatPin: adatSupported ? adatPin : nil,
-            adatInputEnabled: adatInputSupported ? adatInputEnabled : nil,
-            adatInputPin: adatInputSupported ? adatInputPin : nil,
-            adatInputClockMode: adatInputSupported ? adatInputClockMode : nil
+            inputSource: inputSourceSupported ? inputSource : nil
         )
     }
 
@@ -3105,12 +3034,6 @@ class DSPViewModel: ObservableObject {
     }
 
     var hasUnsavedChanges: Bool {
-        // Route through computeDiff so the gating matches the alert text exactly:
-        // master volume only counts when both snapshots have it (i.e. when the
-        // current/baseline modes were WITH_PRESET).  Plain Equatable on
-        // PresetSnapshot would say nil != Float and falsely report dirty after
-        // a master-volume-mode flip even though no preset-persistent state
-        // actually changed.
         guard savedSnapshot != nil else { return false }
         return !computeDiff().changes.isEmpty
     }
@@ -3134,20 +3057,6 @@ class DSPViewModel: ObservableObject {
             return
         }
         guard device != selectedDevice || !isDeviceConnected else { return }
-
-        // Pending Settings changes (staged global parameters, unflashed output
-        // config) belong to the current device and are discarded on switch -
-        // SettingsSaveCoordinator resets when the selected serial changes.
-        // Warn so the user can cancel and save first.
-        if isDeviceConnected && SettingsSaveCoordinator.shared.hasPendingChanges {
-            let alert = NSAlert()
-            alert.messageText = "Unsaved Settings Changes"
-            alert.informativeText = "Settings has pending changes for the current device that have not been saved. Switching devices will discard them."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Discard and Switch")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
 
         if isDeviceConnected && hasUnsavedChanges {
             let diff = computeDiff()

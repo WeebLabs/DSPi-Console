@@ -24,22 +24,12 @@ struct SnapshotFilterParams: Equatable {
     }
 }
 
-/// Captures all preset-relevant DSP state at a point in time.
+/// The sound a preset stores, at a point in time.
 /// Uses compiler-synthesized Equatable — exact Float equality is safe because
 /// values are quantized at the USB protocol level (single-precision, on a fixed
 /// grid: 0.001 dB for band gain, 0.1 dB for trims and output gain).
 struct PresetSnapshot: Equatable {
     let preampDB: [Float]
-    // Always captured — the diff function gates the comparison on `masterVolumeMode`
-    // so that flipping modes can correctly mark dirty when the live value diverges
-    // from what's on flash, instead of the comparison being silently skipped.
-    let masterVolumeDB: Float
-    let masterVolumeMode: Int   // The mode at snapshot time (0 = INDEPENDENT, 1 = WITH_PRESET)
-    // Like masterVolumeMode: the output-config mode at snapshot time.  The diff
-    // gates the output-config comparison on this so the wiring only counts
-    // toward preset dirtiness in WITH_PRESET mode (in INDEPENDENT mode it lives
-    // in the device directory and is saved explicitly).
-    let outputConfigMode: Int   // 0 = INDEPENDENT, 1 = WITH_PRESET
     // Captured so the Names diff can compute the per-config default channel
     // names (which depend on platform layout + slot types) and ignore a
     // type-driven default->default rename - see the Names section in diff().
@@ -93,11 +83,6 @@ struct PresetSnapshot: Equatable {
     let tubeXfmrResHz: Float
     let tubeMixPct: Float
     let tubeTrimDB: Float
-    /// One entry per wire slot; slots past the device's outputs stay at the
-    /// defaults on both sides, so they never show as a change.
-    let limiterOutputs: [LimiterOutputSettings]
-    /// AC-3 / DTS decode settings; follow output_config_mode like the limiter.
-    var decodeConfig: DecodeConfig = .defaults
     let upmixProfiles: [UpmixProfile]
     let spatial: SpatialConfig
     let levellerEnabled: Bool
@@ -120,30 +105,9 @@ struct PresetSnapshot: Equatable {
     let crossoverFilters: [Int: [SnapshotFilterParams]]
     let channelNames: [String]
     var channelLinks = ChannelLinkTable()
-    // Output configuration (the IO block governed by outputConfigMode).  Always
-    // captured; the diff gates these on outputConfigMode == WITH_PRESET.
-    let outputPins: [UInt8]
+    /// Only to tell a default channel name from a chosen one.
     let outputSlotTypes: [UInt8]
-    let i2sBckPin: UInt8
-    let mckEnabled: Bool
-    let mckPin: UInt8
-    let mckMultiplier: Int
-    let spdifRxPin: UInt8
-    var spdifRxPinsExt: [UInt8]? = nil   // optional S/PDIF 2/3 pins; nil when unsupported
-    var spdifRxEnabled: Bool? = nil      // S/PDIF input block switch; nil when unsupported
-    var spdifRxCount: Int? = nil         // S/PDIF input block count (1..4); nil when unsupported
-    var i2sInputEnabled: Bool? = nil     // I2S input block switch; nil when unsupported
     let inputSource: Int?  // nil when firmware doesn't support input switching
-    let i2sRxPins: [UInt8]?    // per-pair I2S RX data pins; nil when unsupported (pre-V12)
-    let i2sInputChannels: Int? // active I2S input channel count (2/4/6/8); nil when unsupported
-    let i2sInputRate: UInt32?  // selected I2S rate in Hz; nil when unsupported
-    let i2sClockMode: UInt8?   // I2S clock mode (0=master, 1=slave); nil when unsupported (pre-V18)
-    let lgSoundSyncEnabled: Bool?  // nil when firmware doesn't support LG Sound Sync
-    let adatEnabled: Bool?  // ADAT bulk output enable; nil when unsupported (RP2040 / old fw)
-    let adatPin: UInt8?     // ADAT data GPIO; nil when unsupported
-    var adatInputEnabled: Bool? = nil    // ADAT input enable; nil when unsupported (RP2040 / pre-V24)
-    var adatInputPin: UInt8? = nil       // ADAT input RX GPIO (0xFF = unset); nil when unsupported
-    var adatInputClockMode: UInt8? = nil // ADAT input clock mode (0=master, 1=slave); nil when unsupported
 }
 
 // MARK: - Diff
@@ -201,19 +165,6 @@ extension PresetSnapshot {
                 let label = ch < preampLabels.count ? preampLabels[ch] : "In \(ch + 1)"
                 changes.append(.init(category: "Global", description: "Preamp \(label): \(formatDB(old.preampDB[ch])) → \(formatDB(new.preampDB[ch]))"))
             }
-        }
-        // Master volume — only relevant to preset persistence when the device is
-        // currently in WITH_PRESET mode.  Comparing on `new.masterVolumeMode`
-        // (the live mode) ensures that flipping INDEPENDENT → WITH_PRESET marks
-        // dirty when the live value diverges from what was captured at preset
-        // load time, prompting the user to save.  In INDEPENDENT mode this
-        // comparison is skipped entirely — master volume isn't part of the
-        // preset's persistent state in that mode.
-        if new.masterVolumeMode == MASTER_VOLUME_MODE_WITH_PRESET
-            && old.masterVolumeDB != new.masterVolumeDB {
-            let oldStr = old.masterVolumeDB <= -128 ? "-∞ dB" : formatDB(old.masterVolumeDB)
-            let newStr = new.masterVolumeDB <= -128 ? "-∞ dB" : formatDB(new.masterVolumeDB)
-            changes.append(.init(category: "Global", description: "Master Volume: \(oldStr) → \(newStr)"))
         }
         if old.bypass != new.bypass {
             changes.append(.init(category: "Global", description: "Master EQ bypass: \(old.bypass ? "on" : "off") → \(new.bypass ? "on" : "off")"))
@@ -385,46 +336,6 @@ extension PresetSnapshot {
             changes.append(.init(category: "Tube", description: "Tube output trim: \(formatVal(old.tubeTrimDB)) dB → \(formatVal(new.tubeTrimDB)) dB"))
         }
 
-        // Output Limiter, per output.  It follows output_config_mode like the
-        // pins: a preset load restores it only in WITH_PRESET mode, so only
-        // there does a change make the preset dirty.  In INDEPENDENT mode it
-        // is saved with the output configuration instead.  Output i's channel
-        // name is at i + chOut1.
-        let limiterChOut1 = new.platformName == "RP2040" ? BASE_MATRIX_INPUTS : MAX_MATRIX_INPUTS
-        for i in 0..<min(old.limiterOutputs.count, new.limiterOutputs.count)
-        where new.outputConfigMode == OUTPUT_CONFIG_MODE_WITH_PRESET {
-            let o = old.limiterOutputs[i], n = new.limiterOutputs[i]
-            guard o != n else { continue }
-            let name = (i + limiterChOut1) < channelNames.count ? channelNames[i + limiterChOut1] : "Output \(i)"
-            if o.enabled != n.enabled {
-                changes.append(.init(category: "Limiter", description: "\(name) limiter: \(n.enabled ? "enabled" : "disabled")"))
-            }
-            if o.thresholdDB != n.thresholdDB {
-                changes.append(.init(category: "Limiter", description: "\(name) limiter threshold: \(String(format: "%.1f", o.thresholdDB)) → \(String(format: "%.1f", n.thresholdDB)) dBFS"))
-            }
-            if o.releaseMs != n.releaseMs {
-                changes.append(.init(category: "Limiter", description: "\(name) limiter release: \(formatVal(o.releaseMs)) ms → \(formatVal(n.releaseMs)) ms"))
-            }
-            if o.linkGroup != n.linkGroup {
-                changes.append(.init(category: "Limiter", description: "\(name) limiter link: \(limiterLinkGroupName(o.linkGroup)) → \(limiterLinkGroupName(n.linkGroup))"))
-            }
-        }
-
-        // AC-3 / DTS decode settings: output_config_mode, as the limiter above.
-        if new.outputConfigMode == OUTPUT_CONFIG_MODE_WITH_PRESET, old.decodeConfig != new.decodeConfig {
-            let o = old.decodeConfig, n = new.decodeConfig
-            let drc = ["Off", "Full", "Half"]
-            if o.enabled != n.enabled {
-                changes.append(.init(category: "Decode", description: "AC-3 / DTS decoding: \(o.enabled ? "on" : "off") → \(n.enabled ? "on" : "off")"))
-            }
-            if o.drcMode != n.drcMode {
-                changes.append(.init(category: "Decode", description: "AC-3 dynamic range control: \(drc[Int(min(o.drcMode, 2))]) → \(drc[Int(min(n.drcMode, 2))])"))
-            }
-            if o.dialnormMode != n.dialnormMode {
-                changes.append(.init(category: "Decode", description: "Dialogue normalisation: \(o.dialnormMode == DECODE_DIALNORM_APPLY ? "apply" : "ignore") → \(n.dialnormMode == DECODE_DIALNORM_APPLY ? "apply" : "ignore")"))
-            }
-        }
-
         // Stereo Upmixer
         for p in 0..<min(old.upmixProfiles.count, new.upmixProfiles.count) {
             for d in upmixProfileChanges(old.upmixProfiles[p], new.upmixProfiles[p]) {
@@ -568,99 +479,9 @@ extension PresetSnapshot {
             changes.append(.init(category: "Names", description: "'\(old.channelNames[i])' → '\(new.channelNames[i])'"))
         }
 
-        // Output configuration — pins, output types, I2S clocks, and the
-        // S/PDIF RX pin.  Like master volume, these are captured
-        // unconditionally; the comparison is gated on the live mode so it only
-        // contributes to preset dirtiness in WITH_PRESET mode.  In INDEPENDENT
-        // mode the wiring lives in the device directory (saved explicitly via
-        // Save Output Configuration), so preset diffs ignore it.
-        if new.outputConfigMode == OUTPUT_CONFIG_MODE_WITH_PRESET {
-            var pinChanges = 0
-            for i in 0..<min(old.outputPins.count, new.outputPins.count) {
-                if old.outputPins[i] != new.outputPins[i] { pinChanges += 1 }
-            }
-            if pinChanges > 0 {
-                changes.append(.init(category: "Pins", description: "\(pinChanges) pin assignment\(pinChanges == 1 ? "" : "s") changed"))
-            }
-
-            var typeChanges = 0
-            for i in 0..<min(old.outputSlotTypes.count, new.outputSlotTypes.count) {
-                if old.outputSlotTypes[i] != new.outputSlotTypes[i] { typeChanges += 1 }
-            }
-            if typeChanges > 0 {
-                changes.append(.init(category: "I2S", description: "\(typeChanges) output type\(typeChanges == 1 ? "" : "s") changed"))
-            }
-            if old.i2sBckPin != new.i2sBckPin {
-                changes.append(.init(category: "I2S", description: "BCK pin: GPIO \(old.i2sBckPin) → GPIO \(new.i2sBckPin)"))
-            }
-            if old.mckEnabled != new.mckEnabled {
-                changes.append(.init(category: "I2S", description: "MCK: \(new.mckEnabled ? "enabled" : "disabled")"))
-            }
-            if old.mckPin != new.mckPin {
-                changes.append(.init(category: "I2S", description: "MCK pin: GPIO \(old.mckPin) → GPIO \(new.mckPin)"))
-            }
-            if old.mckMultiplier != new.mckMultiplier {
-                changes.append(.init(category: "I2S", description: "MCK multiplier: \(old.mckMultiplier)x → \(new.mckMultiplier)x"))
-            }
-            if old.spdifRxPin != new.spdifRxPin {
-                changes.append(.init(category: "S/PDIF", description: "S/PDIF RX pin: GPIO \(old.spdifRxPin) → GPIO \(new.spdifRxPin)"))
-            }
-            if let oldEn = old.spdifRxEnabled, let newEn = new.spdifRxEnabled, oldEn != newEn {
-                changes.append(.init(category: "S/PDIF", description: "S/PDIF input: \(newEn ? "enabled" : "disabled")"))
-            }
-            if let oldCount = old.spdifRxCount, let newCount = new.spdifRxCount, oldCount != newCount {
-                changes.append(.init(category: "S/PDIF", description: "S/PDIF inputs: \(oldCount) → \(newCount)"))
-            }
-            if let oldPins = old.spdifRxPinsExt, let newPins = new.spdifRxPinsExt {
-                for i in 0..<min(oldPins.count, newPins.count) where oldPins[i] != newPins[i] {
-                    changes.append(.init(category: "S/PDIF", description: "S/PDIF \(i + 2) RX pin: GPIO \(oldPins[i]) → GPIO \(newPins[i])"))
-                }
-            }
-            if let oldEn = old.i2sInputEnabled, let newEn = new.i2sInputEnabled, oldEn != newEn {
-                changes.append(.init(category: "I2S Input", description: "I2S input: \(newEn ? "enabled" : "disabled")"))
-            }
-            if let oldCount = old.i2sInputChannels, let newCount = new.i2sInputChannels, oldCount != newCount {
-                changes.append(.init(category: "I2S Input", description: "I2S input channels: \(oldCount) → \(newCount)"))
-            }
-            if let oldPins = old.i2sRxPins, let newPins = new.i2sRxPins {
-                for pair in 0..<min(oldPins.count, newPins.count) where oldPins[pair] != newPins[pair] {
-                    changes.append(.init(category: "I2S Input", description: "I2S RX pin (pair \(pair + 1)): GPIO \(oldPins[pair]) → GPIO \(newPins[pair])"))
-                }
-            }
-            if let oldRate = old.i2sInputRate, let newRate = new.i2sInputRate, oldRate != newRate {
-                changes.append(.init(category: "I2S Input", description: "I2S rate: \(oldRate) Hz → \(newRate) Hz"))
-            }
-            if let oldMode = old.i2sClockMode, let newMode = new.i2sClockMode, oldMode != newMode {
-                let name: (UInt8) -> String = { $0 == I2S_CLOCK_MODE_SLAVE ? "Slave" : "Master" }
-                changes.append(.init(category: "I2S Input", description: "I2S clock mode: \(name(oldMode)) → \(name(newMode))"))
-            }
-            if let oldEn = old.adatEnabled, let newEn = new.adatEnabled, oldEn != newEn {
-                changes.append(.init(category: "ADAT", description: "ADAT output: \(newEn ? "enabled" : "disabled")"))
-            }
-            if let oldPin = old.adatPin, let newPin = new.adatPin, oldPin != newPin {
-                changes.append(.init(category: "ADAT", description: "ADAT pin: GPIO \(oldPin) → GPIO \(newPin)"))
-            }
-            if let oldEn = old.adatInputEnabled, let newEn = new.adatInputEnabled, oldEn != newEn {
-                changes.append(.init(category: "ADAT Input", description: "ADAT input: \(newEn ? "enabled" : "disabled")"))
-            }
-            if let oldPin = old.adatInputPin, let newPin = new.adatInputPin, oldPin != newPin {
-                let name: (UInt8) -> String = { $0 == ADAT_INPUT_PIN_UNSET ? "unset" : "GPIO \($0)" }
-                changes.append(.init(category: "ADAT Input", description: "ADAT input pin: \(name(oldPin)) → \(name(newPin))"))
-            }
-            if let oldMode = old.adatInputClockMode, let newMode = new.adatInputClockMode, oldMode != newMode {
-                let name: (UInt8) -> String = { $0 == ADAT_INPUT_CLOCK_MODE_SLAVE ? "Slave" : "Master" }
-                changes.append(.init(category: "ADAT Input", description: "ADAT input clock mode: \(name(oldMode)) → \(name(newMode))"))
-            }
-        }
-
         // Input source
         if let oldSrc = old.inputSource, let newSrc = new.inputSource, oldSrc != newSrc {
             changes.append(.init(category: "Input", description: "Input source: \(sourceTitle(oldSrc)) → \(sourceTitle(newSrc))"))
-        }
-
-        // LG Sound Sync — per-preset enable (only when firmware supports it)
-        if let oldVal = old.lgSoundSyncEnabled, let newVal = new.lgSoundSyncEnabled, oldVal != newVal {
-            changes.append(.init(category: "LG Sound Sync", description: "LG Sound Sync: \(newVal ? "enabled" : "disabled")"))
         }
 
         return PresetDiff(changes: changes)

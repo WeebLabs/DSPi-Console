@@ -1,16 +1,9 @@
 import XCTest
 @testable import DSPi_Console
 
-/// Tests for the save/prompt **coordination** logic - the layer between the
-/// Settings UI and the device that decides when changes are "dirty", whether a
-/// save prompt should fire, and which kind of save to queue. This logic lives in
-/// `DSPViewModel` (preset unsaved-changes) and `SettingsSaveCoordinator`
-/// (global + output-config batching), both plain `ObservableObject`s, so it is
-/// exercised here without driving any SwiftUI view.
-///
-/// Not covered (would need an XCUITest target): that the `NSAlert` modal
-/// actually renders and that controls are wired to these methods. These tests
-/// verify the decision inputs and outcomes that drive that modal.
+/// When the sound counts as unsaved (`DSPViewModel`), what the app makes of the
+/// device's save state (`DeviceSaving`), and the Settings window's undo
+/// (`SettingsHistory`).
 final class SaveCoordinationTests: XCTestCase {
 
     // MARK: Helpers
@@ -23,13 +16,6 @@ final class SaveCoordinationTests: XCTestCase {
         let vm = DSPViewModel(transport: AppState.shared.usb)
         AppState.shared.interruptMonitor.onParamChanged = savedHandler
         return vm
-    }
-
-    private func spin(until condition: @autoclosure () -> Bool, timeout: TimeInterval = 6.0) {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
-        }
     }
 
     // MARK: 1. Preset dirty / prompt-trigger logic (no device, no flash)
@@ -73,182 +59,106 @@ final class SaveCoordinationTests: XCTestCase {
         XCTAssertTrue(vm.hasUnsavedChanges, "renaming a channel must mark the preset dirty")
     }
 
-    // MARK: 2. Output-config save gating by mode (no device, no flash)
-
-    func testOutputEditGatedByMode() {
-        let vm = AppState.shared.viewModel
-        let coord = SettingsSaveCoordinator.shared
-        let savedMode = vm.presetOutputConfigMode
-        let savedDirty = coord.outputConfigDirty
-        defer { vm.presetOutputConfigMode = savedMode; coord.outputConfigDirty = savedDirty }
-
-        // WITH_PRESET: output wiring rides with the preset, so an output edit must
-        // NOT arm the explicit output-config save (no separate "Save" prompt).
-        vm.presetOutputConfigMode = OUTPUT_CONFIG_MODE_WITH_PRESET
-        coord.outputConfigDirty = false
-        coord.beginOutputEdit()
-        XCTAssertFalse(coord.outputConfigDirty, "with-preset mode must not arm the output-config save")
-        XCTAssertFalse(coord.outputDirty)
-
-        // INDEPENDENT: output wiring is saved explicitly, so an edit arms it and
-        // surfaces as a pending change (the "Save Output Configuration" prompt).
-        vm.presetOutputConfigMode = OUTPUT_CONFIG_MODE_INDEPENDENT
-        coord.outputConfigDirty = false
-        coord.beginOutputEdit()
-        XCTAssertTrue(coord.outputConfigDirty, "independent mode must arm the output-config save")
-        XCTAssertTrue(coord.outputDirty)
-        XCTAssertTrue(coord.hasPendingChanges)
+    /// Wiring, limiters and the master volume are device settings.
+    func testDeviceSettingsLeaveThePresetClean() {
+        let vm = makeIsolatedVM()
+        vm.updateSavedSnapshot()
+        vm.masterVolumeDB = -17
+        vm.spdifRxPin = vm.spdifRxPin == 11 ? 12 : 11
+        vm.limiter.outputs[0].enabled.toggle()
+        XCTAssertFalse(vm.hasUnsavedChanges, "\(vm.computeDiff().changes.map(\.category))")
     }
 
-    func testGlobalDraftEditMarksGlobalDirty() {
-        let vm = AppState.shared.viewModel
-        let coord = SettingsSaveCoordinator.shared
-        let savedDraft = coord.globalDraft
-        let savedEdited = coord.globalUserEdited
-        defer { coord.globalDraft = savedDraft; coord.globalUserEdited = savedEdited }
+    // MARK: 2. The device's save state
 
-        // Start from a clean draft that mirrors the device.
-        coord.globalDraft = GlobalSettingsDraft.from(vm)
-        coord.globalUserEdited = false
-        XCTAssertFalse(coord.globalDirty, "a draft mirroring the device is clean")
-
-        // Edit a field through the draft binding (the same path the UI controls use).
-        let current = GlobalSettingsDraft.from(vm).presetDefaultSlot
-        coord.draftBinding(\.presetDefaultSlot).wrappedValue = (current == 0 ? 1 : 0)
-
-        XCTAssertTrue(coord.globalUserEdited, "editing through the draft binding flags user-edited")
-        XCTAssertTrue(coord.globalDirty, "a draft diverging from the device is dirty")
-        XCTAssertTrue(coord.hasPendingChanges)
+    private func status(_ flags: DeviceSaveState.Flags, _ seconds: UInt8 = 0) -> SaveStatus {
+        SaveStatus(DeviceSaveState(flags: flags, seconds: seconds))
     }
 
-    /// Control Surfaces feeds the same coordinator as the global draft and the
-    /// output config, so the Settings window shows ONE unsaved-changes bar.
-    /// Before this, the Control Surfaces page carried a second bar of its own
-    /// and a global + control edit stacked two bars at the bottom.
-    func testControlSurfacesDirtyFeedsTheSharedPendingChanges() {
-        let vm = AppState.shared.viewModel
-        let coord = SettingsSaveCoordinator.shared
-        let savedSupported = vm.controlSurfacesSupported
-        let savedStatus = vm.csStatus
-        let savedBindings = vm.csBindings
-        let savedEdited = coord.globalUserEdited
-        let savedOutput = coord.outputConfigDirty
-        defer {
-            vm.controlSurfacesSupported = savedSupported
-            vm.csStatus = savedStatus
-            vm.csBindings = savedBindings
-            coord.globalUserEdited = savedEdited
-            coord.outputConfigDirty = savedOutput
-        }
-
-        // Isolate: nothing else pending, so hasPendingChanges reflects only CS.
-        coord.globalUserEdited = false
-        coord.outputConfigDirty = false
-
-        var status = CsStatusPacket()
-        status.dirty = false
-        vm.controlSurfacesSupported = true
-        vm.csStatus = status
-        XCTAssertFalse(coord.csDirty, "a clean device config is not pending")
-        XCTAssertFalse(coord.hasPendingChanges)
-
-        // The device flags the live config as an unsaved preview (spec §3.5).
-        // The sticky flag alone isn't enough - `vm.csDirty` also wants a real
-        // diff from the last-saved baseline, which is populated whenever a
-        // device is attached - so move a binding off it too.
-        var moved = vm.csBindings
-        moved[0].type = moved[0].type == UInt8(CS_TYPE_BUTTON)
-            ? UInt8(CS_TYPE_SWITCH) : UInt8(CS_TYPE_BUTTON)
-        vm.csBindings = moved
-        status.dirty = true
-        vm.csStatus = status
-        XCTAssertTrue(coord.csDirty, "an unsaved control preview is pending")
-        XCTAssertTrue(coord.hasPendingChanges, "and it drives the ONE shared save bar")
-
-        // A device without the feature never contributes.
-        vm.controlSurfacesSupported = false
-        XCTAssertFalse(coord.csDirty)
-        XCTAssertFalse(coord.hasPendingChanges)
+    func testSaveStateDecodesReplyAndNotification() {
+        var reply = Data(count: 16)
+        reply[0] = 0x0A; reply[1] = 0x01; reply[2] = 4; reply[3] = 0xFF
+        let want = DeviceSaveState(flags: [.devicePending, .waitsForSilence, .temporary], seconds: 0xFF, lastResult: 4)
+        XCTAssertEqual(DeviceSaveState(reply: reply), want)
+        XCTAssertNil(DeviceSaveState(reply: reply.prefix(15)))
+        let event = Data([0x02, 0x18, 0, 9, 0x0A, 0x01, 0xFF, 4])
+        XCTAssertEqual(DeviceSaveState(notification: event), want)
+        XCTAssertNil(DeviceSaveState(notification: Data([0x02, 0x17, 0, 9, 0x0A, 0x01, 0xFF, 4])))
     }
 
-    /// The bar's Save/Revert and the page's applies/learns share one device
+    func testStatusShowsTheMostImportantThingFirst() {
+        XCTAssertEqual(status([]), .saved)
+        XCTAssertEqual(status([.soundChanged, .temporary]), .saved, "neither is a waiting device setting")
+        XCTAssertEqual(status([.devicePending], 3), .saving(seconds: 3))
+        XCTAssertEqual(status([.valuePending, .waitsForSilence], 0xFF), .atSilence(volumeOnly: true))
+        XCTAssertEqual(status([.devicePending, .valuePending, .waitsForSilence], 0xFF), .atSilence(volumeOnly: false))
+        XCTAssertEqual(status([.held, .devicePending], 3), .held)
+        XCTAssertEqual(status([.writeFailed, .held, .devicePending]), .failed)
+        XCTAssertFalse(SaveStatus.saved.canSaveNow)
+        XCTAssertTrue(SaveStatus.atSilence(volumeOnly: true).canSaveNow)
+    }
+
+    func testSettingsRoundTripTheWire() {
+        let policy = SavePolicy(atSilence: true, seconds: 12)
+        XCTAssertEqual(policy.payload, Data([1, 12]))
+        XCTAssertEqual(SavePolicy(reply: policy.payload), policy)
+        XCTAssertEqual(SavePolicy(seconds: 300).payload, Data([0, 60]))
+        let volume = StartupVolume(fixed: true, db: -12.5)
+        XCTAssertEqual(volume.payload, Data([1, 0, 0, 0x48, 0xC1]))
+        XCTAssertEqual(StartupVolume(reply: volume.payload), volume)
+        XCTAssertNil(StartupVolume(reply: Data([1, 0])))
+    }
+
+    func testTemporaryChangesReadAsOneSentence() {
+        let names = { "Out \($0 + 1)" }
+        XCTAssertTrue(TemporaryChanges(reply: Data(count: 4))!.isEmpty)
+        XCTAssertEqual(TemporaryChanges(reply: Data([0x02, 0, 0, 0]))!.subject(outputName: names), "Limiter of Out 2")
+        XCTAssertEqual(TemporaryChanges(reply: Data([0xFF, 0, 1, 1]))!.subject(outputName: names),
+                       "8 limiters and output latency")
+        XCTAssertEqual(TemporaryChanges(reply: Data([0, 0, 2, 0]))!.subject(outputName: names), "LG Sound Sync")
+        XCTAssertTrue(TemporaryChanges(reply: Data([0, 0, 4, 1]))!.byAutomation)
+    }
+
+    // MARK: 3. Undo
+
+    func testQuickEditsAreOneUndoStepAndKindsStayApart() {
+        let history = SettingsHistory.shared
+        history.forget()
+        defer { history.forget() }
+        history.willEditDevice()
+        history.willEditDevice()
+        XCTAssertEqual(history.entries.count, 1, "a slider drag is one step")
+        history.willEditWiring()
+        XCTAssertEqual(history.entries.map(\.subject), ["device settings", "inputs, outputs and pins"])
+    }
+
+    /// An undo, a restore and the page's applies/learns share one device
     /// status channel (spec §3.2) and serialize on `csBusy`. It counts claims
     /// rather than latching a bool, so a page teardown can't clear a claim the
-    /// coordinator holds while it is writing flash.
+    /// other holds.
     func testCsBusyCountsClaimsSoOneOwnerCannotClearAnother() {
-        let coord = SettingsSaveCoordinator.shared
-        XCTAssertFalse(coord.csBusy, "no operation in flight to start with")
+        let history = SettingsHistory.shared
+        XCTAssertFalse(history.csBusy, "no operation in flight to start with")
 
         // Two owners claim the channel (e.g. a slot apply, then a learn).
-        coord.beginCsOperation()
-        XCTAssertTrue(coord.csBusy)
-        coord.beginCsOperation()
-        XCTAssertTrue(coord.csBusy)
+        history.beginCsOperation()
+        XCTAssertTrue(history.csBusy)
+        history.beginCsOperation()
+        XCTAssertTrue(history.csBusy)
 
         // One finishing must NOT free the channel the other still holds.
-        coord.endCsOperation()
-        XCTAssertTrue(coord.csBusy, "the second claim still holds the channel")
-        coord.endCsOperation()
-        XCTAssertFalse(coord.csBusy, "released once every claim is done")
+        history.endCsOperation()
+        XCTAssertTrue(history.csBusy, "the second claim still holds the channel")
+        history.endCsOperation()
+        XCTAssertFalse(history.csBusy, "released once every claim is done")
 
         // Over-releasing (a stale completion after a device switch) floors at
         // zero instead of going negative, which would strand the next claim.
-        coord.endCsOperation()
-        XCTAssertFalse(coord.csBusy)
-        coord.beginCsOperation()
-        XCTAssertTrue(coord.csBusy, "a fresh claim still registers")
-        coord.endCsOperation()
-        XCTAssertFalse(coord.csBusy)
-    }
-
-    // MARK: 3. Real save() persistence round-trip (writes flash; opt-in)
-
-    /// Verifies `SettingsSaveCoordinator.save()` actually pushes a global change
-    /// to the device and clears the dirty flags. Writes flash, so it is OPT-IN:
-    /// set `DSPI_ALLOW_FLASH=1` in the test environment to run it.
-    func testGlobalSaveAppliesOutputConfigModeAndClearsDirty() throws {
-        // Opt-in (writes flash). A host-app test process is launched by
-        // testmanagerd and inherits neither the shell environment nor the app's
-        // own defaults domain, but `UserDefaults.standard` does read the GLOBAL
-        // domain. So the switch is a global default. Enable / clear with:
-        //   defaults write -g DSPiAllowFlash -bool YES
-        //   defaults delete -g DSPiAllowFlash
-        try XCTSkipUnless(UserDefaults.standard.bool(forKey: "DSPiAllowFlash"),
-                          "Enable flash-writing save tests with: defaults write -g DSPiAllowFlash -bool YES")
-        let usb = try HardwareTest.requireDevice()
-        let vm = AppState.shared.viewModel
-        let coord = SettingsSaveCoordinator.shared
-
-        func deviceMode() -> Int? {
-            guard let d = usb.getData(VC.STORE.OUTPUT_CONFIG_MODE, length: 1),
-                  let b = d.first else { return nil }
-            return Int(b)
-        }
-
-        let original = deviceMode()
-        try XCTSkipIf(original == nil, "device did not report output-config mode")
-        let target = original == OUTPUT_CONFIG_MODE_WITH_PRESET
-            ? OUTPUT_CONFIG_MODE_INDEPENDENT : OUTPUT_CONFIG_MODE_WITH_PRESET
-
-        defer {
-            coord.globalDraft = GlobalSettingsDraft.from(vm)
-            coord.globalUserEdited = false
-            coord.draftBinding(\.presetOutputConfigMode).wrappedValue = original!
-            coord.save()
-            spin(until: !coord.globalUserEdited)
-        }
-
-        // Edit the global draft, then save and verify it landed on the device.
-        coord.globalDraft = GlobalSettingsDraft.from(vm)
-        coord.globalUserEdited = false
-        coord.draftBinding(\.presetOutputConfigMode).wrappedValue = target
-        XCTAssertTrue(coord.globalDirty, "the mode change should be dirty before save")
-
-        coord.save()
-        spin(until: !coord.globalUserEdited)   // save()'s completion clears the flags
-
-        XCTAssertFalse(coord.globalDirty, "save() should clear the global dirty flag")
-        XCTAssertEqual(deviceMode(), target,
-                       "save() should persist the new output-config mode to the device")
+        history.endCsOperation()
+        XCTAssertFalse(history.csBusy)
+        history.beginCsOperation()
+        XCTAssertTrue(history.csBusy, "a fresh claim still registers")
+        history.endCsOperation()
+        XCTAssertFalse(history.csBusy)
     }
 }

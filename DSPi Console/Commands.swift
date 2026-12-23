@@ -96,6 +96,7 @@ extension DSPViewModel {
         fetchAdatInputConfig()
         fetchWirelessInputConfig()
         fetchDecodeConfig()
+        saving.fetch(afterConnect: afterConnect)
         guard transport.generation == generation else { return }
 
         // Generation, GPIO set and owners; the per-function sweep waits for a
@@ -105,15 +106,6 @@ extension DSPViewModel {
         // Boot validates the stored pins and may have replaced some.
         reportPinSubstitutions()
 
-        // All fetches above have enqueued their main-thread state updates, so
-        // this runs after the published values reflect the connected device.
-        // Re-seeds the Settings global draft (no-op if the user has staged
-        // edits) - matters after a device switch, where the draft was reset
-        // from the previous device's values.  Deliberately after tier 2: the
-        // draft snapshots values that tier fetches.
-        DispatchQueue.main.async {
-            SettingsSaveCoordinator.shared.refreshGlobalDraftIfClean()
-        }
     }
 
     /// Polls a cheap vendor read until the device answers.
@@ -545,7 +537,7 @@ extension DSPViewModel {
 
     // MARK: - LG Sound Sync
 
-    /// Set the user-facing enable flag.  Per-preset; saved with STORE.PRESET_SAVE.
+    /// Set the user-facing enable flag, a device setting.
     /// Firmware emits a PARAM_CHANGED notification on the lg_sound_sync.enabled
     /// field at the V16 bulk offset (4728) — applyNotifiedParamChange mirrors that back
     /// for non-HOST sources, so other hosts' edits flow through automatically.
@@ -667,9 +659,8 @@ extension DSPViewModel {
         }
     }
 
-    /// Select a latency option.  The firmware stores it and restarts the outputs
-    /// on its main loop inside a flash write, so the status reports `pending`
-    /// until then; poll for that (reads can fail during the flash window) and
+    /// Select a latency option.  The firmware restarts the outputs on its main loop,
+    /// so the status reports `pending` until then; poll for that and
     /// re-read the table, whose effective values follow the new option.  Blocks:
     /// call off the main thread.
     func setOutputLatency(_ id: UInt8) {
@@ -682,33 +673,6 @@ extension DSPViewModel {
                let st = OutputLatencyStatus.fromData(d), !st.pending { break }
         }
         fetchOutputLatency()
-    }
-
-    // MARK: - Master Volume Mode (preset directory flag)
-
-    /// Set master-volume persistence mode.
-    /// Pass `MASTER_VOLUME_MODE_INDEPENDENT` (0, default) for the device-wide
-    /// stored value or `MASTER_VOLUME_MODE_WITH_PRESET` (1) to make master
-    /// volume part of each preset.
-    func setMasterVolumeMode(_ mode: Int) {
-        let clamped = UInt8(max(0, min(1, mode)))
-        let normalized = (Int(clamped) == MASTER_VOLUME_MODE_WITH_PRESET) ? MASTER_VOLUME_MODE_WITH_PRESET
-                                                                          : MASTER_VOLUME_MODE_INDEPENDENT
-        DispatchQueue.main.async { self.presetMasterVolumeMode = normalized }
-        transport.send(VC.ROUTE.MASTER_VOLUME_MODE, data: Data([clamped]))
-    }
-
-    /// Persist the current live master volume into the directory's independent
-    /// storage. Accepted in any mode (dormant in MASTER_VOLUME_MODE_WITH_PRESET).
-    /// IN-shaped action command: device responds with a 1-byte status (0 = OK).
-    /// Returns true on success, false if the device disconnected or the
-    /// transfer failed.
-    @discardableResult
-    func saveMasterVolume() -> Bool {
-        guard let data = transport.legacyAction(VC.ROUTE.MASTER_VOLUME_SAVE, family: .preset) else {
-            return false
-        }
-        return data.first == 0  // PRESET_OK
     }
 
     func setBypass(_ enabled: Bool) {
@@ -1277,10 +1241,6 @@ extension DSPViewModel {
     // and rounded exactly as the firmware does, because notifications for our
     // own writes are filtered out and would never correct us.
     //
-    // The settings follow output_config_mode like the pins, so in INDEPENDENT
-    // mode an edit is part of the unsaved output configuration: user-facing
-    // callers must mark it (SettingsSaveCoordinator.beginOutputEdit).
-    //
     // Linked outputs are ganged by the firmware (spec §2.2): one SET reaches
     // the whole group, and a joining output adopts the group's settings.  The
     // app mirrors that through `LimiterGang` so it shows what the device holds.
@@ -1364,8 +1324,8 @@ extension DSPViewModel {
         sendLimiterParam(output: UInt8(output), LIMITER_PARAM_LINK_GROUP, Float(g))
     }
 
-    /// Puts outputs back to exact per-output settings, for Revert and for a
-    /// preset-file import.  Ganging would otherwise scramble a plain
+    /// Puts outputs back to exact per-output settings, for a preset-file
+    /// import.  Ganging would otherwise scramble a plain
     /// write-each-field pass: a threshold written to an output still in its old
     /// group would spread to that group.  So the targets leave their groups
     /// first, take their own values unlinked, then rejoin in ascending order,
@@ -2236,8 +2196,7 @@ extension DSPViewModel {
     /// the firmware applies it in its main loop (instantly when ADAT is not the
     /// active source, otherwise under a muted receiver restart).  Returns the
     /// PIN_CONFIG_* status byte; the live mode is confirmed via the
-    /// adat_clock_mode_p1 PARAM_CHANGED (or the next NOTIFY 0x0B).  Part of the
-    /// output-config block, so callers must mark it dirty (beginOutputEdit).
+    /// adat_clock_mode_p1 PARAM_CHANGED (or the next NOTIFY 0x0B).
     @discardableResult
     func setAdatInputClockMode(_ mode: UInt8) -> UInt8 {
         let clamped: UInt8 = mode == ADAT_INPUT_CLOCK_MODE_SLAVE ? ADAT_INPUT_CLOCK_MODE_SLAVE : ADAT_INPUT_CLOCK_MODE_MASTER
@@ -2304,8 +2263,7 @@ extension DSPViewModel {
     }
 
     /// Store a source name; an empty name restores the built-in label.  The
-    /// device writes flash on its main loop and echoes the stored name back as
-    /// NOTIFY_EVT_INPUT_SOURCE_NAME.
+    /// device echoes it as NOTIFY_EVT_INPUT_SOURCE_NAME.
     func setInputSourceName(source: Int, name: String) {
         guard inputSourceNamesSupported,
               (0...INPUT_SOURCE_MAX).contains(source) || source == INPUT_SOURCE_BLUETOOTH else { return }
@@ -2333,8 +2291,8 @@ extension DSPViewModel {
         }
     }
 
-    /// Store the board name; empty clears it.  The device writes flash on its
-    /// main loop and echoes the stored name as NOTIFY_EVT_DEVICE_NAME.
+    /// Store the board name; empty clears it.  The device echoes it as
+    /// NOTIFY_EVT_DEVICE_NAME.
     func setDeviceName(_ name: String) {
         guard deviceNameSupported else { return }
         let ascii = DSPViewModel.sanitizeInputSourceName(name)
@@ -2529,8 +2487,7 @@ extension DSPViewModel {
     /// Selects the active I2S input channel count (2/4/6/8 → 1..4 stereo pairs).
     /// Settable while the block is off.  Answers a PIN_CONFIG_* status: while the
     /// block is on, a raise validates each newly counted pair's data pin and is
-    /// rejected (without changing state) on a clash; RP2040 rejects anything but 2.  Part of the output-config block,
-    /// so callers should mark it dirty (beginOutputEdit).  On success the device
+    /// rejected (without changing state) on a clash; RP2040 rejects anything but 2.  On success the device
     /// pushes NOTIFY_EVT_INPUT_FORMAT so the channel strips relayout.
     @discardableResult
     func setI2SInputChannels(_ count: Int) -> UInt8 {
@@ -2559,11 +2516,7 @@ extension DSPViewModel {
     }
 
     /// Selects the I2S input sample rate (44100 / 48000 / 96000 Hz).  Applied
-    /// live immediately if I2S is the active source.  Part of the device's
-    /// output-config block (alongside the RX pins / MCK / BCK), so it only
-    /// persists to flash via saveOutputConfig() in independent mode, or with
-    /// the preset in with-preset mode - callers in Settings must mark the
-    /// output config dirty (beginOutputEdit) so the save flow picks it up.
+    /// live immediately if I2S is the active source.
     /// Invalid rates are silently ignored by the firmware (no SET response).
     /// `setInputRate` that waits for the verdict.  Blocking: call off main.
     func setInputRateAndWait(_ hz: UInt32) -> UInt8 {
@@ -2629,8 +2582,6 @@ extension DSPViewModel {
     /// otherwise recorded and applies at the next switch into I2S).  The live
     /// mode is confirmed via the input_config.i2s_clock_mode PARAM_CHANGED (or
     /// the first NOTIFY 0x09) - we optimistically mirror it here for a snappy UI.
-    /// Part of the output-config block, so callers in Settings must mark it dirty
-    /// (beginOutputEdit) for the save flow to pick it up.
     /// `setI2SClockMode` that waits for the verdict: moving running clocks to
     /// the other pair is pin-checked.  Blocking: call off main.
     func setI2SClockModeAndWait(_ mode: UInt8) -> UInt8 {
@@ -2692,8 +2643,6 @@ extension DSPViewModel {
     /// CLOCK.I2S_CLOCK_PIN_MODE, answering a PIN_CONFIG_* status.  Unlike
     /// CLOCK.I2S_CLOCK_MODE this applies synchronously - the status is
     /// authoritative (only the hardware restart is deferred).
-    /// Part of the output-config block, so Settings callers must mark it dirty
-    /// (beginOutputEdit) for the save flow to pick it up.
     @discardableResult
     func setI2SClockPinMode(_ mode: UInt8) -> UInt8 {
         if let d = transport.legacyAction(VC.CLOCK.I2S_CLOCK_PIN_MODE, payload: Data([mode]), family: .pin) {
@@ -2887,12 +2836,6 @@ extension DSPViewModel {
         if caps.typeCount > UInt8(CS_TYPE_AUX_PWM) {
             fetchCsAuxValues()
         }
-        // Runs after every fetch above (all dispatch to main in FIFO order): if
-        // the device is clean, snapshot the loaded config as the saved baseline
-        // so csDirty can tell net-zero edits from real ones.
-        DispatchQueue.main.async {
-            if !self.csStatus.dirty { self.captureCsCleanSnapshot() }
-        }
     }
 
     /// Read the live 24-byte binding for one slot into `csBindings[slot]`.
@@ -2959,10 +2902,9 @@ extension DSPViewModel {
         return result
     }
 
-    /// Apply one Control Surface binding to `slot` (live-only preview; spec §3.2
-    /// / §3.5).  SET (0x84) is an OUT transfer carrying the 24-byte binding; the
-    /// firmware validates + applies it deferred on its main loop and marks the
-    /// live config dirty on success - nothing reaches flash until `csSave()`.
+    /// Apply one Control Surface binding to `slot` (spec §3.2).  SET (0x84) is an OUT transfer carrying the 24-byte binding; the
+    /// firmware validates + applies it deferred on its main loop and
+    /// stores it by itself.
     /// The outcome is not synchronous: we poll CS.STATUS until
     /// `lastSlot == slot` leaves CS_STATUS_PENDING, then refresh the live
     /// binding + status.  Returns the PIN_CONFIG_* / CS_STATUS_* result (0xFF if
@@ -2983,9 +2925,7 @@ extension DSPViewModel {
     }
 
     /// Set (or clear) a slot's name (spec §3.4).  SET (0x8B) is an OUT transfer
-    /// applied deferred like a binding: it's a live-only preview that sets the
-    /// device `dirty` flag, so the change takes effect immediately but only
-    /// reaches flash on csSave() and is undone by csRevert().  Send a single NUL
+    /// applied deferred like a binding.  Send a single NUL
     /// byte to clear.  Returns the PIN_CONFIG_* / CS_STATUS_* result.  USB-only;
     /// must be called off the main thread (blocks on the poll).
     @discardableResult
@@ -3000,7 +2940,7 @@ extension DSPViewModel {
         return result
     }
 
-    /// Apply one IR command sub-slot (live-only preview; spec §3.6).  SET (0x8D)
+    /// Apply one IR command sub-slot (spec §3.6).  SET (0x8D)
     /// carries the 16-byte IrCommand; the outcome is reported with
     /// `lastSlot == 0x80 | sub`.  Send an all-zero record to clear.  Returns the
     /// status code.  USB-only; must be called off the main thread (blocks).
@@ -3010,68 +2950,6 @@ extension DSPViewModel {
         let result = pollCsDeferred(expectedSlot: CS_LAST_SLOT_IR_FLAG | UInt8(sub))
         fetchCsIrCommand(sub: sub)
         fetchCsStatus()
-        return result
-    }
-
-    /// Persist the whole live Control Surfaces config (16 bindings + 16 IR
-    /// commands) in one flash write and clear `dirty` (CS.SAVE, 0x9D; spec
-    /// §3.5).  Deferred, reported with `lastSlot == 0xFF`.  Returns the status
-    /// code.  USB-only; must be called off the main thread (blocks).
-    @discardableResult
-    func csSave() -> UInt8 {
-        _ = transport.setAndWait(VC.CS.SAVE)
-        let result = pollCsDeferred(expectedSlot: CS_LAST_SLOT_SAVE)
-        fetchCsStatus()
-        // The live config is now the saved config: rebase the clean baseline so
-        // subsequent net-zero churn doesn't re-strand the banner.
-        if result == PIN_CONFIG_SUCCESS {
-            // A save folds the live state and level into the boot fields of
-            // every boot-saved aux slot's binding (aux spec 4), so those
-            // records changed underneath us.  Re-read the bindings before
-            // rebasing or the next refresh would read as an unsaved edit.
-            for slot in 0..<CS_MAX_BINDINGS { fetchCsBinding(slot: slot) }
-            DispatchQueue.main.async { self.captureCsCleanSnapshot() }
-        }
-        return result
-    }
-
-    /// Discard the live preview by reloading the stored config (CS.REVERT,
-    /// 0x9E; spec §3.5), then clear `dirty`.  Deferred, reported with
-    /// `lastSlot == 0xFF`.  Refreshes every binding + IR command afterward so
-    /// the UI reflects the restored state.  Returns the status code.  USB-only;
-    /// must be called off the main thread (blocks).
-    @discardableResult
-    func csRevert() -> UInt8 {
-        _ = transport.setAndWait(VC.CS.REVERT)
-        let result = pollCsDeferred(expectedSlot: CS_LAST_SLOT_SAVE)
-        for slot in 0..<CS_MAX_BINDINGS {
-            fetchCsBinding(slot: slot)
-            fetchCsName(slot: slot)   // revert restores the stored names too (spec 3.4)
-        }
-        for sub in 0..<CS_MAX_IR_COMMANDS { fetchCsIrCommand(sub: sub) }
-        // Revert restores the stored macros as well, and cancels a running one.
-        // The loop runs to the wire maximum because `csCaps` is main-thread
-        // state; a device with fewer refuses the extra GETs.
-        for m in 0..<CS_MAX_MACROS { fetchCsMacro(m) }
-        fetchCsExtStatus()
-        // Triggers and the arm switch are covered by the same revert.
-        if DispatchQueue.main.sync(execute: { csAutomationsSupported }) {
-            for m in 0..<CS_MAX_MACROS { fetchCsAutoTrigger(m) }
-            fetchCsAutoStatus()
-        }
-        // The display config and pages are covered by the same revert.
-        let pages = fetchCsDisplayCfg()
-        for i in 0..<min(Int(pages), CS_MAX_DISPLAY_PAGES) { fetchCsDisplayPage(i) }
-        fetchCsDisplayStatus()
-        // Revert carries each aux output's live value across when its slot
-        // reloads with the same type, but a slot whose type changed comes up at
-        // its boot value, so the live picture has to be re-read (aux spec 4).
-        fetchCsAuxValues()
-        fetchCsStatus()
-        DispatchQueue.main.async { self.refreshPinMap(force: true) }
-        // Live now mirrors flash again; rebase the clean baseline after the
-        // re-fetches above land (FIFO on main).
-        DispatchQueue.main.async { self.captureCsCleanSnapshot() }
         return result
     }
 
@@ -3159,7 +3037,7 @@ extension DSPViewModel {
         }
     }
 
-    /// Apply one macro step (live-only preview).  All-zero clears the step.
+    /// Apply one macro step.  All-zero clears the step.
     /// wValue packs the step index above the macro index.  Reported with
     /// `lastSlot == 0x60 | macro`, the same tag as the header SET.
     @discardableResult
@@ -3268,7 +3146,7 @@ extension DSPViewModel {
         return st
     }
 
-    /// Apply the display config (live-only preview; reported with `lastSlot`
+    /// Apply the display config (reported with `lastSlot`
     /// 0x50).  USB-only; must be called off the main thread (blocks on poll).
     ///
     /// Serialized with the page SETs below: the firmware tags the config bare
@@ -4119,30 +3997,17 @@ extension DSPViewModel {
 
     @discardableResult
     func fetchPresetDirectory() -> UInt16 {
-        guard let data = transport.getData(VC.STORE.DIRECTORY, length: 7),
-              data.count >= 6 else { return 0 }
+        guard let data = transport.getData(VC.STORE.DIRECTORY, length: 5),
+              data.count >= 5 else { return 0 }
         let occupied = data.withUnsafeBytes { $0.load(as: UInt16.self) }
         let startupMode = Int(data[2])
         let defaultSlot = Int(data[3])
         let lastActive = data[4]
-        // Byte [5] carries output_config_mode (0 = independent, 1 = with preset,
-        // the repurposed former include_pins flag).  Anything other than 1
-        // (including legacy 0) reads as independent.
-        let outputConfigMode: Int = (data[5] == UInt8(OUTPUT_CONFIG_MODE_WITH_PRESET))
-            ? OUTPUT_CONFIG_MODE_WITH_PRESET
-            : OUTPUT_CONFIG_MODE_INDEPENDENT
-        // Byte [6] carries master_volume_mode (0 = independent, 1 = with preset).
-        // Older firmware that pre-dates the byte returns < 7 bytes; default to mode 0.
-        let masterVolMode: Int = (data.count >= 7 && data[6] == UInt8(MASTER_VOLUME_MODE_WITH_PRESET))
-            ? MASTER_VOLUME_MODE_WITH_PRESET
-            : MASTER_VOLUME_MODE_INDEPENDENT
         DispatchQueue.main.async {
             self.presetOccupied = occupied
             self.presetStartupMode = startupMode
             self.presetDefaultSlot = defaultSlot
             self.activePresetSlot = Int(lastActive)
-            self.presetOutputConfigMode = outputConfigMode
-            self.presetMasterVolumeMode = masterVolMode
             // Ensure UI cannot show stale names for slots that are not occupied.
             for slot in 0..<10 where (occupied & UInt16(1 << slot)) == 0 {
                 self.presetNames[slot] = ""
@@ -4395,46 +4260,6 @@ extension DSPViewModel {
             self.presetDefaultSlot = defaultSlot
         }
         transport.send(VC.STORE.STARTUP, data: data)
-    }
-
-    // MARK: - Output Config Mode (preset directory flag)
-
-    /// Set output-config persistence mode (the repurposed include-pins flag).
-    /// Pass `OUTPUT_CONFIG_MODE_WITH_PRESET` (1, default) to make the whole IO
-    /// block — pins, output types, I2S MCK/BCK, and the S/PDIF RX pin — part of
-    /// each preset, or `OUTPUT_CONFIG_MODE_INDEPENDENT` (0) for device-global
-    /// wiring that's stored in the directory and applied at boot.
-    func setOutputConfigMode(_ mode: Int) {
-        let clamped = UInt8(max(0, min(1, mode)))
-        let normalized = (Int(clamped) == OUTPUT_CONFIG_MODE_WITH_PRESET) ? OUTPUT_CONFIG_MODE_WITH_PRESET
-                                                                          : OUTPUT_CONFIG_MODE_INDEPENDENT
-        DispatchQueue.main.async { self.presetOutputConfigMode = normalized }
-        transport.send(VC.STORE.OUTPUT_CONFIG_MODE, data: Data([clamped]))
-    }
-
-    /// Persist the current live output configuration into the directory's
-    /// independent storage so it survives a reboot. Relevant in
-    /// `OUTPUT_CONFIG_MODE_INDEPENDENT`, where per-field edits (pins, output
-    /// types, I2S clocks, S/PDIF RX pin, output limiters) apply live but only
-    /// persist after an explicit save. IN-shaped action command: device responds with a 1-byte
-    /// status (0 = PRESET_OK); the flash write is deferred on-device. Returns
-    /// true on success, false if the device disconnected or the transfer failed.
-    @discardableResult
-    func saveOutputConfig() -> Bool {
-        if case .success = saveOutputConfigResult() { return true }
-        return false
-    }
-
-    /// As `saveOutputConfig`, but tells a held device lock (`.locked`, nothing
-    /// sent) apart from a device that did not acknowledge (`.error`).
-    func saveOutputConfigResult() -> Result<Void, LinkStatus> {
-        transport.withDeviceLock(reason: "Saving output configuration", timeout: 5) {
-            guard let data = transport.legacyAction(VC.STORE.OUTPUT_CONFIG_SAVE, family: .preset),
-                  data.first == 0 else {  // PRESET_OK
-                return .failure(.error)
-            }
-            return .success(())
-        } ?? .failure(.locked)
     }
 
     // MARK: - Channel Names
@@ -4843,8 +4668,7 @@ extension DSPViewModel {
         // DMA/PIO during the ~45 ms flash blackout).  loadPreset defers
         // on-device — it stops RX, fences Core 1, and resyncs the pipeline — so
         // it is safe on every input source, and it also refreshes the UI and
-        // rebaselines the unsaved-changes snapshot.  (The legacy synchronous
-        // load opcode 0x52 has since been repurposed as STORE.OUTPUT_CONFIG_SAVE.)
+        // rebaselines the unsaved-changes snapshot.
         let status = loadPreset(slot: activePresetSlot)
         // Map preset status codes onto the FLASH_* codes the caller expects.
         switch status {
@@ -4854,12 +4678,13 @@ extension DSPViewModel {
         }
     }
 
-    func factoryReset() -> UInt8 {
+    /// The live sound goes back to its defaults; nothing is stored.
+    func resetSound() -> UInt8 {
         guard isDeviceConnected else { return FLASH_ERR_WRITE }
         // fetchAll() below covers the rewrite; drop the device's own
         // BULK_INVALIDATED(source=FACTORY) so it doesn't duplicate that work.
         suppressDeviceResync()
-        if let data = transport.legacyAction(VC.STORE.FACTORY_RESET, family: .flash) {
+        if let data = transport.legacyAction(VC.STORE.RESET_SOUND, family: .flash) {
             let result = data[0]
             if result == FLASH_OK {
                 // Re-fetch all params to update UI

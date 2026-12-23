@@ -16,8 +16,6 @@ struct WiFiInputsSection: View {
     var locked: Bool
     /// The Source picker's selection, which leads the device's live bits after a switch.
     var inputSource: Int?
-    /// Holds the stream name edit until the Settings save bar writes it, as for the board name.
-    @ObservedObject var saveCoordinator = SettingsSaveCoordinator.shared
 
     static let title = "Wi-Fi Inputs"
     static let listFooter = "Protocols that are on appear in the Source picker."
@@ -140,10 +138,8 @@ struct WiFiInputsSection: View {
                 Text(WiFiInputs.streamNameLabel)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                let stored = item.streamName ?? ""
-                DraftNameField(name: saveCoordinator.vbanNameBinding(stored: stored),
-                               edited: saveCoordinator.vbanNameEdit.map { $0 != stored } ?? false,
-                               clearHelp: "Remove the stream name", width: 160, sanitize: VbanStreamName.sanitize)
+                CommitNameField(stored: item.streamName ?? "", clearHelp: "Remove the stream name", width: 160,
+                                sanitize: VbanStreamName.sanitize) { switches.writeVbanName($0) }
                     .disabled(locked)
                     .help(readOnly ? DeviceLinkStatus.wiredOnlyHelp : "Up to \(VbanStreamName.maxLength) letters, digits or symbols")
             }

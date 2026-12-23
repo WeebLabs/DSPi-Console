@@ -67,15 +67,15 @@ final class LinkPolicyTests: XCTestCase {
         XCTAssertEqual(LinkPolicy.empty.classify(id: VC.MEAS.LEVELS.id, direction: .get), .config)
     }
 
-    /// The 15 SETs whose command number belonged to a control-class 1.1.6
+    /// The 14 SETs whose command number belonged to a control-class 1.1.6
     /// opcode, so a table carried over by number would have let a control
-    /// session reboot the device or erase it (migration guide 13.3.8).
+    /// session reboot the device or reset it (migration guide 13.3.8).
     func testTheEscalationRowsAreConfig() throws {
         let policy = try loadPolicy()
         let escalations: [VendorCommand] = [
-            VC.SYS.ENTER_BOOTLOADER, VC.STORE.FACTORY_RESET, VC.STORE.STARTUP, VC.INPUT.I2S_RX_PIN,
+            VC.SYS.ENTER_BOOTLOADER, VC.STORE.RESET_SOUND, VC.STORE.STARTUP, VC.INPUT.I2S_RX_PIN,
             VC.INPUT.I2S_RX_RATE, VC.INPUT.ADAT_RX_CLOCK_MODE, VC.OUTPUT.TYPE, VC.OUTPUT.ADAT_TX_ENABLE,
-            VC.CS.SAVE, VC.CS.IR_CMD, VC.CS.IR_LEARN_ARM, VC.CS.DISPLAY_CONFIG, VC.XPORT.UART_CONFIG,
+            VC.CS.IR_CMD, VC.CS.IR_LEARN_ARM, VC.CS.DISPLAY_CONFIG, VC.XPORT.UART_CONFIG,
             VC.CLOCK.I2S_BCK_PIN, VC.CLOCK.I2S_CLOCK_MODE,
         ]
         for cmd in escalations {
@@ -106,7 +106,7 @@ final class LinkPolicyTests: XCTestCase {
         XCTAssertTrue(policy.isAllowed(role: .control, id: VC.SYS.DEVICE_NAME.id, direction: .set), "renames are control")
         XCTAssertTrue(policy.isAllowed(role: .control, id: VC.STORE.ALL_PARAMS.id, direction: .set))
         XCTAssertTrue(policy.isAllowed(role: .control, id: VC.MEAS.RTA_STOP.id, direction: .set))
-        XCTAssertTrue(policy.isAllowed(role: .admin, id: VC.STORE.FACTORY_RESET.id, direction: .set))
+        XCTAssertTrue(policy.isAllowed(role: .admin, id: VC.STORE.RESET_SOUND.id, direction: .set))
     }
 
     // MARK: - Denied lists

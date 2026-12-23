@@ -202,6 +202,15 @@ final class LiveCommandSweepTests: XCTestCase {
         runSweep()
     }
 
+    /// Until a host configures the generator it reads as no outputs, which the
+    /// device does not take back.  Gives it a silent config that round-trips.
+    private func seedSiggen() {
+        guard let raw = readData(VC.MEAS.SIGGEN_CONFIG), var cfg = SiggenConfig.fromData(raw), cfg.channelMask == 0 else { return }
+        cfg.channelMask = 1
+        cfg.levelDB = -120
+        XCTAssertEqual(transport.setAndWait(VC.MEAS.SIGGEN_CONFIG, data: cfg.toData()), .ok)
+    }
+
     /// The four passes and the final image check, through `transport`.
     private func runSweep() {
         // The pin map and the setters' guards come from the app's first full
@@ -211,11 +220,11 @@ final class LiveCommandSweepTests: XCTestCase {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }
 
+        seedSiggen()
         guard let bulkBefore = readData(VC.STORE.ALL_PARAMS), bulkBefore.count >= 5 else {
             return XCTFail("STORE.ALL_PARAMS did not answer")
         }
         shape = Shape(channels: Int(bulkBefore[2]), inputs: Int(bulkBefore[4]), outputs: Int(bulkBefore[3]))
-        let csDirtyBefore = readData(VC.CS.STATUS).map { $0.count > 3 && $0[3] != 0 }
         auxSlot = (0..<UInt16(CS_MAX_BINDINGS)).first { slot in
             guard let b = readData(VC.CS.BINDING, slot), let t = b.first else { return false }
             return Int(t) == CS_TYPE_AUX_OUT || Int(t) == CS_TYPE_AUX_PWM
@@ -238,15 +247,6 @@ final class LiveCommandSweepTests: XCTestCase {
         identitySweep()
         appSetterPass()
         actionPass()
-
-        // Identity and preview writes mark the Control Surfaces config dirty.
-        // When it was clean before, the stored copy equals the live one, so a
-        // revert only clears the flag.
-        if csDirtyBefore == false, readData(VC.CS.STATUS).map({ $0[3] != 0 }) == true {
-            let status = transport.setAndWait(VC.CS.REVERT)
-            XCTAssertEqual(status, .ok, "CS.REVERT to clear the dirty flag")
-            HardwareTest.settle()
-        }
 
         // The whole parameter image must be back where it started.
         if let bulkAfter = readUntil(VC.STORE.ALL_PARAMS, 0, equals: bulkBefore, timeout: 2) {
@@ -321,6 +321,8 @@ final class LiveCommandSweepTests: XCTestCase {
     private func identityEligible(_ info: VendorCommandInfo) -> Bool {
         guard info.hasGet, info.hasSet, let n = fixedLength(info.command) else { return false }
         if info.flags.contains(.flash) || info.flags.contains(.bulk) { return false }
+        // Its SET starts a scan and is not the record its GET returns.
+        if info.command == VC.RADIO.WIFI_SCAN { return false }
         return n >= info.setMin && n <= info.setMax
     }
 
@@ -1054,84 +1056,13 @@ final class LiveCommandSweepTests: XCTestCase {
         return true
     }
 
-    /// Every live Control Surfaces record the app can write back.
-    private func csRecords() -> [(VendorCommand, UInt16, Data?)] {
-        var keys: [(VendorCommand, UInt16)] = [(VC.CS.DISPLAY_CONFIG, 0)]
-        for i in 0..<UInt16(CS_MAX_MACROS) { keys.append((VC.CS.MACRO, i)) }
-        for i in 0..<UInt16(CS_MAX_BINDINGS) { keys += [(VC.CS.BINDING, i), (VC.CS.SLOT_NAME, i)] }
-        for i in 0..<UInt16(CS_MAX_IR_COMMANDS) { keys.append((VC.CS.IR_CMD, i)) }
-        for i in 0..<UInt16(CS_MAX_DISPLAY_PAGES) { keys.append((VC.CS.DISPLAY_PAGE, i)) }
-        return keys.map { ($0.0, $0.1, readData($0.0, $0.1)) }
-    }
-
-    private func csDirty() -> Bool? { readData(VC.CS.STATUS).map { $0.count > 3 && $0[3] != 0 } }
-
-    /// Revert and save while Control Surfaces holds unsaved live edits: take
-    /// the live records, revert (the stored config comes back, dirty clears),
-    /// save (rewrites what is already stored), then put every live record
-    /// back through the app's own setters so the edits survive.
-    private func csRevertSaveKeepingLiveEdits() {
-        let vm = self.vm
-        let live = csRecords()
-        var status: UInt8 = 0xFF
-        offMain { status = vm.csRevert() }
-        let stored = csRecords()
-        let differing = zip(live, stored).filter { $0.0.2 != $0.1.2 }.map { $0.0 }
-        if status == PIN_CONFIG_SUCCESS, csDirty() == false {
-            flashOK.insert(VC.CS.REVERT.id)
-            log("  CS.REVERT: dirty cleared, \(differing.count) live records differed from the stored ones")
-        } else {
-            XCTFail("csRevert: status \(status), dirty \(String(describing: csDirty()))")
+    private func saveState(until done: (DeviceSaveState) -> Bool) -> DeviceSaveState? {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if let s = readData(VC.STORE.SAVE_STATE).flatMap(DeviceSaveState.init(reply:)), done(s) { return s }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }
-        offMain { status = vm.csSave() }
-        if status == PIN_CONFIG_SUCCESS, csDirty() == false, csRecords().map({ $0.2 }) == stored.map({ $0.2 }) {
-            flashOK.insert(VC.CS.SAVE.id)
-        } else {
-            XCTFail("csSave of the stored config: status \(status)")
-        }
-        // Macros first: bindings may refer to them.
-        let order: [VendorCommand] = [VC.CS.MACRO, VC.CS.DISPLAY_CONFIG, VC.CS.DISPLAY_PAGE,
-                                      VC.CS.BINDING, VC.CS.SLOT_NAME, VC.CS.IR_CMD]
-        for cmd in order {
-            for rec in differing where rec.0 == cmd {
-                guard let d = rec.2 else { continue }
-                let i = Int(rec.1)
-                offMain {
-                    switch cmd {
-                    case VC.CS.MACRO: if let m = CsMacro.fromData(d) { _ = vm.setCsMacro(i, macro: m) }
-                    case VC.CS.DISPLAY_CONFIG: if let c = CsDisplayCfg.fromData(d, offset: 0) { _ = vm.setCsDisplayCfg(c) }
-                    case VC.CS.DISPLAY_PAGE: if let pg = CsDisplayPage.fromData(d) { _ = vm.setCsDisplayPage(i, page: pg) }
-                    case VC.CS.BINDING: if let b = CsBinding.fromData(d) { _ = vm.setCsBinding(slot: i, binding: b) }
-                    case VC.CS.SLOT_NAME: _ = vm.setCsName(slot: i, name: String(decoding: d.prefix { $0 != 0 }, as: UTF8.self))
-                    case VC.CS.IR_CMD: if let c = IrCommand.fromData(d) { _ = vm.setCsIrCommand(sub: i, command: c) }
-                    default: break
-                    }
-                }
-            }
-        }
-        var back: [String] = []
-        for rec in differing {
-            let now = readUntil(rec.0, rec.1, equals: rec.2 ?? Data(), timeout: 2)
-            if now == rec.2 { appSetOK.insert(rec.0.id) }
-            else { back.append("\(name(rec.0))@\(rec.1): \(hex(now)) want \(hex(rec.2))") }
-        }
-        // Safety net: whatever the app failed to put back is written raw, so
-        // the live edits survive even when the test has found a bug.
-        for rec in differing {
-            guard let d = rec.2, readData(rec.0, rec.1) != d else { continue }
-            if rec.0 == VC.CS.MACRO, let m = CsMacro.fromData(d) {
-                for (step, value) in m.steps.enumerated() {
-                    _ = transport.setAndWait(VC.CS.MACRO_STEP, value: UInt16(step << 8) | rec.1, data: value.toData())
-                }
-                _ = transport.setAndWait(VC.CS.MACRO_HEADER, value: rec.1, data: m.headerData())
-            } else {
-                _ = transport.setAndWait(rec.0, value: rec.1, data: d)
-            }
-        }
-        XCTAssertTrue(back.isEmpty, "live CS records not restored by the app: \(back)")
-        if !differing.isEmpty { XCTAssertEqual(csDirty(), true, "the restored live edits read as unsaved again") }
-        log("  CS live edits restored through the app: \(differing.count - back.count) of \(differing.count)"
-            + (back.isEmpty ? "" : "; NOT restored: \(back)"))
+        return nil
     }
 
     private func directory() -> Data? { readData(VC.STORE.DIRECTORY) }
@@ -1151,12 +1082,10 @@ final class LiveCommandSweepTests: XCTestCase {
     }
 
     /// The commands the plain sweep never sends: flash writes, presets,
-    /// factory reset, the generator and the CS save/revert/learn/fire actions.
+    /// Reset Sound, the generator and the CS learn/fire actions.
     /// Opt-in on its own (TEST_RUNNER_DSPI_FLASH_SWEEP=1).  Each change is
-    /// undone, the live image is put back with STORE.ALL_PARAMS, and the
-    /// directory, names and image must all match the start.  It persists two
-    /// things that were already live: the IO config (OUTPUT_CONFIG_SAVE) and,
-    /// when Control Surfaces had no unsaved changes, the CS config (CS.SAVE).
+    /// undone, the live sound is put back with STORE.ALL_PARAMS, and the
+    /// directory, names and image must all match the start.
     func testFlashCommands() throws {
         guard ProcessInfo.processInfo.environment["DSPI_FLASH_SWEEP"] == "1" else {
             throw XCTSkip("Opt-in: run with TEST_RUNNER_DSPI_FLASH_SWEEP=1 (writes flash on the board).")
@@ -1171,17 +1100,18 @@ final class LiveCommandSweepTests: XCTestCase {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
         }
 
+        seedSiggen()
         guard let bulk0 = readData(VC.STORE.ALL_PARAMS), Int(bulk0.count) == Int(BULK_PARAMS_SIZE),
               let dir0 = directory(), let active0 = readData(VC.STORE.PRESET_ACTIVE)?.first else {
             return XCTFail("could not snapshot the board")
         }
         shape = Shape(channels: Int(bulk0[2]), inputs: Int(bulk0[4]), outputs: Int(bulk0[3]))
         let name0 = readData(VC.SYS.DEVICE_NAME), source0 = readData(VC.INPUT.SOURCE_NAME, 1)
-        let startup0 = readData(VC.STORE.STARTUP), ocm0 = readData(VC.STORE.OUTPUT_CONFIG_MODE)
-        let mvm0 = readData(VC.ROUTE.MASTER_VOLUME_MODE), latency0 = readData(VC.OUTPUT.LATENCY)
-        let mv0 = readData(VC.ROUTE.MASTER_VOLUME), mvSaved0 = readData(VC.ROUTE.MASTER_VOLUME_SAVED)
+        let startup0 = readData(VC.STORE.STARTUP)
+        let latency0 = readData(VC.OUTPUT.LATENCY)
+        let policy0 = readData(VC.STORE.SAVE_POLICY), startVolume0 = readData(VC.ROUTE.STARTUP_VOLUME)
         let siggen0 = readData(VC.MEAS.SIGGEN_CONFIG)
-        // Settings outside the bulk image that a factory reset or preset load
+        // Settings outside the bulk image that Reset Sound or a preset load
         // could touch; all must read the same at the end.
         var watched: [(VendorCommand, UInt16)] = [(VC.CS.DISPLAY_CONFIG, 0), (VC.MEAS.RTA_CONFIG, 0),
             (VC.OUTPUT.DAC_MUTE_CONFIG, 0), (VC.XPORT.UART_CONFIG, 0), (VC.XPORT.I2C_CONFIG, 0)]
@@ -1214,18 +1144,16 @@ final class LiveCommandSweepTests: XCTestCase {
                 restore(VC.STORE.STARTUP, 0, s, "STARTUP")
             }
         }
-        if let m = ocm0?.first {
-            let other = m == 1 ? 0 : 1
-            if flashCheck("setOutputConfigMode", VC.STORE.OUTPUT_CONFIG_MODE, want: u8(UInt8(other)),
-                          { vm.setOutputConfigMode(other) }) {
-                restore(VC.STORE.OUTPUT_CONFIG_MODE, 0, Data([m]), "OUTPUT_CONFIG_MODE")
+        if let p = policy0.flatMap(SavePolicy.init(reply:)), let policy0 {
+            let other = SavePolicy(atSilence: !p.atSilence, seconds: p.seconds == 5 ? 6 : 5)
+            if flashCheck("setPolicy", VC.STORE.SAVE_POLICY, want: other.payload, { vm.saving.setPolicy(other) }) {
+                restore(VC.STORE.SAVE_POLICY, 0, policy0, "SAVE_POLICY")
             }
         }
-        if let m = mvm0?.first {
-            let other = m == 1 ? 0 : 1
-            if flashCheck("setMasterVolumeMode", VC.ROUTE.MASTER_VOLUME_MODE, want: u8(UInt8(other)),
-                          { vm.setMasterVolumeMode(other) }) {
-                restore(VC.ROUTE.MASTER_VOLUME_MODE, 0, Data([m]), "MASTER_VOLUME_MODE")
+        if let v = startVolume0.flatMap(StartupVolume.init(reply:)), let startVolume0 {
+            let other = StartupVolume(fixed: true, db: v.db == -27 ? -33 : -27)
+            if flashCheck("setStartupVolume", VC.ROUTE.STARTUP_VOLUME, want: other.payload, { vm.saving.setStartupVolume(other) }) {
+                restore(VC.ROUTE.STARTUP_VOLUME, 0, startVolume0, "STARTUP_VOLUME")
             }
         }
         if let l = latency0?.first,
@@ -1282,47 +1210,26 @@ final class LiveCommandSweepTests: XCTestCase {
             _ = flashCheck("setI2cCtrlConfig (own value)", VC.XPORT.I2C_CONFIG, want: raw, blocking: true,
                            { _ = vm.setI2cCtrlConfig(cfg) })
         }
-        // Master volume save: save a different live value, then put both back.
-        if let mv0, let mvSaved0 {
-            let probe: Float = mvSaved0 == f32(-27) ? -33 : -27
-            vm.setMasterVolume(probe)
-            _ = readUntil(VC.ROUTE.MASTER_VOLUME, 0, equals: f32(probe))
-            var ok = false
-            offMain { ok = vm.saveMasterVolume() }
-            XCTAssertTrue(ok, "saveMasterVolume")
-            if ok, readUntil(VC.ROUTE.MASTER_VOLUME_SAVED, 0, equals: f32(probe), timeout: 3) == f32(probe) {
-                flashOK.insert(VC.ROUTE.MASTER_VOLUME_SAVE.id)
-            } else {
-                XCTFail("MASTER_VOLUME_SAVED did not follow the save")
-            }
-            _ = transport.setAndWait(VC.ROUTE.MASTER_VOLUME, data: mvSaved0)
-            _ = readUntil(VC.ROUTE.MASTER_VOLUME, 0, equals: mvSaved0)
-            _ = transport.setAndWait(VC.ROUTE.MASTER_VOLUME_SAVE)
-            XCTAssertEqual(readUntil(VC.ROUTE.MASTER_VOLUME_SAVED, 0, equals: mvSaved0, timeout: 3), mvSaved0, "saved master volume restore")
-            restore(VC.ROUTE.MASTER_VOLUME, 0, mv0, "MASTER_VOLUME")
+        // Saving at once, and a hold that puts an edit back.
+        log("\n== Saving")
+        XCTAssertEqual(transport.setAndWait(VC.STORE.SAVE_NOW), .ok, "SAVE_NOW")
+        if saveState(until: { !$0.isPending }) != nil { flashOK.insert(VC.STORE.SAVE_NOW.id) }
+        else { XCTFail("still pending after SAVE_NOW") }
+        if let slotName = readData(VC.CS.SLOT_NAME, 3) {
+            var hold: DeviceSaveHold?
+            offMain { hold = try? DeviceSaveHold(self.transport) }
+            XCTAssertNotNil(hold, "SAVE_HOLD")
+            _ = transport.setAndWait(VC.CS.SLOT_NAME, value: 3, data: name32("Sweep Held"))
+            _ = readUntil(VC.CS.SLOT_NAME, 3, equals: name32("Sweep Held"))
+            var discarded = false
+            offMain { discarded = hold?.discard() ?? false }
+            let back = readUntil(VC.CS.SLOT_NAME, 3, equals: slotName, timeout: 3)
+            if discarded, back == slotName { flashOK.insert(VC.STORE.SAVE_HOLD.id) }
+            else { XCTFail("discard: \(discarded), name \(hex(back))") }
         }
 
-        // --- Control Surfaces: revert, save, IR learn, macro fire ---
+        // --- Control Surfaces: IR learn, macro fire ---
         log("\n== Control Surfaces actions")
-        let csClean = readData(VC.CS.STATUS).map { $0.count > 3 && $0[3] == 0 } ?? false
-        if csClean, let slotName = readData(VC.CS.SLOT_NAME, 3) {
-            _ = transport.setAndWait(VC.CS.SLOT_NAME, value: 3, data: name32("Sweep Preview"))
-            _ = readUntil(VC.CS.SLOT_NAME, 3, equals: name32("Sweep Preview"))
-            var status: UInt8 = 0xFF
-            offMain { status = vm.csRevert() }
-            let back = readUntil(VC.CS.SLOT_NAME, 3, equals: slotName, timeout: 3)
-            let clean = readData(VC.CS.STATUS).map { $0[3] == 0 } ?? false
-            if status == PIN_CONFIG_SUCCESS, back == slotName, clean { flashOK.insert(VC.CS.REVERT.id) }
-            else { XCTFail("csRevert: status \(status), name \(hex(back)), clean \(clean)") }
-            offMain { status = vm.csSave() }
-            if status == PIN_CONFIG_SUCCESS, readData(VC.CS.STATUS).map({ $0[3] == 0 }) == true {
-                flashOK.insert(VC.CS.SAVE.id)
-            } else {
-                XCTFail("csSave of an unchanged config: status \(status)")
-            }
-        } else {
-            csRevertSaveKeepingLiveEdits()
-        }
         var arm = CsIrLearnArmResult.locked
         offMain { arm = vm.csIrLearnArm() }
         switch arm {
@@ -1373,7 +1280,7 @@ final class LiveCommandSweepTests: XCTestCase {
             restore(VC.MEAS.SIGGEN_CONFIG, 0, siggen0, "SIGGEN_CONFIG")
         }
 
-        // --- Presets and factory reset, on an empty scratch slot ---
+        // --- Presets and Reset Sound, on an empty scratch slot ---
         log("\n== Presets")
         // An empty slot can still hold a name, and a delete clears it, so
         // prefer an unnamed one and put the name back otherwise.
@@ -1390,19 +1297,19 @@ final class LiveCommandSweepTests: XCTestCase {
                 XCTAssertEqual(readData(VC.STORE.PRESET_ACTIVE)?.first, UInt8(scratch), "a save makes the slot active")
                 if flashCheck("setPresetName", VC.STORE.PRESET_NAME, UInt16(scratch), want: name32("Sweep Scratch"),
                               { vm.setPresetName(slot: scratch, name: "Sweep Scratch") }) {}
-                offMain { status = vm.factoryReset() }
+                offMain { status = vm.resetSound() }
                 let reset = readData(VC.STORE.ALL_PARAMS)
                 if status == FLASH_OK {
-                    flashOK.insert(VC.STORE.FACTORY_RESET.id)
-                    log("  factory reset changed \(zip(bulk0, reset ?? Data()).filter { $0 != $1 }.count) bytes of the image")
+                    flashOK.insert(VC.STORE.RESET_SOUND.id)
+                    log("  Reset Sound changed \(zip(bulk0, reset ?? Data()).filter { $0 != $1 }.count) bytes of the image")
                 } else {
-                    XCTFail("factoryReset: status \(status)")
+                    XCTFail("resetSound: status \(status)")
                 }
                 offMain { status = vm.loadPreset(slot: scratch) }
                 if status == PRESET_OK, let loaded = readData(VC.STORE.ALL_PARAMS) {
                     flashOK.insert(VC.STORE.PRESET_LOAD.id)
                     let diffs = zip(bulk0, loaded).filter { $0 != $1 }.count
-                    log("  loading the scratch preset left \(diffs) bytes different from the start (the IO block when it is kept apart from presets)")
+                    log("  loading the scratch preset left \(diffs) bytes different from the start (device settings are not in presets)")
                 } else {
                     XCTFail("loadPreset(\(scratch)): status \(status)")
                 }
@@ -1419,15 +1326,13 @@ final class LiveCommandSweepTests: XCTestCase {
                 XCTAssertEqual(status, PRESET_OK, "reload the original preset \(active0)")
             }
         } else {
-            log("  no empty preset slot; preset save/load/delete and factory reset not sent")
+            log("  no empty preset slot; preset save/load/delete and Reset Sound not sent")
         }
         let put = rawSet(VC.STORE.ALL_PARAMS, data: bulk0)
         XCTAssertEqual(put, .ok, "STORE.ALL_PARAMS SET of the starting image")
         if put == .ok { flashOK.insert(VC.STORE.ALL_PARAMS.id) }
-        // The live IO block now equals the starting one, so saving it stores
-        // what was live when the run began.
-        if case .success = vm.saveOutputConfigResult() { flashOK.insert(VC.STORE.OUTPUT_CONFIG_SAVE.id) }
-        else { XCTFail("saveOutputConfigResult failed") }
+        XCTAssertEqual(transport.setAndWait(VC.STORE.SAVE_NOW), .ok, "SAVE_NOW at the end")
+        XCTAssertNotNil(saveState(until: { !$0.isPending }), "everything stored at the end")
 
         // --- Everything must be back ---
         let bulkEnd = readUntil(VC.STORE.ALL_PARAMS, 0, equals: bulk0, timeout: 3)
@@ -1900,8 +1805,6 @@ final class LiveCommandSweepTests: XCTestCase {
         expect("DIRECTORY occupied (u16 @0)", vm.presetOccupied, u16le(dir, 0))
         expect("DIRECTORY startup mode vs STORE.STARTUP @0", vm.presetStartupMode, startup.map { Int($0[0]) })
         expect("DIRECTORY default slot vs STORE.STARTUP @1", vm.presetDefaultSlot, startup.map { Int($0[1]) })
-        expect("DIRECTORY output config mode vs OUTPUT_CONFIG_MODE", vm.presetOutputConfigMode, readData(VC.STORE.OUTPUT_CONFIG_MODE).map { Int($0[0]) })
-        expect("DIRECTORY master volume mode vs MASTER_VOLUME_MODE", vm.presetMasterVolumeMode, readData(VC.ROUTE.MASTER_VOLUME_MODE).map { Int($0[0]) })
         expect("PRESET_ACTIVE", { vm.fetchPresetActive(); land(); return vm.activePresetSlot }(), readData(VC.STORE.PRESET_ACTIVE).map { Int($0[0]) })
         for slot in 0..<10 { vm.fetchPresetName(slot: slot) }
         for ch in 0..<vm.numChannels { vm.fetchChannelName(channel: ch) }

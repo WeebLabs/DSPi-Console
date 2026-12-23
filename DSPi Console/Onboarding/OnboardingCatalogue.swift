@@ -207,8 +207,8 @@ enum OnboardingCatalogue {
                        message: "Two volume controls share this spot and clicking the label above the slider enables you to switch between them. User Volume is the everyday control and chooses the amount by which your input source will be attenuated. Master Volume is stored on DSPi and has the final word on the highest volume that will actually come out of your speakers or headphones.",
                        anchor: "basics.volume",
                        applies: { _ in true }),
-        // Deliberately before presets: RAM versus flash is the concept people
-        // get wrong, and every later step depends on understanding it.
+        // Deliberately before presets: what the device stores by itself and what
+        // it does not is the part people get wrong, and later steps need it.
         //
         // No anchor on purpose.  The controls it describes are menu items,
         // which live outside the window and cannot be spotlit, so the card
@@ -216,11 +216,11 @@ enum OnboardingCatalogue {
         // half the story.
         OnboardingStep(id: "basics.saving", introducedIn: FirmwareVersion(1, 1, 6, 3),
                        phase: .basics, title: "Saving to the device",
-                       message: "This is the one thing worth reading twice. Changes take effect on the device immediately, but they live in memory until you commit them, and a power cycle loses anything uncommitted. Commit Parameters and Revert to Saved are both in the Tools menu. An asterisk beside the preset name means there is uncommitted work.",
+                       message: "This is the one thing worth reading twice. Every change works at once. Device settings, such as pins, controls and limiters, are then stored by the device itself. The sound is not: filters, the mixer and effects last until the power goes off, unless you save them to a preset. Save Preset and Revert to Saved are both in the Tools menu. An asterisk beside the preset name means its changes are not saved.",
                        applies: { _ in true }),
         OnboardingStep(id: "basics.presets", introducedIn: FirmwareVersion(1, 1, 6, 3),
                        phase: .basics, title: "Presets",
-                       message: "The device holds ten named presets, each a complete configuration you can name and switch between. Switching discards anything uncommitted, so commit first if you want to keep what you have been working on.",
+                       message: "The device holds ten named presets, each a complete sound you can name and switch between. Switching discards changes you have not saved, so save first if you want to keep what you have been working on.",
                        anchor: "basics.presets",
                        applies: { _ in true }),
         OnboardingStep(id: "basics.where-things-live", introducedIn: FirmwareVersion(1, 1, 6, 3),

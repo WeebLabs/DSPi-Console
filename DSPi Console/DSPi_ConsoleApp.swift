@@ -473,6 +473,17 @@ private enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
+    /// Pages that edit what the device stores, so they carry the save bar.
+    var isDevicePage: Bool {
+        switch self {
+        case .general, .softwareUpdate, .graphing, .spectrum, .advanced, .networking: return false
+        default: return true
+        }
+    }
+
+    /// Pages whose edits `SettingsHistory` records.
+    var hasUndo: Bool { self != .controlInterfaces && self != .wireless }
+
     /// Non-collapsible sidebar groups, in display order.
     static let groups: [(title: String, items: [SettingsCategory])] = [
         ("Application", [.general, .softwareUpdate, .advanced, .networking]),
@@ -575,19 +586,8 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
     }
 }
 
-/// Cross-page navigation signal for Settings — lets one page deep-link to a
-/// specific control on another (e.g. the persistence notice jumping to the
-/// Output Configuration option on the Global Parameters page).
-final class SettingsNavigator: ObservableObject {
-    static let shared = SettingsNavigator()
-    /// Set to the `.id` of the control to scroll to once its page appears.
-    @Published var scrollTarget: String?
-    private init() {}
-}
-
 struct SettingsView: View {
     @ObservedObject private var vm = AppState.shared.viewModel
-    @ObservedObject private var saveCoordinator = SettingsSaveCoordinator.shared
     /// Persisted so the window reopens on the page you left it on.
     @AppStorage("settingsSelectedTab") private var selection: SettingsCategory = .general
 
@@ -630,16 +630,11 @@ struct SettingsView: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             detailContent
-                // Shared save bar - appears on whatever page you're on while
-                // there are pending changes (global draft and/or live
-                // output-config edits not yet flashed).
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if saveCoordinator.hasPendingChanges {
-                        SettingsSaveBar()
-                            .transition(.move(edge: .bottom))
+                    if vm.isDeviceReady && selection.isDevicePage {
+                        DeviceSaveBar(saving: vm.saving, outputName: vm.outputName, offersUndo: selection.hasUndo)
                     }
                 }
-                .animation(.easeInOut(duration: 0.2), value: saveCoordinator.hasPendingChanges)
                 // Size the detail COLUMN (not just its content). NavigationSplitView's
                 // detail column has a large default minimum width; `.frame` only
                 // shrinks the content inside it, leaving the column - and thus the
@@ -1186,974 +1181,6 @@ struct SoftwareUpdateSettingsTab: View {
     }
 }
 
-// MARK: - Global Settings Tab
-//
-// Houses every setting that lives in the device's flash directory
-// (board-level configuration that doesn't travel with presets).
-// Unlike the rest of the Settings tabs, edits here are staged in a
-// local draft and not pushed to the firmware until the user clicks
-// Save — that way the firmware's directory sector isn't written on
-// every individual picker change.
-//
-// Settings included:
-//   • Startup Preset (mode + default slot)
-//   • Master Volume persistence mode
-//   • Output Configuration persistence mode (independent / with-preset)
-//   • DAC Hardware Mute config (enable / polarity / pin / hold / release)
-struct GlobalSettingsDraft: Equatable {
-    var presetStartupMode: Int
-    var presetDefaultSlot: Int
-    var presetMasterVolumeMode: Int
-    var presetOutputConfigMode: Int
-    var dacHwMuteConfig: DacHwMuteConfig
-    /// Requested option ID; 0 on firmware without the setting.
-    var outputLatencyId: UInt8
-
-    static func from(_ vm: DSPViewModel) -> GlobalSettingsDraft {
-        GlobalSettingsDraft(
-            presetStartupMode:      vm.presetStartupMode,
-            presetDefaultSlot:      vm.presetDefaultSlot,
-            presetMasterVolumeMode: vm.presetMasterVolumeMode,
-            presetOutputConfigMode: vm.presetOutputConfigMode,
-            dacHwMuteConfig:        vm.dacHwMuteConfig,
-            outputLatencyId:        vm.outputLatencySupported ? vm.outputLatencyStatus.requestedId : 0
-        )
-    }
-}
-
-/// Snapshot of the device-global output configuration (pins, output types, I2S
-/// clocks, S/PDIF RX). These edits apply live to RAM; this captures a baseline
-/// so we can detect/revert changes that haven't been flashed yet.
-struct OutputConfigSnapshot: Equatable {
-    var limiterOutputs: [LimiterOutputSettings]
-    var decodeConfig: DecodeConfig
-    var outputPins: [UInt8]
-    var outputPinsR: [UInt8]
-    var pwmLevels: [UInt8]
-    var outputSlotTypes: [UInt8]
-    var i2sBckPin: UInt8
-    var mckEnabled: Bool
-    var mckPin: UInt8
-    var mckMultiplier: Int
-    var spdifRxPin: UInt8
-    var spdifRxPinsExt: [UInt8]
-    var spdifRxEnabled: Bool
-    var spdifRxCount: Int
-    var i2sInputEnabled: Bool
-    var i2sRxPins: [UInt8]
-    var i2sInputChannels: Int
-    var i2sInputRateHz: UInt32
-    var i2sClockMode: UInt8
-    var i2sClockPinMode: UInt8
-    var i2sBckPinSlave: UInt8
-    var adatEnabled: Bool
-    var adatPin: UInt8
-}
-
-/// App-lifetime owner of pending (unsaved) Settings changes, so the save bar
-/// survives navigation between pages and the Settings window being closed and
-/// reopened. Independent categories of pending change:
-///
-///  - Global parameters: staged in `globalDraft` and not applied until saved
-///    (the firmware setters apply + persist on Save).
-///  - Output config (independent mode only): pin/type/clock/RX, output
-///    limiter and AC-3 / DTS decode edits apply LIVE to RAM as they're made; "dirty" means they
-///    haven't been flashed yet.
-///    Save calls `saveOutputConfig()`; Revert re-applies the captured baseline.
-///  - Input source and board names: typed into `sourceNameEdits` and
-///    `deviceNameEdit`, written on Save.
-///
-/// One Save / one Revert acts on whatever is pending. Dirtiness is gated on
-/// actual user edits, so fresh device data (on connect) never looks unsaved.
-final class SettingsSaveCoordinator: ObservableObject {
-    static let shared = SettingsSaveCoordinator()
-    private var vm: DSPViewModel { AppState.shared.viewModel }
-
-    // Category B - Global Parameters
-    @Published var globalDraft: GlobalSettingsDraft
-    /// True once the user has edited the global draft since the last clean point.
-    @Published var globalUserEdited = false
-
-    // Category A - Output config (live edits, flash on save)
-    @Published var outputConfigDirty = false
-    private var outputBaseline: OutputConfigSnapshot
-
-    // Category C - Control Surfaces (live preview, flash on save; spec §3.5).
-    // The device owns the dirty flag, so there is no draft to hold here.
-    /// True while any deferred Control Surfaces operation is in flight (apply,
-    /// IR learn, save, revert). They share one device status channel (spec
-    /// §3.2), so every UI that can start one serializes on this.
-    @Published private(set) var csBusy = false
-    /// Backing count for `csBusy`. A count, not a bool: the page and this
-    /// coordinator both start operations, and the page's view can be torn down
-    /// mid-flight - a bool would let that re-enable Save during a flash write.
-    private var csOpsInFlight = 0
-    /// Bumped after a Control Surfaces revert lands, so the page can re-seed its
-    /// drafts from the restored config.
-    @Published private(set) var csReloadToken = 0
-
-    // Category D - Input source and board names: typed edits stay here until
-    // Save, which sends every changed name back to back so the device can
-    // usually write them in one flash pass.
-    /// Edited text by source ID. A source with no entry shows its stored name.
-    @Published var sourceNameEdits: [Int: String] = [:]
-    /// Edited board name; nil shows the stored one.
-    @Published var deviceNameEdit: String?
-    /// Edited VBAN stream name (Settings > Inputs); nil shows the stored one.  Written by
-    /// WirelessSwitches, which holds the stored name, so this keeps only the text.
-    @Published var vbanNameEdit: String?
-
-    /// Serial of the device the pending state belongs to. When the selection
-    /// moves to a *different* device, pending edits are discarded - the draft
-    /// and baseline were captured from the old device and must never be
-    /// saved/reverted onto the new one. A re-plug of the same unit keeps them.
-    private var lastDeviceSerial: String?
-    private var cancellables = Set<AnyCancellable>()
-
-    private init() {
-        let vm = AppState.shared.viewModel
-        globalDraft = GlobalSettingsDraft.from(vm)
-        outputBaseline = SettingsSaveCoordinator.snapshot(vm)
-        lastDeviceSerial = vm.selectedDevice?.serial
-
-        // Watch device identity. This also covers switches that bypass
-        // DSPViewModel.switchToDevice (e.g. the auto-switch to a surviving
-        // device when the selected one is unplugged).
-        vm.$selectedDevice
-            .receive(on: RunLoop.main)
-            .sink { [weak self] device in
-                self?.noteSelectedDevice(device)
-            }
-            .store(in: &cancellables)
-    }
-
-    private func noteSelectedDevice(_ device: DSPiDevice?) {
-        // nil means all devices are gone; keep the last identity so a re-plug
-        // of the same unit preserves any pending edits.
-        guard let serial = device?.serial else { return }
-        guard let last = lastDeviceSerial else {
-            lastDeviceSerial = serial
-            return
-        }
-        if serial != last {
-            lastDeviceSerial = serial
-            resetForNewDevice()
-        }
-    }
-
-    /// Discard all pending state when the selection moves to another device.
-    /// The re-seeded draft may briefly hold the old device's values (the new
-    /// device's fetch is still in flight); fetchAll's completion refresh
-    /// replaces them, and nothing is dirty in the meantime.
-    // `csBusy` is deliberately not reset here: in-flight operations release
-    // their own claim, and zeroing the count would let a late release clear a
-    // claim taken for the new device.
-    /// A backup restore rewrote every setting these drafts hold, so pending
-    /// edits no longer describe anything.  Main thread.
-    func discardPendingAfterRestore() {
-        resetForNewDevice()
-    }
-
-    private func resetForNewDevice() {
-        globalUserEdited = false
-        outputConfigDirty = false
-        sourceNameEdits = [:]
-        deviceNameEdit = nil
-        vbanNameEdit = nil
-        globalDraft = GlobalSettingsDraft.from(vm)
-        outputBaseline = SettingsSaveCoordinator.snapshot(vm)
-    }
-
-    private static func snapshot(_ vm: DSPViewModel) -> OutputConfigSnapshot {
-        OutputConfigSnapshot(
-            limiterOutputs: vm.limiter.outputs,
-            decodeConfig: vm.decodeConfig,
-            outputPins: vm.outputPins,
-            outputPinsR: vm.outputPinsR,
-            pwmLevels: vm.pwmLevels,
-            outputSlotTypes: vm.outputSlotTypes,
-            i2sBckPin: vm.i2sBckPin,
-            mckEnabled: vm.mckEnabled,
-            mckPin: vm.mckPin,
-            mckMultiplier: vm.mckMultiplier,
-            spdifRxPin: vm.spdifRxPin,
-            spdifRxPinsExt: vm.spdifRxPinsExt,
-            spdifRxEnabled: vm.spdifRxEnabled,
-            spdifRxCount: vm.spdifRxCount,
-            i2sInputEnabled: vm.i2sInputEnabled,
-            i2sRxPins: vm.i2sRxPins,
-            i2sInputChannels: vm.i2sInputChannels,
-            i2sInputRateHz: vm.i2sInputRateHz,
-            i2sClockMode: vm.i2sClockMode,
-            i2sClockPinMode: vm.i2sClockPinMode,
-            i2sBckPinSlave: vm.i2sBckPinSlave,
-            adatEnabled: vm.adatEnabled,
-            adatPin: vm.adatPin
-        )
-    }
-
-    // MARK: Dirty state
-
-    var globalDirty: Bool { globalUserEdited && globalDraft != GlobalSettingsDraft.from(vm) }
-    var outputDirty: Bool {
-        outputConfigDirty && vm.presetOutputConfigMode == OUTPUT_CONFIG_MODE_INDEPENDENT
-    }
-    /// Control Surfaces applies are live-only previews until CS.SAVE; the
-    /// device reports the unsaved state, so this is just a passthrough.
-    var csDirty: Bool { vm.controlSurfacesSupported && vm.csDirty }
-    /// Edited source names that differ from the stored ones, trimmed as saved.
-    var pendingSourceNames: [Int: String] {
-        var out: [Int: String] = [:]
-        for (src, text) in sourceNameEdits where vm.inputSourceNames.indices.contains(src) {
-            let trimmed = text.trimmingCharacters(in: .whitespaces)
-            if trimmed != vm.inputSourceNames[src] { out[src] = trimmed }
-        }
-        return out
-    }
-    var sourceNamesDirty: Bool { vm.inputSourceNamesSupported && !pendingSourceNames.isEmpty }
-    /// The edited board name when it differs from the stored one, trimmed as saved.
-    var pendingDeviceName: String? {
-        guard let text = deviceNameEdit else { return nil }
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        return trimmed == vm.deviceName ? nil : trimmed
-    }
-    var deviceNameDirty: Bool { vm.deviceNameSupported && pendingDeviceName != nil }
-    /// The edited VBAN stream name when it differs from the name the device reports.
-    var pendingVbanName: String? {
-        guard let edit = vbanNameEdit, let stored = AppState.shared.wirelessSwitches.vbanName else { return nil }
-        return edit == (AppState.shared.wirelessSwitches.vbanNamePending.name ?? stored.inEffect) ? nil : edit
-    }
-    var vbanNameDirty: Bool { pendingVbanName != nil }
-    var hasPendingChanges: Bool {
-        globalDirty || outputDirty || csDirty || sourceNamesDirty || deviceNameDirty || vbanNameDirty
-    }
-
-    /// Binding for the VBAN stream name field, with the same draft rules as the names above.
-    func vbanNameBinding(stored: String) -> Binding<String> {
-        Binding(
-            get: { self.vbanNameEdit ?? stored },
-            set: { new in
-                let clean = VbanStreamName.sanitize(new)
-                self.vbanNameEdit = clean == stored ? nil : clean
-            }
-        )
-    }
-
-    // MARK: Control Surfaces operation gate
-
-    /// Claim the shared Control Surfaces status channel for one deferred
-    /// operation. Main thread only. Every path that ends the operation -
-    /// including the ones that abandon it (failed arm, cancel, device switch) -
-    /// must release exactly once, or the bar's Save stays disabled for good.
-    func beginCsOperation() {
-        csOpsInFlight += 1
-        csBusy = true
-    }
-
-    /// Release one claim taken by `beginCsOperation()`. Main thread only.
-    func endCsOperation() {
-        csOpsInFlight = max(0, csOpsInFlight - 1)
-        csBusy = csOpsInFlight > 0
-    }
-
-    // MARK: Global draft editing
-
-    /// Binding for a global-draft field that marks the draft user-edited on write.
-    func draftBinding<T>(_ keyPath: WritableKeyPath<GlobalSettingsDraft, T>) -> Binding<T> {
-        Binding(
-            get: { self.globalDraft[keyPath: keyPath] },
-            set: { self.globalDraft[keyPath: keyPath] = $0; self.globalUserEdited = true }
-        )
-    }
-
-    /// Re-sync the draft to the device's current values (for display) when the
-    /// user hasn't edited it - called when the Global page appears / reconnects.
-    func refreshGlobalDraftIfClean() {
-        if !globalUserEdited { globalDraft = GlobalSettingsDraft.from(vm) }
-    }
-
-    // MARK: Source-name editing
-
-    /// Binding for one source's name field. Typing only edits the draft; an
-    /// entry that matches the stored name again is dropped.
-    func sourceNameBinding(_ source: Int) -> Binding<String> {
-        Binding(
-            get: { self.sourceNameEdits[source] ?? self.storedSourceName(source) },
-            set: { new in
-                let clean = DSPViewModel.sanitizeInputSourceName(new)
-                self.sourceNameEdits[source] = clean == self.storedSourceName(source) ? nil : clean
-            }
-        )
-    }
-
-    private func storedSourceName(_ source: Int) -> String {
-        vm.inputSourceNames.indices.contains(source) ? vm.inputSourceNames[source] : ""
-    }
-
-    /// Binding for the board name field, with the same draft rules.
-    var deviceNameBinding: Binding<String> {
-        Binding(
-            get: { self.deviceNameEdit ?? self.vm.deviceName },
-            set: { new in
-                let clean = DSPViewModel.sanitizeInputSourceName(new)
-                self.deviceNameEdit = clean == self.vm.deviceName ? nil : clean
-            }
-        )
-    }
-
-    // MARK: Output-config editing
-
-    /// Call at the start of any output-config edit. On the first edit since the
-    /// last clean point (independent mode only), captures the pre-edit committed
-    /// config as the revert baseline.
-    func beginOutputEdit() {
-        guard vm.presetOutputConfigMode == OUTPUT_CONFIG_MODE_INDEPENDENT else { return }
-        if !outputConfigDirty {
-            outputBaseline = SettingsSaveCoordinator.snapshot(vm)
-            outputConfigDirty = true
-        }
-    }
-
-    // MARK: Save / Revert
-
-    func save() {
-        let doGlobal = globalDirty
-        let doOutput = outputDirty
-        let doCs = csDirty
-        let names = sourceNamesDirty ? pendingSourceNames : [:]
-        let sentEdits = sourceNameEdits
-        let boardName = deviceNameDirty ? pendingDeviceName : nil
-        let sentBoardEdit = deviceNameEdit
-        if let vbanName = pendingVbanName {
-            // Its own radio queue write; a refusal keeps the edit and shows under the field.
-            AppState.shared.wirelessSwitches.writeVbanName(vbanName) {
-                if AppState.shared.wirelessSwitches.vbanNameError == nil, self.vbanNameEdit == vbanName {
-                    self.vbanNameEdit = nil
-                }
-            }
-        }
-        guard doGlobal || doOutput || doCs || !names.isEmpty || boardName != nil else { return }
-        if doCs { beginCsOperation() }
-        let pending = globalDraft
-        let deviceState = GlobalSettingsDraft.from(vm)
-        let vm = self.vm
-        // Scope the save to the device it was issued for; if a switch lands
-        // mid-sequence, stop rather than write the remainder to the new
-        // device (noteSelectedDevice has already reset the pending state).
-        let generation = vm.transport.generation
-        DispatchQueue.global(qos: .userInitiated).async {
-            // Every exit releases the claim, or the shared bar's buttons stay
-            // disabled after a save abandoned by a device switch.
-            defer { if doCs { DispatchQueue.main.async { self.endCsOperation() } } }
-            guard vm.transport.generation == generation else { return }
-            if doGlobal {
-                if pending.presetStartupMode != deviceState.presetStartupMode
-                    || pending.presetDefaultSlot != deviceState.presetDefaultSlot {
-                    vm.setPresetStartup(mode: pending.presetStartupMode, defaultSlot: pending.presetDefaultSlot)
-                }
-                if pending.presetMasterVolumeMode != deviceState.presetMasterVolumeMode {
-                    vm.setMasterVolumeMode(pending.presetMasterVolumeMode)
-                }
-                if pending.presetOutputConfigMode != deviceState.presetOutputConfigMode {
-                    vm.setOutputConfigMode(pending.presetOutputConfigMode)
-                }
-                if pending.dacHwMuteConfig != deviceState.dacHwMuteConfig {
-                    vm.setDacHwMuteConfig(pending.dacHwMuteConfig)
-                }
-                if pending.outputLatencyId != deviceState.outputLatencyId, pending.outputLatencyId != 0 {
-                    vm.setOutputLatency(pending.outputLatencyId)
-                }
-            }
-            if doOutput {
-                guard vm.transport.generation == generation else { return }
-                _ = vm.saveOutputConfig()
-            }
-            // Control Surfaces persists its whole live config in one directory
-            // write (spec §3.5); `csDirty` clears from the device's own flag, so
-            // a failed save simply leaves the bar up for a retry.
-            if doCs, vm.transport.generation == generation {
-                _ = vm.csSave()
-            }
-            for (src, name) in names.sorted(by: { $0.key < $1.key }) {
-                guard vm.transport.generation == generation else { return }
-                vm.setInputSourceName(source: src, name: name)
-            }
-            if let boardName, vm.transport.generation == generation {
-                vm.setDeviceName(boardName)
-            }
-            DispatchQueue.main.async {
-                guard vm.transport.generation == generation else { return }
-                // Keep any field edited again while the save was in flight.
-                for (src, text) in sentEdits where self.sourceNameEdits[src] == text {
-                    self.sourceNameEdits[src] = nil
-                }
-                if boardName != nil, self.deviceNameEdit == sentBoardEdit {
-                    self.deviceNameEdit = nil
-                }
-                self.globalUserEdited = false
-                self.outputConfigDirty = false
-                self.globalDraft = GlobalSettingsDraft.from(vm)
-            }
-        }
-    }
-
-    func revert() {
-        sourceNameEdits = [:]
-        deviceNameEdit = nil
-        vbanNameEdit = nil
-        if globalDirty {
-            globalUserEdited = false
-            globalDraft = GlobalSettingsDraft.from(vm)
-        }
-        if csDirty { revertControlSurfaces() }
-        if outputDirty {
-            let base = outputBaseline
-            let vm = self.vm
-            // Scope the restore to the device the baseline was captured from:
-            // if a switch lands mid-sequence, the remaining pin/clock writes
-            // must not reconfigure the newly selected device.
-            let generation = vm.transport.generation
-            DispatchQueue.global(qos: .userInitiated).async {
-                func stillCurrent() -> Bool { vm.transport.generation == generation }
-                guard stillCurrent() else { return }
-                // Restore the live config to the baseline through the shared
-                // routine: releases, stores, moves and starts in the order the
-                // pin rules need, and swaps pins through a free one if needed.
-                let current = DispatchQueue.main.sync { vm.currentPinIOConfig() }
-                var target = current
-                if current.slotTypes != nil { target.slotTypes = Array(base.outputSlotTypes.prefix(vm.numOutputSlots)) }
-                if current.outputPins != nil { target.outputPins = Array(base.outputPins.prefix(vm.numOutputSlots)) }
-                if current.outputPinsR != nil { target.outputPinsR = Array(base.outputPinsR.prefix(vm.numOutputSlots)) }
-                if current.pwmLevels != nil { target.pwmLevels = Array(base.pwmLevels.prefix(vm.numOutputSlots)) }
-                target.inputSource = nil
-                if current.bckPins != nil {
-                    target.bckPins = [base.i2sBckPin, base.i2sBckPinSlave]
-                    target.mckEnabled = base.mckEnabled
-                    target.mckPin = base.mckPin
-                    target.mckMultiplier = base.mckMultiplier
-                }
-                if current.clockPinMode != nil { target.clockPinMode = base.i2sClockPinMode }
-                if current.clockMode != nil { target.clockMode = base.i2sClockMode }
-                if let pins = current.spdifPins {
-                    target.spdifPins = pins.indices.map { i in
-                        i == 0 ? base.spdifRxPin : (i - 1 < base.spdifRxPinsExt.count ? base.spdifRxPinsExt[i - 1] : pins[i])
-                    }
-                    target.spdifEnabled = base.spdifRxEnabled
-                    target.spdifCount = min(base.spdifRxCount, pins.count)
-                }
-                if let pins = current.i2sRxPins {
-                    target.i2sEnabled = base.i2sInputEnabled
-                    target.i2sChannels = base.i2sInputChannels
-                    target.i2sRxPins = pins.indices.map { $0 < base.i2sRxPins.count ? base.i2sRxPins[$0] : pins[$0] }
-                    target.i2sRate = base.i2sInputRateHz
-                }
-                if current.adatPin != nil {
-                    target.adatPin = base.adatPin
-                    target.adatEnabled = base.adatEnabled
-                }
-                // Not part of the baseline: leave as they are.
-                target.adatInPin = nil
-                target.adatInClockMode = nil
-                target.adatInEnabled = nil
-                let routine = vm.applyPinIO(current: current, target: target)
-                guard stillCurrent() else { return }
-                if !routine.problems.isEmpty {
-                    DeviceRefusal.notice.show("Revert could not restore everything",
-                                              detail: (routine.problems + routine.notes).joined(separator: "\n"))
-                } else if !routine.notes.isEmpty {
-                    DeviceRefusal.notice.show(routine.notes[0], detail: routine.notes.joined(separator: "\n"))
-                }
-                DispatchQueue.main.async {
-                    guard stillCurrent() else { return }
-                    // Output limiters last, on main: their setters publish.
-                    if vm.firmwareSupportsLimiter {
-                        var targets: [Int: LimiterOutputSettings] = [:]
-                        for k in 0..<min(vm.numOutputChannels, base.limiterOutputs.count)
-                        where vm.limiter.outputs[k] != base.limiterOutputs[k] {
-                            targets[k] = base.limiterOutputs[k]
-                        }
-                        if !targets.isEmpty { vm.applyLimiterSettings(targets) }
-                    }
-                    vm.setDecodeConfig(base.decodeConfig)
-                    self.outputConfigDirty = false
-                }
-            }
-        }
-    }
-
-    /// Discard the Control Surfaces live preview (CS.REVERT; spec §3.5).
-    /// The device restores the stored bindings, names, and IR commands and
-    /// clears `dirty`; `csReloadToken` then tells the page to re-seed its
-    /// drafts from what came back.
-    private func revertControlSurfaces() {
-        beginCsOperation()
-        let vm = self.vm
-        let generation = vm.transport.generation
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer {
-                DispatchQueue.main.async {
-                    self.endCsOperation()
-                    self.csReloadToken &+= 1
-                }
-            }
-            guard vm.transport.generation == generation else { return }
-            _ = vm.csRevert()
-        }
-    }
-}
-
-/// Shared save/revert bar shown at the bottom of any Settings page while there
-/// are pending changes (global draft, live output-config edits, and/or the
-/// Control Surfaces live preview, none yet flashed). One Save / one Revert acts
-/// on whatever is pending, so pages never stack bars of their own.
-struct SettingsSaveBar: View {
-    @ObservedObject var coordinator = SettingsSaveCoordinator.shared
-    @ObservedObject var vm = AppState.shared.viewModel
-
-    /// True when the only pending change is the Control Surfaces live preview.
-    private var csOnly: Bool {
-        coordinator.csDirty && !coordinator.globalDirty && !coordinator.outputDirty
-            && !coordinator.sourceNamesDirty && !coordinator.deviceNameDirty && !coordinator.vbanNameDirty
-    }
-
-    /// Control Surfaces changes are already live, so say so when that is all
-    /// that's pending; anything else is a plain not-yet-written-to-flash edit.
-    private var subtitle: String {
-        csOnly ? "Your controls are live now; saving keeps them across a reboot."
-               : "Saving writes these settings to the device's flash."
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.circle.fill")
-                    .foregroundColor(.orange)
-                    .font(.caption)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Unsaved changes")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-            }
-            Spacer(minLength: 8)
-            if coordinator.csBusy { ProgressView().controlSize(.small) }
-            // Revert stays available offline because the global draft is
-            // app-side; a Control Surfaces revert is a device operation, so
-            // offline it would silently do nothing when it's all that's pending.
-            Button("Revert") { coordinator.revert() }
-                .disabled(coordinator.csBusy || (csOnly && !vm.isDeviceConnected))
-            Button("Save") { coordinator.save() }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
-                .disabled(coordinator.csBusy || !vm.isDeviceConnected)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
-        }
-    }
-}
-
-struct GlobalSettingsTab: View {
-    @ObservedObject private var vm = AppState.shared.viewModel
-    @ObservedObject private var linkStatus = AppState.shared.linkStatus
-    @ObservedObject private var navigator = SettingsNavigator.shared
-    @ObservedObject private var coordinator = SettingsSaveCoordinator.shared
-
-    /// Read access to the shared global-params draft. Edits go through
-    /// `coordinator.draftBinding(...)` so they're tracked centrally.
-    private var draft: GlobalSettingsDraft { coordinator.globalDraft }
-
-    private var muteWiredOnly: Bool { !linkStatus.isAvailable(VC.OUTPUT.DAC_MUTE_CONFIG, set: true) }
-
-    private func slotLabel(_ slot: Int) -> String {
-        let display = slot + 1
-        let name: String
-        if vm.isPresetOccupied(slot) {
-            let trimmed = vm.presetNames[slot].trimmingCharacters(in: .whitespacesAndNewlines)
-            name = trimmed.isEmpty ? "Preset \(slot + 1)" : trimmed
-        } else {
-            name = "Empty"
-        }
-        return "\(display): \(name)"
-    }
-
-    var body: some View {
-        ScrollViewReader { proxy in
-        Form {
-            // MARK: Device Name
-            if vm.deviceNameSupported {
-                Section {
-                    HStack(spacing: 10) {
-                        Image(systemName: "tag")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .frame(width: 16)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Name")
-                            Text(vm.selectedDevice.map { "Serial \($0.serial)" } ?? "")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer(minLength: 12)
-                        DraftNameField(name: coordinator.deviceNameBinding,
-                                       edited: coordinator.pendingDeviceName != nil,
-                                       clearHelp: "Remove the name")
-                    }
-                    .padding(.vertical, 2)
-                } header: {
-                    Label("Device Name", systemImage: "cpu")
-                } footer: {
-                    Text("Stored on the device, so it keeps this name on any computer or DSPi Link hub. Shown in the device picker and on the front panel.")
-                        .font(.caption2).foregroundColor(.secondary)
-                }
-            }
-
-            // MARK: Startup Preset
-            Section {
-                Picker("Mode", selection: coordinator.draftBinding(\.presetStartupMode)) {
-                    Text("Specified Default").tag(0)
-                    Text("Last Used").tag(1)
-                }
-
-                if draft.presetStartupMode == 0 {
-                    Picker("Default Preset", selection: coordinator.draftBinding(\.presetDefaultSlot)) {
-                        ForEach(0..<10, id: \.self) { slot in
-                            Text(slotLabel(slot)).tag(slot)
-                        }
-                    }
-                }
-
-                Text("Choose which preset loads when the device powers on.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            } header: {
-                Label("Startup Preset", systemImage: "power")
-            }
-
-            // MARK: External Mute Control (DAC Hardware Mute — firmware-gated)
-            if vm.dacHwMuteSupported {
-                Section {
-                    if muteWiredOnly { WiredOnlyCaption() }
-                    // Changing the pin or polarity retargets/reasserts the mute
-                    // line while the DAC is running, which can drive a loud
-                    // transient straight into the amplifier.
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.orange)
-                            .frame(width: 16)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Adjust only with audio stopped")
-                                .font(.callout.weight(.semibold))
-                            Text("Changing these settings while audio is playing can send a loud pop or full-level transient to your amplifier and speakers. Stop playback before making changes.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-
-                    Toggle(isOn: Binding(
-                        get: { draft.dacHwMuteConfig.enabled },
-                        set: { newVal in
-                            coordinator.globalDraft.dacHwMuteConfig.enabled = newVal
-                            // A board that never stored a mute config reads back
-                            // a hold of 0, which the device refuses on enable
-                            // (1-500 ms): start from the firmware default.
-                            if newVal && coordinator.globalDraft.dacHwMuteConfig.holdMs < DAC_HW_MUTE_HOLD_MIN_MS {
-                                coordinator.globalDraft.dacHwMuteConfig.holdMs = 5
-                            }
-                            // Enabling with no pin is nonsensical - auto-assign
-                            // the first available GPIO so the user doesn't see an
-                            // empty picker the moment they flip the switch on.
-                            if newVal && coordinator.globalDraft.dacHwMuteConfig.pin == DAC_HW_MUTE_PIN_NONE {
-                                if let firstFree = vm.pinMap.snapshot.avail[.dacMute]?.freePins().first {
-                                    coordinator.globalDraft.dacHwMuteConfig.pin = firstFree
-                                }
-                            }
-                            coordinator.globalUserEdited = true
-                        }
-                    )) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Enable Automatic Mute")
-                                .font(.body)
-                            Text("Briefly mute an external DAC or amplifier to suppress loud pops during system state changes.")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-                    .watchesPinMap(vm)
-                    .disabled(muteWiredOnly)
-
-                    if draft.dacHwMuteConfig.enabled {
-                        HStack {
-                            Image(systemName: "bolt.horizontal")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .frame(width: 16)
-                            Text("Polarity")
-                            Spacer()
-                            Picker("", selection: coordinator.draftBinding(\.dacHwMuteConfig.activeLow)) {
-                                Text("Active Low").tag(true)
-                                Text("Active High").tag(false)
-                            }
-                            .labelsHidden()
-                            .fixedSize()
-                            .disabled(muteWiredOnly)
-                        }
-
-                        HStack {
-                            Image(systemName: "speaker.slash")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .frame(width: 16)
-                            Text("Mute Pin")
-                            Spacer()
-                            // No "None" entry - the enable toggle is the
-                            // master switch.  The picker only shows while the
-                            // draft is enabled, and the apply claims the pin,
-                            // so held pins are shown but cannot be picked.
-                            PinPopUpButton(
-                                choices: vm.pinChoices(vm.pinMap.snapshot.avail[.dacMute], mode: .claim,
-                                                       function: .dacMute,
-                                                       current: draft.dacHwMuteConfig.pin == DAC_HW_MUTE_PIN_NONE
-                                                           ? nil : draft.dacHwMuteConfig.pin),
-                                selection: draft.dacHwMuteConfig.pin == DAC_HW_MUTE_PIN_NONE ? nil : draft.dacHwMuteConfig.pin,
-                                enabled: vm.pinEditUnavailableReason(.dacMute) == nil
-                            ) { pin in
-                                coordinator.globalDraft.dacHwMuteConfig.pin = pin
-                                coordinator.globalUserEdited = true
-                            }
-                            .help(vm.pinEditUnavailableReason(.dacMute) ?? "")
-                            .frame(width: 92)
-                        }
-
-                        // Hold / release timing, staged in the draft.
-                        globalMsPicker(label: "Hold Time",
-                                       tooltip: "Mute-attack wait before clock-stop",
-                                       options: [5, 10, 20, 50, 100],
-                                       binding: coordinator.draftBinding(\.dacHwMuteConfig.holdMs))
-                            .disabled(muteWiredOnly)
-
-                        globalMsPicker(label: "Release Time",
-                                       tooltip: "Wait after un-mute before audio resumes",
-                                       options: [0, 5, 10, 20, 50, 100],
-                                       binding: coordinator.draftBinding(\.dacHwMuteConfig.releaseMs))
-                            .disabled(muteWiredOnly)
-
-                        HStack {
-                            Image(systemName: "play.circle")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .frame(width: 16)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Test")
-                                Text("Toggle automatic mute for one second to confirm hardware configuration.")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Button("Start") {
-                                DispatchQueue.global(qos: .userInitiated).async {
-                                    _ = vm.testDacHwMute()
-                                }
-                            }
-                            .disabled(vm.dacHwMuteConfig.pin == DAC_HW_MUTE_PIN_NONE
-                                      || !vm.dacHwMuteConfig.enabled
-                                      || coordinator.globalDirty)
-                            .help(coordinator.globalDirty
-                                  ? "Save your changes first to test the mute pin."
-                                  : "Begins one-second test.")
-                        }
-                    }
-                } header: {
-                    Label("External Mute Control", systemImage: "speaker.slash")
-                }
-            }
-
-            // MARK: Output Latency (firmware-gated)
-            if vm.outputLatencySupported && !vm.outputLatencyOptions.isEmpty {
-                Section {
-                    Picker("Target", selection: latencyDraftBinding) {
-                        ForEach(vm.outputLatencyOptions) { option in
-                            Text(latencyOptionLabel(option)).tag(option.id)
-                        }
-                        if !vm.outputLatencyOptions.contains(where: { $0.id == draft.outputLatencyId }) {
-                            Text("-").tag(draft.outputLatencyId)
-                        }
-                    }
-
-                    Text(latencyCaption)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } header: {
-                    Label("Latency", systemImage: "timer")
-                }
-            }
-
-            // MARK: Master Volume Persistence
-            Section {
-                Picker("Mode", selection: coordinator.draftBinding(\.presetMasterVolumeMode)) {
-                    Text("Independent").tag(MASTER_VOLUME_MODE_INDEPENDENT)
-                    Text("With Preset").tag(MASTER_VOLUME_MODE_WITH_PRESET)
-                }
-
-                if draft.presetMasterVolumeMode == MASTER_VOLUME_MODE_INDEPENDENT {
-                    Text("Master volume is stored on the device independently of presets and applied at boot. Loading a preset never changes it.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                } else {
-                    Text("Master volume is part of each preset. Saved with the preset, restored on preset load.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            } header: {
-                Label("Master Volume", systemImage: "speaker.wave.2")
-            }
-
-            // MARK: Output Configuration Persistence
-            Section {
-                Picker("Mode", selection: coordinator.draftBinding(\.presetOutputConfigMode)) {
-                    Text("Independent").tag(OUTPUT_CONFIG_MODE_INDEPENDENT)
-                    Text("With Preset").tag(OUTPUT_CONFIG_MODE_WITH_PRESET)
-                }
-
-                if draft.presetOutputConfigMode == OUTPUT_CONFIG_MODE_INDEPENDENT {
-                    Text("Input and output configuration is stored on the device independently and applied at boot. Loading a preset never changes your wiring.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                } else {
-                    Text("Input and output configuration is part of each preset. Saved with the preset and restored on preset load.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            } header: {
-                Label("Hardware Configuration", systemImage: "cable.connector")
-            }
-            .id("outputConfig")
-
-        }
-        .formStyle(.grouped)
-        .onAppear {
-            coordinator.refreshGlobalDraftIfClean()
-            scrollToOutputConfigIfNeeded(proxy)
-            refreshOutputLatency()
-        }
-        .onChange(of: vm.isDeviceConnected) { connected in
-            // On (re)connect, refresh the draft from the device's freshly
-            // fetched values - but only when the user hasn't staged edits.
-            if connected { coordinator.refreshGlobalDraftIfClean() }
-        }
-        // Which latency options run as themselves depends on the input source.
-        .onChange(of: vm.inputSource) { _ in refreshOutputLatency() }
-        // So does a decoding bitstream, which floors the options at 4 ms.
-        .onChange(of: vm.bitstreamStatus.isDecoding) { _ in refreshOutputLatency() }
-        // And a PWM slot, which bars the options below 3 ms.
-        .onChange(of: vm.anySlotIsPWM) { _ in refreshOutputLatency() }
-        .onChange(of: navigator.scrollTarget) { _ in
-            scrollToOutputConfigIfNeeded(proxy)
-        }
-        }
-        // The save bar is shared across all Settings pages (see SettingsView).
-    }
-
-    /// Deep-link handler: when another page sets the scroll target to
-    /// "outputConfig", scroll the Output Configuration section into view.
-    private func scrollToOutputConfigIfNeeded(_ proxy: ScrollViewProxy) {
-        guard navigator.scrollTarget == "outputConfig" else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            withAnimation { proxy.scrollTo("outputConfig", anchor: .top) }
-            navigator.scrollTarget = nil
-        }
-    }
-
-    /// Re-read the latency table off main, then re-seed an unedited draft from it.
-    private func refreshOutputLatency() {
-        guard vm.isDeviceConnected else { return }
-        let vm = self.vm
-        DispatchQueue.global(qos: .userInitiated).async {
-            vm.fetchOutputLatency()
-            DispatchQueue.main.async { SettingsSaveCoordinator.shared.refreshGlobalDraftIfClean() }
-        }
-    }
-
-    /// The menu Picker cannot disable single items on macOS, so a pick the device
-    /// would refuse (a NOT_PWM option while a slot runs PWM) is dropped here.
-    private var latencyDraftBinding: Binding<UInt8> {
-        let base = coordinator.draftBinding(\.outputLatencyId)
-        return Binding(
-            get: { base.wrappedValue },
-            set: { id in
-                if vm.anySlotIsPWM, vm.outputLatencyOptions.first(where: { $0.id == id })?.notPWM == true { return }
-                base.wrappedValue = id
-            }
-        )
-    }
-
-    private func latencyOptionLabel(_ option: OutputLatencyOption) -> String {
-        let ms = formatLatencyMs(option.latencyUs)
-        if option.notPWM && vm.anySlotIsPWM { return "\(ms) (unavailable with PWM)" }
-        if option.id == OUTPUT_LATENCY_DEFAULT_ID { return "\(ms) (default)" }
-        return ms
-    }
-
-    /// Explains the trade-off and, when the rate caps the selected option, what
-    /// it actually runs as (the device reports this per option).  The USB
-    /// fallback for stream-only options is covered by the closing sentence.
-    private var latencyCaption: String {
-        var text = "Lower values reduce the delay from input to output. Higher values may benefit sources exhibiting high jitter in the event of audio stutters."
-        if let option = vm.outputLatencyOptions.first(where: { $0.id == draft.outputLatencyId }),
-           option.available, option.effectiveUs != option.latencyUs {
-            text += " At the current sample rate the output buffer is smaller than this, so it runs as \(formatLatencyMs(option.effectiveUs))."
-        }
-        text += " Values less than 2ms have no effect upon USB Audio."
-        if vm.anySlotIsPWM {
-            text += " Values below 3 ms are unavailable while any output slot is set to PWM."
-            // A stored request from before the switch (a preset or boot) runs as the first allowed option.
-            if let option = vm.outputLatencyOptions.first(where: { $0.id == draft.outputLatencyId }), option.notPWM {
-                text += " The selected value is kept but runs as \(formatLatencyMs(vm.outputLatencyStatus.effectiveUs)) until no slot is PWM."
-            }
-        }
-        if vm.bitstreamStatus.isDecoding {
-            text += " While an AC-3 or DTS stream decodes, values below 4 ms run as 4 ms."
-        }
-        return text
-    }
-
-    @ViewBuilder
-    private func globalMsPicker(label: String,
-                                tooltip: String,
-                                options: [UInt16],
-                                binding: Binding<UInt16>) -> some View {
-        HStack {
-            Image(systemName: "timer")
-                .font(.system(size: 12))
-                .foregroundColor(.secondary)
-                .frame(width: 16)
-            Text(label).help(tooltip)
-            Spacer()
-            Picker("", selection: binding) {
-                ForEach(options, id: \.self) { ms in
-                    Text("\(ms) ms").tag(ms)
-                }
-                if !options.contains(binding.wrappedValue) {
-                    Text("\(binding.wrappedValue) ms").tag(binding.wrappedValue)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
-        }
-    }
-
-}
-
 /// Preferences for the device's spectrum analyser.
 ///
 /// Two kinds of setting sit together here, and the difference matters. Where
@@ -2671,7 +1698,7 @@ struct ControlInterfacesSettingsTab: View {
             i2cSection.disabled(i2cWiredOnly)
 
             Section {
-                Text("Both control interfaces are configured over USB only - an external controller can read the configuration but can never reconfigure or disable the transport it is talking on, so it cannot lock itself out. Settings persist across reboots and survive a factory reset.\n\nUART TX/RX and I2C SDA/SCL must land on GPIOs that carry the matching peripheral mux function; the device validates this when you apply. Fit external pull-ups (2.2k - 4.7k) on the I2C bus.")
+                Text("Both control interfaces are configured over USB only - an external controller can read the configuration but can never reconfigure or disable the transport it is talking on, so it cannot lock itself out. Presets and Reset Sound leave them alone.\n\nUART TX/RX and I2C SDA/SCL must land on GPIOs that carry the matching peripheral mux function; the device validates this when you apply. Fit external pull-ups (2.2k - 4.7k) on the I2C bus.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             } footer: {
@@ -3130,8 +2157,7 @@ struct ControlSurfacesSettingsTab: View {
     // one opens for editing (mirrors the component cards' `expandedSlots`).
     @State private var expandedSubs: Set<Int> = []
 
-    // Macros (caps v9), device-global like the bindings and covered by the same
-    // Apply / Save / Revert.  They mirror their vm table for local editing,
+    // Macros (caps v9), device settings like the bindings.  They mirror their vm table for local editing,
     // exactly as `drafts` and `irDrafts` do.  A macro's name lives inside its
     // draft rather than in a separate buffer: it is part of the macro's record.
     @State private var macroDrafts: [CsMacro] = Array(repeating: CsMacro(), count: CS_MAX_MACROS)
@@ -3165,10 +2191,9 @@ struct ControlSurfacesSettingsTab: View {
     @State private var didMigrateLegacyNames = false
     private static let legacyNamesKey = "controlSurfaceSlotNames"
 
-    // Save/Revert for the Apply/Save/Revert preview model (spec §3.5) lives on
-    // the Settings window's shared save bar; the coordinator holds the in-flight
-    // flag every deferred CS operation serializes on.
-    @ObservedObject private var coordinator = SettingsSaveCoordinator.shared
+    // Undo for the applied edits, and the in-flight flag every deferred CS
+    // operation serializes on.
+    @ObservedObject private var history = SettingsHistory.shared
 
     /// Which of the three Control pages this instance renders.  One struct, like
     /// `HardwareSettingsTab`: the macro editor leans on the same
@@ -3225,8 +2250,8 @@ struct ControlSurfacesSettingsTab: View {
         }
     }
 
-    private static let automationsHelp = "An automation runs a short list of actions for you. Triggers start it: a DTS signal arriving, Bluetooth connecting, a level falling. Conditions are checked at that moment, and if one is not true it does not run. With or without triggers, a button, switch or remote key set to \"Run Automation\" can start it too.\n\nOne automation runs at a time. One that starts by itself waits its turn, and one you start by hand takes over from whatever is running. A setting that an automation changes does not start another one, but what follows from it can, such as a signal locking.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert."
-    private static let manualAutomationsHelp = "An automation runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Set a button, switch, or remote key to \"Run Automation\" to start one.\n\nEach action can wait before it runs, and can change several channels at once. One automation runs at a time - starting another cancels the first at its current action.\n\nAutomations are stored on the device alongside the controls and share their Save and Revert. Starting one by itself needs newer firmware."
+    private static let automationsHelp = "An automation runs a short list of actions for you. Triggers start it: a DTS signal arriving, Bluetooth connecting, a level falling. Conditions are checked at that moment, and if one is not true it does not run. With or without triggers, a button, switch or remote key set to \"Run Automation\" can start it too.\n\nOne automation runs at a time. One that starts by itself waits its turn, and one you start by hand takes over from whatever is running. A setting that an automation changes does not start another one, but what follows from it can, such as a signal locking.\n\nThe device stores automations by itself, together with the controls."
+    private static let manualAutomationsHelp = "An automation runs a short sequence of changes from a single press: select an input and load a preset, switch monitors, mute after a delay. Set a button, switch, or remote key to \"Run Automation\" to start one.\n\nEach action can wait before it runs, and can change several channels at once. One automation runs at a time - starting another cancels the first at its current action.\n\nThe device stores automations by itself, together with the controls. Starting one by itself needs newer firmware."
 
     var body: some View {
         Form {
@@ -3239,9 +2264,6 @@ struct ControlSurfacesSettingsTab: View {
         .formStyle(.grouped)
         // Pin answers for every open card, and for the slot a new control lands in.
         .watchesCsSlots(vm, expandedSlots.union(firstFreeSlot.map { [$0] } ?? []))
-        // No save bar here: the unsaved-changes bar is the Settings window's
-        // shared one (SettingsSaveBar), which folds `csDirty` in with the global
-        // and output-config edits so only ever one bar is stacked at the bottom.
         .onAppear {
             seedDrafts()
             // One page owns the load.  All three render from the same vm tables
@@ -3252,9 +2274,9 @@ struct ControlSurfacesSettingsTab: View {
                 DispatchQueue.global(qos: .userInitiated).async { vm.fetchControlSurfaces() }
             }
         }
-        // A shared-bar Revert restores the stored config on the device; re-seed
+        // Undo wrote earlier controls to the device; re-seed
         // the drafts (and drop stale name edits / status messages) from it.
-        .onChange(of: coordinator.csReloadToken) { _ in
+        .onChange(of: history.controlsRestored) { _ in
             seedDrafts()
             nameEdits.removeAll()
             slotMessages.removeAll()
@@ -3316,9 +2338,9 @@ struct ControlSurfacesSettingsTab: View {
             endLearn()
             learnMessage = nil
         }
-        // A learn waits for a button press with no deadline, and the shared save
-        // bar is reachable from every page - so leaving while armed would let a
-        // Save/Revert onto the same status channel (spec §3.2). Applies need no
+        // A learn waits for a button press with no deadline, and the bar's Undo
+        // is reachable from every page - so leaving while armed would let an
+        // undo onto the same status channel (spec §3.2). Applies need no
         // such handling: they are bounded and release their own claim.
         .onDisappear { if section == .controls { cancelLearn() } }
         // Run counts, the queue and a bound arm switch change without a notification.
@@ -3403,7 +2425,7 @@ struct ControlSurfacesSettingsTab: View {
             }
 
             Section {
-                Text("Wire push buttons, toggle switches, potentiometers, rotary encoders, indicator LEDs, and an IR remote receiver to spare GPIOs and bind each to a device function. Buttons and switches wire between the GPIO and GND (internal pull-up); pots use an ADC-capable pin between 3V3 and GND; encoders use two GPIOs with the common wired to GND. LEDs drive active-high by default. An IR receiver module's OUT pin connects to any GPIO, and its remote buttons are learned by pressing them at the device.\n\nThis wiring is a board-level setting: it is stored on the device, survives preset changes, and survives a factory reset. Changes take effect immediately as a live preview; use Save to Device to keep them across a reboot, or Revert to discard them.")
+                Text("Wire push buttons, toggle switches, potentiometers, rotary encoders, indicator LEDs, and an IR remote receiver to spare GPIOs and bind each to a device function. Buttons and switches wire between the GPIO and GND (internal pull-up); pots use an ADC-capable pin between 3V3 and GND; encoders use two GPIOs with the common wired to GND. LEDs drive active-high by default. An IR receiver module's OUT pin connects to any GPIO, and its remote buttons are learned by pressing them at the device.\n\nThis wiring is a board-level setting: it is stored on the device and stays the same whichever preset is loaded. Changes take effect at once and the device stores them by itself. Undo at the foot of the window takes back the last one.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             } footer: {
@@ -3493,29 +2515,20 @@ struct ControlSurfacesSettingsTab: View {
               !stored.isEmpty else { return }
         // Bind the migration to the device that triggered it. On a mid-flow
         // device switch, abort BEFORE retiring the local store and re-arm so
-        // a later connect retries - and never csSave() the other device.
+        // a later connect retries.
         let generation = vm.transport.generation
         DispatchQueue.global(qos: .userInitiated).async {
             func abortAndRearm() {
                 DispatchQueue.main.async { didMigrateLegacyNames = false }
             }
-            // Names are now part of the live preview (spec 3.4), so a bare SET
-            // no longer reaches flash.  Only persist the migration if the device
-            // was clean to begin with, so we don't silently commit a prior
-            // session's unsaved changes.
-            let wasClean = !vm.csStatus.dirty
-            var wrote = false
             for (key, name) in stored {
                 guard let slot = Int(key), slot >= 0, slot < CS_MAX_BINDINGS, !name.isEmpty else { continue }
                 guard vm.transport.generation == generation else { return abortAndRearm() }
                 let live = slot < vm.csNames.count ? vm.csNames[slot] : ""
-                if live.isEmpty { _ = vm.setCsName(slot: slot, name: name); wrote = true }
+                if live.isEmpty { _ = vm.setCsName(slot: slot, name: name) }
             }
             guard vm.transport.generation == generation else { return abortAndRearm() }
             UserDefaults.standard.removeObject(forKey: Self.legacyNamesKey)
-            // Persist the migrated names so they stick across a reboot, matching
-            // the pre-preview behavior where a name SET wrote flash directly.
-            if wrote && wasClean { _ = vm.csSave() }
         }
     }
 
@@ -3631,9 +2644,8 @@ struct ControlSurfacesSettingsTab: View {
     // An auxiliary output is a component in a binding slot (CS_TYPE_AUX_OUT
     // on/off, CS_TYPE_AUX_PWM dimmable) that owns its GPIO, so this page is
     // the ordinary control card list filtered to those two types.  The pin,
-    // boot behaviour and delays are the binding, under the shared Apply /
-    // Save / Revert; the live on/off flag and level apply instantly and are
-    // never written to flash on change.
+    // boot behaviour and delays are the binding; the live on/off flag and level
+    // apply instantly.
 
     private func isAuxType(_ type: Int) -> Bool {
         type == CS_TYPE_AUX_OUT || type == CS_TYPE_AUX_PWM
@@ -3722,7 +2734,7 @@ struct ControlSurfacesSettingsTab: View {
                 }
             }
             Section {
-                Text("An auxiliary output is a GPIO the DSPi switches or dims for you and never reads itself: it changes nothing about the sound. It exists so a button, knob, remote key or automation can drive something the device knows nothing about - an amplifier trigger, a speaker relay, a panel lamp, a fan.\n\nAn on/off output follows its switch. A dimmable output follows its switch and its level, so one button and one knob can share a lamp. Turn on \"Active-Low Output\" for the relay and opto-isolator boards that switch when the pin goes low.\n\nA GPIO is a 3.3 V pin good for a few milliamps. Anything real needs a MOSFET, a transistor with a flyback diode, or an opto-isolated relay module in between, and a dimmed load should have its own supply so its switching noise stays out of the DAC.\n\nSwitching an output is instant and never writes to flash. The pin, name and power-on behaviour are stored on the device alongside the controls and share their Save and Revert.")
+                Text("An auxiliary output is a GPIO the DSPi switches or dims for you and never reads itself: it changes nothing about the sound. It exists so a button, knob, remote key or automation can drive something the device knows nothing about - an amplifier trigger, a speaker relay, a panel lamp, a fan.\n\nAn on/off output follows its switch. A dimmable output follows its switch and its level, so one button and one knob can share a lamp. Turn on \"Active-Low Output\" for the relay and opto-isolator boards that switch when the pin goes low.\n\nA GPIO is a 3.3 V pin good for a few milliamps. Anything real needs a MOSFET, a transistor with a flyback diode, or an opto-isolated relay module in between, and a dimmed load should have its own supply so its switching noise stays out of the DAC.\n\nSwitching an output is instant and never writes to flash. The device stores the pin, name and power-on behaviour by itself, together with the controls.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }
@@ -3839,13 +2851,13 @@ struct ControlSurfacesSettingsTab: View {
                    icon: "bolt") {
             Picker("", selection: extrasBinding(slot, CS_AUX_X_BOOT_SAVED)) {
                 Text("Fixed").tag(false)
-                Text("As Last Saved").tag(true)
+                Text("As You Left It").tag(true)
             }
             .labelsHidden()
             .fixedSize()
         }
         if saved {
-            Text("Saving takes a copy of the switch and level as they are at that moment, and the output comes back that way after a restart. Changing them afterwards does not move the stored values until the next save.")
+            Text("The output comes back with the switch and level a person last gave it. Changes made by an automation are not remembered.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
         } else {
@@ -4110,11 +3122,11 @@ struct ControlSurfacesSettingsTab: View {
     /// Applied at once, like the device's own switch for it.  Turning it on also
     /// restarts any automation the run limit stopped.
     private func setArmed(_ on: Bool) {
-        coordinator.beginCsOperation()
+        history.beginCsOperation()
         DispatchQueue.global(qos: .userInitiated).async {
             let ok = vm.setCsAutoArm(on ? CS_AUTO_ARM_RESET : CS_AUTO_ARM_OFF)
             DispatchQueue.main.async {
-                coordinator.endCsOperation()
+                history.endCsOperation()
                 armFailed = !ok
             }
         }
@@ -4941,14 +3953,14 @@ struct ControlSurfacesSettingsTab: View {
         applyingMacro = m
         macroMessages[m] = nil
         clearDroppedChannels(macro: m)
-        coordinator.beginCsOperation()
+        history.beginCsOperation()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = hasTriggers
                 ? vm.setCsAutomation(m, macro: macro, trigger: trigger, liveMacro: liveMacro)
                 : vm.setCsMacro(m, macro: macro)
             DispatchQueue.main.async {
                 applyingMacro = nil
-                coordinator.endCsOperation()
+                history.endCsOperation()
                 // Another device's records may have arrived meanwhile; this result is not theirs.
                 let switched = vm.transport.generation != generation
                 var msg = statusMessage(status)
@@ -5050,14 +4062,13 @@ struct ControlSurfacesSettingsTab: View {
         return String(format: mins == mins.rounded() ? "%.0f min" : "%.1f min", mins)
     }
 
-    // MARK: Apply / Save / Revert (preview model; spec §3.5)
+    // MARK: Apply
 
     /// True while any deferred Control Surfaces operation is in flight - they
-    /// share one status channel (spec §3.2), so each disables the others.  The
-    /// gate lives on the coordinator because Save/Revert moved to the shared
-    /// bar: this page claims it around its applies and learns, the coordinator
-    /// around the bar's save/revert.
-    private var csBusy: Bool { coordinator.csBusy }
+    /// share one status channel (spec §3.2), so each disables the others.
+    /// This page claims it around its applies and learns, the history around an
+    /// undo and a restore around its writes.
+    private var csBusy: Bool { history.csBusy }
 
     /// The "Add Control" menu: picking a component type directly creates its
     /// card, already seeded with sensible defaults.
@@ -5122,6 +4133,7 @@ struct ControlSurfacesSettingsTab: View {
                 drafts[slot] = CsBinding()
             }
             if hadName && vm.isDeviceConnected {
+                history.willEditControls()
                 DispatchQueue.global(qos: .userInitiated).async {
                     guard vm.transport.generation == generation else { return }
                     _ = vm.setCsName(slot: slot, name: "")
@@ -5130,10 +4142,10 @@ struct ControlSurfacesSettingsTab: View {
             return
         }
         applyingSlot = slot
-        coordinator.beginCsOperation()
+        history.beginCsOperation()
         DispatchQueue.global(qos: .userInitiated).async {
             func bail() {
-                DispatchQueue.main.async { applyingSlot = nil; coordinator.endCsOperation() }
+                DispatchQueue.main.async { applyingSlot = nil; history.endCsOperation() }
             }
             guard vm.transport.generation == generation else { return bail() }
             _ = vm.setCsBinding(slot: slot, binding: CsBinding())
@@ -5142,7 +4154,7 @@ struct ControlSurfacesSettingsTab: View {
             DispatchQueue.main.async {
                 applyingSlot = nil
                 // Ahead of the guard: an abandoned remove must still release.
-                coordinator.endCsOperation()
+                history.endCsOperation()
                 guard vm.transport.generation == generation else { return }
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                     drafts[slot] = vm.csBindings[slot]   // now cleared on the device
@@ -5312,10 +4324,8 @@ struct ControlSurfacesSettingsTab: View {
     /// Dot-and-text status capsule reflecting the card's state: Pending (orange)
     /// when it holds edits not yet applied to the device (a binding edit or a
     /// staged rename), otherwise the live device state - Active (green) or
-    /// Inactive (orange).  This pill is the single status indicator; the apply
-    /// row no longer echoes "Applied".  A control auto-applies on add (draft ==
-    /// live) so it reads Active, not stuck Pending; an applied-but-unsaved change
-    /// surfaces on the global "unsaved changes" bar, not here.
+    /// Inactive (orange).  A control auto-applies on add (draft == live), so it
+    /// reads Active.  What the device has stored is on the window's save bar.
     @ViewBuilder
     private func statusPill(_ slot: Int) -> some View {
         let (text, color): (String, Color) = {
@@ -5602,7 +4612,7 @@ struct ControlSurfacesSettingsTab: View {
         // feature people wire to an amplifier's trigger input, where it reads
         // as a power cycle - worth saying next to the delay that implies it.
         if drafts[slot].onDelay != 0 || drafts[slot].offDelay != 0 {
-            Text("Applying, reverting, or rebooting briefly releases the pin and restarts the timing from off. Driving an amplifier trigger, that is a power cycle.")
+            Text("Applying, undoing, or restarting briefly releases the pin and restarts the timing from off. Driving an amplifier trigger, that is a power cycle.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
         }
@@ -6027,7 +5037,7 @@ struct ControlSurfacesSettingsTab: View {
             }
             : []
         applyingSlot = slot
-        coordinator.beginCsOperation()
+        history.beginCsOperation()
         slotMessages[slot] = nil
         droppedChannels[.slot(slot)] = nil
         for item in irToApply { droppedChannels[.ir(item.sub)] = nil }
@@ -6046,7 +5056,7 @@ struct ControlSurfacesSettingsTab: View {
             }
             DispatchQueue.main.async {
                 applyingSlot = nil
-                coordinator.endCsOperation()
+                history.endCsOperation()
                 let msg = statusMessage(status)
                 if status == PIN_CONFIG_SUCCESS {
                     drafts[slot] = vm.csBindings[slot]
@@ -6522,12 +5532,12 @@ struct ControlSurfacesSettingsTab: View {
             return
         }
         applyingSub = sub
-        coordinator.beginCsOperation()
+        history.beginCsOperation()
         DispatchQueue.global(qos: .userInitiated).async {
             _ = vm.setCsIrCommand(sub: sub, command: IrCommand())
             DispatchQueue.main.async {
                 applyingSub = nil
-                coordinator.endCsOperation()
+                history.endCsOperation()
                 irDrafts[sub] = vm.csIrCommands[sub]
                 subMessages[sub] = nil
             }
@@ -6539,7 +5549,7 @@ struct ControlSurfacesSettingsTab: View {
 
     private func startLearn(_ sub: Int) {
         learningSub = sub
-        coordinator.beginCsOperation()
+        history.beginCsOperation()
         learnMessage = "Point the remote at the receiver and press the button to learn."
         subMessages[sub] = nil
         DispatchQueue.global(qos: .userInitiated).async {
@@ -6599,7 +5609,7 @@ struct ControlSurfacesSettingsTab: View {
     private func endLearn() {
         guard learningSub != nil else { return }
         learningSub = nil
-        coordinator.endCsOperation()
+        history.endCsOperation()
         // The device lock taken at arm.  A release never blocks, so it runs
         // here, before any re-arm; idempotent against the read and cancel.
         vm.csIrLearnEnd()
@@ -7034,7 +6044,6 @@ struct ControlSurfacesSettingsTab: View {
                        scrollStep: 8, minValue: 0, maxDecimals: 0, labelWidth: 0) { v in
                 var cfg = vm.csDisplayCfg
                 cfg.brightness = UInt8(min(255, max(0, v.rounded())))
-                vm.csDisplayCfg = cfg
                 applyDisplayCfg(cfg)
             }
         }
@@ -7101,7 +6110,6 @@ struct ControlSurfacesSettingsTab: View {
                 // The firmware refuses a dwell under its floor, so snap rather
                 // than let Apply fail on a value the field allowed.
                 cfg[keyPath: keyPath] = (tenths == 0 && minimum == 0) ? 0 : max(minimum, tenths)
-                vm.csDisplayCfg = cfg
                 applyDisplayCfg(cfg)
             }
         }
@@ -7114,7 +6122,6 @@ struct ControlSurfacesSettingsTab: View {
             set: { on in
                 var cfg = vm.csDisplayCfg
                 if on { cfg.flags |= mask } else { cfg.flags &= ~mask }
-                vm.csDisplayCfg = cfg
                 applyDisplayCfg(cfg)
             })) {
             settingLabel(title: title, detail: detail, icon: icon)
@@ -7131,14 +6138,13 @@ struct ControlSurfacesSettingsTab: View {
                 // A cycle mode has a dwell floor; entering one from FIXED with
                 // an unset dwell would otherwise be rejected on apply.
                 if cfg.mode != CS_DMODE_FIXED { cfg.dwell = max(CS_DISPLAY_MIN_DWELL, cfg.dwell) }
-                vm.csDisplayCfg = cfg
                 applyDisplayCfg(cfg)
             })
     }
 
     /// The display config applies immediately rather than staging behind Apply:
     /// it is one small record with no dependent edits, and the panel shows the
-    /// result the moment it lands.  Save/Revert still governs whether it sticks.
+    /// result the moment it lands.
     ///
     /// A ValueField commits on each scroll detent, so this can fire many times
     /// a second.  The view model coalesces the writes onto its serial queue:
@@ -7146,6 +6152,8 @@ struct ControlSurfacesSettingsTab: View {
     /// that same serial queue, and ran a full deferred round trip for values
     /// the user had already scrolled past.
     private func applyDisplayCfg(_ cfg: CsDisplayCfg) {
+        history.willEditControls()
+        vm.csDisplayCfg = cfg
         vm.queueDisplayCfg(cfg)
     }
 
@@ -7478,6 +6486,7 @@ struct ControlSurfacesSettingsTab: View {
         }
         pageDrafts[index] = nil
         if !page.isActive { droppedChannels[.page(index)] = nil }
+        history.willEditControls()
         vm.csDisplayPages[index] = page
         vm.queueDisplayPage(index, page)
     }
@@ -7736,7 +6745,7 @@ struct ControlSurfacesSettingsTab: View {
     private func actionPhrase(_ b: CsBinding) -> String {
         if Int(b.type) == CS_TYPE_IR { return "Receives commands from an IR remote." }
         if isAuxType(Int(b.type)) {
-            let boots = b.extras & CS_AUX_X_BOOT_SAVED != 0 ? "comes back as last saved"
+            let boots = b.extras & CS_AUX_X_BOOT_SAVED != 0 ? "comes back as you left it"
                       : (b.extras & CS_AUX_X_BOOT_ON != 0 ? "starts on" : "starts off")
             let what = Int(b.type) == CS_TYPE_AUX_PWM ? "Dimmable output" : "On/off output"
             return "\(what) on GPIO \(b.gpio0), \(boots)."
@@ -8085,7 +7094,6 @@ struct ControlSurfacesSettingsTab: View {
         case CS_STATUS_PWM_CONFLICT:    return ("This PWM pin conflicts with another dimmable LED or output", true)
         case CS_STATUS_EVENT_IN_USE:    return ("Another button already uses this GPIO and gesture", true)
         case CS_STATUS_BUSY:            return ("The device was busy; please try again", true)
-        case CS_STATUS_FLASH_ERROR:     return ("The device could not write to flash", true)
         case CS_STATUS_IR_IN_USE:       return ("Another slot already holds the IR receiver (one per device)", true)
         case CS_STATUS_NO_IR:           return ("Add an IR receiver before learning a remote button", true)
         case CS_STATUS_INVALID_MACRO:   return ("The automation or its number of actions isn't valid", true)
@@ -8105,70 +7113,8 @@ struct ControlSurfacesSettingsTab: View {
 
 // MARK: - Hardware Settings Tab
 
-/// The filled name field shared by the source-name, board-name and VBAN stream name rows,
-/// with the orange not-saved dot to its left and a clear button inside.
-struct DraftNameField: View {
-    let name: Binding<String>
-    let edited: Bool
-    let clearHelp: String
-    var width: CGFloat = 190
-    var sanitize: (String) -> String = DSPViewModel.sanitizeInputSourceName
-    @FocusState private var focused: Bool
-    /// The field's own text.  A focused NSTextField ignores a binding that
-    /// rewrites what was typed, so the filtering has to write back here.
-    @State private var text = ""
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 6, height: 6)
-                .opacity(edited ? 1 : 0)
-                .help("Not saved yet")
-            HStack(spacing: 4) {
-                TextField("Name", text: $text, prompt: Text("Add a name"))
-                    .textFieldStyle(.plain)
-                    .labelsHidden()
-                    .focused($focused)
-                    .onSubmit { focused = false }
-                Button { text = "" } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.tertiary)
-                .help(clearHelp)
-                .opacity(text.isEmpty ? 0 : 1)
-                .disabled(text.isEmpty)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .frame(width: width)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(focused ? 0.09 : 0.05))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(focused ? 0.7 : 0), lineWidth: 1)
-            )
-            .animation(.easeOut(duration: 0.12), value: focused)
-        }
-        .onAppear { text = name.wrappedValue }
-        .onChange(of: text) { _, typed in
-            let clean = sanitize(typed)
-            if clean != typed { text = clean; return }
-            if clean != name.wrappedValue { name.wrappedValue = clean }
-        }
-        // A rename from elsewhere, a revert or a device switch.
-        .onChange(of: name.wrappedValue) { _, stored in
-            if stored != text { text = stored }
-        }
-    }
-}
-
 /// One source-name row: the source's identity on the left, its editable name
-/// on the right. Typing only edits the Settings draft; the shared bar saves it.
+/// on the right.
 private struct InputSourceNameRow: View {
     /// Row identity of its own type, so it never equals another row's Int id.
     struct ID: Hashable, Identifiable {
@@ -8178,11 +7124,8 @@ private struct InputSourceNameRow: View {
 
     let source: Int
     @ObservedObject private var vm = AppState.shared.viewModel
-    @ObservedObject private var coordinator = SettingsSaveCoordinator.shared
 
     var body: some View {
-        let name = coordinator.sourceNameBinding(source)
-        let edited = coordinator.pendingSourceNames[source] != nil
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 12))
@@ -8195,7 +7138,11 @@ private struct InputSourceNameRow: View {
                     .foregroundColor(.secondary)
             }
             Spacer(minLength: 12)
-            DraftNameField(name: name, edited: edited, clearHelp: "Use the built-in name")
+            CommitNameField(stored: vm.inputSourceNames.indices.contains(source) ? vm.inputSourceNames[source] : "",
+                            clearHelp: "Use the built-in name") { name in
+                SettingsHistory.shared.willEditDevice()
+                vm.setInputSourceName(source: source, name: name)
+            }
         }
         .padding(.vertical, 2)
     }
@@ -8382,7 +7329,7 @@ struct HardwareSettingsTab: View {
         // Captured before the SET so we know which pairs the raise newly
         // activates (the firmware validates exactly those pins).
         let oldCount = vm.i2sInputChannels
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setI2SInputChannels(count)
             DispatchQueue.main.async {
@@ -8435,7 +7382,7 @@ struct HardwareSettingsTab: View {
             Spacer()
             pinMenu(.i2sRx(pair), function: .i2sRx, index: pair,
                     current: vm.i2sRxPins.indices.contains(pair) ? vm.i2sRxPins[pair] : nil) { newPin in
-                SettingsSaveCoordinator.shared.beginOutputEdit()
+                SettingsHistory.shared.willEditWiring()
                 DispatchQueue.global(qos: .userInitiated).async {
                     let status = vm.setI2SRxPin(pair: pair, newPin)
                     DispatchQueue.main.async {
@@ -8503,11 +7450,10 @@ struct HardwareSettingsTab: View {
         }
     }
 
-    /// Change the I2S clock-pin mode (unified/split) via 0xFE, marking the
-    /// output config dirty and mapping the PIN_CONFIG_* status into the status
-    /// row.  On rejection we re-GET so the picker snaps back to the live mode.
+    /// Change the I2S clock-pin mode (unified/split) and show the PIN_CONFIG_* status in the
+    /// status row.  On rejection we re-GET so the picker snaps back to the live mode.
     private func setI2SClockPinMode(_ mode: UInt8) {
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setI2SClockPinMode(mode)
             DispatchQueue.main.async {
@@ -8534,10 +7480,10 @@ struct HardwareSettingsTab: View {
         }
     }
 
-    /// Move the slave-mode BCK pair via 0xC2 role 1, marking the output config
-    /// dirty and mapping the PIN_CONFIG_* status into the status row.
+    /// Move the slave-mode BCK pair (role 1) and show the PIN_CONFIG_* status in
+    /// the status row.
     private func setI2SSlaveBckPin(_ pin: UInt8) {
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setI2SBckPin(pin, role: I2S_BCK_ROLE_SLAVE)
             DispatchQueue.main.async {
@@ -8666,7 +7612,7 @@ struct HardwareSettingsTab: View {
     }
 
     private func resetToDefaults() {
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         var pins: [Int: UInt8] = [:]
         for output in visiblePinOutputs { pins[output.id] = output.defaultPin }
         movePins(pins, resetRight: true) { routine in
@@ -8801,7 +7747,7 @@ struct HardwareSettingsTab: View {
                     }
                     Spacer()
                     pinMenu(.bck(0), function: .i2sClock, index: 0, current: vm.i2sBckPin) { newPin in
-                        SettingsSaveCoordinator.shared.beginOutputEdit()
+                        SettingsHistory.shared.willEditWiring()
                         DispatchQueue.global(qos: .userInitiated).async {
                             let status = vm.setI2SBckPin(newPin)
                             DispatchQueue.main.async {
@@ -8890,7 +7836,7 @@ struct HardwareSettingsTab: View {
                 Toggle(isOn: Binding(
                     get: { vm.mckEnabled },
                     set: { newVal in
-                        SettingsSaveCoordinator.shared.beginOutputEdit()
+                        SettingsHistory.shared.willEditWiring()
                         DispatchQueue.global(qos: .userInitiated).async {
                             let status = vm.setMckEnable(newVal)
                             DispatchQueue.main.async {
@@ -8947,7 +7893,7 @@ struct HardwareSettingsTab: View {
                     }
                     Spacer()
                     pinMenu(.mck, function: .mck, current: vm.mckPin, blocked: vm.i2sSlaveActive) { newPin in
-                        SettingsSaveCoordinator.shared.beginOutputEdit()
+                        SettingsHistory.shared.willEditWiring()
                         DispatchQueue.global(qos: .userInitiated).async {
                             let status = vm.setMckPin(newPin)
                             DispatchQueue.main.async {
@@ -8980,7 +7926,7 @@ struct HardwareSettingsTab: View {
                     Picker("", selection: Binding(
                         get: { vm.mckMultiplier },
                         set: { newVal in
-                            SettingsSaveCoordinator.shared.beginOutputEdit()
+                            SettingsHistory.shared.willEditWiring()
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let status = vm.setMckMultiplier(newVal)
                                 DispatchQueue.main.async {
@@ -9037,7 +7983,7 @@ struct HardwareSettingsTab: View {
                         Picker("", selection: Binding(
                             get: { vm.i2sInputRateHz },
                             set: { newRate in
-                                SettingsSaveCoordinator.shared.beginOutputEdit()
+                                SettingsHistory.shared.willEditWiring()
                                 DispatchQueue.global(qos: .userInitiated).async {
                                     vm.setInputRate(newRate)
                                 }
@@ -9128,6 +8074,7 @@ struct HardwareSettingsTab: View {
                     Toggle(isOn: Binding(
                         get: { vm.lgSoundSyncEnabled },
                         set: { en in
+                            SettingsHistory.shared.willEditDevice()
                             vm.lgSoundSyncEnabled = en
                             DispatchQueue.global(qos: .userInitiated).async {
                                 vm.setLgSoundSyncEnabled(en)
@@ -9142,7 +8089,7 @@ struct HardwareSettingsTab: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("LG Sound Sync")
                                     .font(.body)
-                                Text("Decode the LG TV's TOSLINK volume + mute signaling and apply it as the host volume - TV remote becomes the volume control. Per-preset; saved with the active preset.")
+                                Text("Decode the LG TV's TOSLINK volume + mute signaling and apply it as the host volume. The TV remote becomes the volume control.")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -9220,7 +8167,7 @@ struct HardwareSettingsTab: View {
                                 set: { newMode in
                                     guard newMode != vm.i2sClockMode else { return }
                                     let apply = {
-                                        SettingsSaveCoordinator.shared.beginOutputEdit()
+                                        SettingsHistory.shared.willEditWiring()
                                         DispatchQueue.global(qos: .userInitiated).async {
                                             vm.setI2SClockMode(newMode)
                                         }
@@ -9342,7 +8289,7 @@ struct HardwareSettingsTab: View {
                     Label("I2S Input", systemImage: "waveform.path")
                 } footer: {
                     Text(vm.i2sMaxPairs > 1
-                         ? "Wire one ADC serial-data line per stereo pair to the GPIOs above; the shared bit clock and sample rate live in I2S Configuration. DSPi is the clock master and the pairs are sample-aligned. Save a preset to keep this wiring."
+                         ? "Wire one ADC serial-data line per stereo pair to the GPIOs above; the shared bit clock and sample rate live in I2S Configuration. DSPi is the clock master and the pairs are sample-aligned."
                          : "Wire the ADC's serial-data line to the GPIO above. The bit clock and sample rate live in I2S Configuration; DSPi is the clock master, so the source must follow.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -9359,7 +8306,7 @@ struct HardwareSettingsTab: View {
                     Toggle(isOn: Binding(
                         get: { vm.adatInputEnabled },
                         set: { en in
-                            SettingsSaveCoordinator.shared.beginOutputEdit()
+                            SettingsHistory.shared.willEditWiring()
                             let pin = vm.adatInputPin
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let status = vm.setAdatInputEnable(en)
@@ -9413,7 +8360,7 @@ struct HardwareSettingsTab: View {
                         Spacer()
                         pinMenu(.adatRx, function: .adatRx,
                                 current: vm.adatInputPin == ADAT_INPUT_PIN_UNSET ? nil : vm.adatInputPin) { newPin in
-                            SettingsSaveCoordinator.shared.beginOutputEdit()
+                            SettingsHistory.shared.willEditWiring()
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let status = vm.setAdatInputPin(newPin)
                                 DispatchQueue.main.async {
@@ -9444,7 +8391,7 @@ struct HardwareSettingsTab: View {
                             get: { vm.adatInputClockMode },
                             set: { newMode in
                                 guard newMode != vm.adatInputClockMode else { return }
-                                SettingsSaveCoordinator.shared.beginOutputEdit()
+                                SettingsHistory.shared.willEditWiring()
                                 DispatchQueue.global(qos: .userInitiated).async {
                                     let status = vm.setAdatInputClockMode(newMode)
                                     DispatchQueue.main.async {
@@ -9488,7 +8435,7 @@ struct HardwareSettingsTab: View {
                                 }
                                 HStack(spacing: 8) {
                                     Button {
-                                        SettingsSaveCoordinator.shared.beginOutputEdit()
+                                        SettingsHistory.shared.willEditWiring()
                                         let pin = vm.adatPin
                                         DispatchQueue.global(qos: .userInitiated).async {
                                             let status = vm.setAdatEnable(true)
@@ -9557,7 +8504,7 @@ struct HardwareSettingsTab: View {
                 } header: {
                     Label("ADAT Input", systemImage: "fibrechannel")
                 } footer: {
-                    Text("Pairs with an outboard ADC (for example a Behringer ADA8200) to turn DSPi into an analog-in processor. In master mode, wire DSPi's ADAT output to the box's ADAT input and the box's ADAT output back to the data pin here. The 8 channels arrive as input channels 1-8 with full per-input EQ and metering. Save a preset to keep this wiring.")
+                    Text("Pairs with an outboard ADC (for example a Behringer ADA8200) to turn DSPi into an analog-in processor. In master mode, wire DSPi's ADAT output to the box's ADAT input and the box's ADAT output back to the data pin here. The 8 channels arrive as input channels 1-8 with full per-input EQ and metering.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -9615,7 +8562,7 @@ struct HardwareSettingsTab: View {
                     Toggle(isOn: Binding(
                         get: { vm.adatEnabled },
                         set: { en in
-                            SettingsSaveCoordinator.shared.beginOutputEdit()
+                            SettingsHistory.shared.willEditWiring()
                             let pin = vm.adatPin
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let status = vm.setAdatEnable(en)
@@ -9663,7 +8610,7 @@ struct HardwareSettingsTab: View {
                         }
                         Spacer()
                         pinMenu(.adatTx, function: .adatTx, current: vm.adatPin) { newPin in
-                            SettingsSaveCoordinator.shared.beginOutputEdit()
+                            SettingsHistory.shared.willEditWiring()
                             DispatchQueue.global(qos: .userInitiated).async {
                                 let status = vm.setAdatPin(newPin)
                                 DispatchQueue.main.async {
@@ -9771,7 +8718,7 @@ struct HardwareSettingsTab: View {
             Picker("", selection: Binding(
                 get: { vm.pwmLevels[slot] },
                 set: { level in
-                    SettingsSaveCoordinator.shared.beginOutputEdit()
+                    SettingsHistory.shared.willEditWiring()
                     DispatchQueue.global(qos: .userInitiated).async { vm.setPwmLevel(slot: slot, level: level) }
                     statusMessage = "\(output.name) PWM Quality set to \(Self.pwmLevelName(level))"
                     statusIsError = false
@@ -9805,7 +8752,7 @@ struct HardwareSettingsTab: View {
     /// and moves the right pin to the new pin's partner when the pair would break.
     private func setPwmLeftPin(_ output: PinOutput, pin: UInt8) {
         let slot = output.id
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setOutputPin(output: slot, pin: pin)
             let conflict = status == PIN_CONFIG_PIN_IN_USE
@@ -9852,7 +8799,7 @@ struct HardwareSettingsTab: View {
             var c = vm.decodeConfig
             change(&c)
             guard c != vm.decodeConfig else { return }
-            SettingsSaveCoordinator.shared.beginOutputEdit()
+            SettingsHistory.shared.willEditWiring()
             vm.setDecodeConfig(c)
         }
         return Section {
@@ -10026,7 +8973,7 @@ struct HardwareSettingsTab: View {
     @ViewBuilder
     private func spdifPinPicker(index: Int) -> some View {
         pinMenu(.spdifRx(index), function: .spdifRx, index: index, current: vm.spdifPin(index: index)) { newPin in
-            SettingsSaveCoordinator.shared.beginOutputEdit()
+            SettingsHistory.shared.willEditWiring()
             DispatchQueue.global(qos: .userInitiated).async {
                 let status = vm.setSpdifRxPin(index: index, newPin)
                 DispatchQueue.main.async {
@@ -10065,7 +9012,7 @@ struct HardwareSettingsTab: View {
         guard target != vm.spdifRxCount else { return }
         let from = vm.spdifRxCount
         let blockOn = vm.spdifRxEnabled
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setSpdifRxCount(target)
             let conflict = status == PIN_CONFIG_PIN_IN_USE && blockOn && target > from
@@ -10083,7 +9030,7 @@ struct HardwareSettingsTab: View {
     private func setSpdifBlockEnabled(_ on: Bool) {
         guard on != vm.spdifRxEnabled else { return }
         let count = vm.spdifRxCount
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setSpdifRxEnable(on)
             let conflict = status == PIN_CONFIG_PIN_IN_USE && on ? spdifClaimConflicts(0..<count) : nil
@@ -10100,7 +9047,7 @@ struct HardwareSettingsTab: View {
     private func setI2SBlockEnabled(_ on: Bool) {
         guard on != vm.i2sInputEnabled else { return }
         let pins = (vm.anySlotIsI2S ? [] : vm.activeI2SClockPins) + Array(vm.i2sRxPins.prefix(vm.i2sActivePairs))
-        SettingsSaveCoordinator.shared.beginOutputEdit()
+        SettingsHistory.shared.willEditWiring()
         DispatchQueue.global(qos: .userInitiated).async {
             let status = vm.setI2SInputEnable(on)
             let conflict = status == PIN_CONFIG_PIN_IN_USE && on
@@ -10186,7 +9133,7 @@ struct HardwareSettingsTab: View {
             if isPWM {
                 setPwmLeftPin(output, pin: pin)
             } else {
-                SettingsSaveCoordinator.shared.beginOutputEdit()
+                SettingsHistory.shared.willEditWiring()
                 setPinForOutput(slot, pin: pin)
             }
         }
@@ -10200,7 +9147,7 @@ struct HardwareSettingsTab: View {
         Binding(
             get: { vm.outputSlotTypes[output.id] },
             set: { newType in
-                SettingsSaveCoordinator.shared.beginOutputEdit()
+                SettingsHistory.shared.willEditWiring()
                 let slotID = output.id
                 DispatchQueue.global(qos: .userInitiated).async {
                     let status = vm.setOutputSlotType(slot: slotID, type: newType)
@@ -10746,7 +9693,7 @@ struct FileMenuActions {
             if report.lockedOut {
                 showError("The configuration was not applied: \(DeviceLock.refusalMessage).")
             } else {
-                showImportResult(report)
+                showImportResult(report, hardwareIO: options.hardwareIO)
             }
         }
     }
@@ -10785,9 +9732,9 @@ struct FileMenuActions {
         informative += "\n\nEQ, crossover, delays, gains, routing and the DSP features are always applied."
         alert.informativeText = informative
 
-        let volumeCheck = NSButton(checkboxWithTitle: "Volume levels (master and listening volume)",
+        let volumeCheck = NSButton(checkboxWithTitle: "Listening volume",
                                    target: nil, action: nil)
-        let ioCheck = NSButton(checkboxWithTitle: "Hardware I/O (GPIO pins, clocks, ADAT, inputs, output limiters, AC-3/DTS decoding)",
+        let ioCheck = NSButton(checkboxWithTitle: "Hardware I/O (GPIO pins, clocks, ADAT, inputs, output limiters, AC-3/DTS decoding, LG Sound Sync)",
                                target: nil, action: nil)
 
         let accessory = NSStackView(views: [volumeCheck, ioCheck])
@@ -10806,7 +9753,7 @@ struct FileMenuActions {
                                   hardwareIO: ioCheck.state == .on)
     }
 
-    private static func showImportResult(_ report: PresetApplyReport) {
+    private static func showImportResult(_ report: PresetApplyReport, hardwareIO: Bool) {
         var lines = ["""
             Applied \(report.channelsApplied) channels, \(report.bandsApplied) EQ bands, \
             \(report.crossoverBandsApplied) crossover bands, \(report.crosspointsApplied) crosspoints.
@@ -10822,8 +9769,12 @@ struct FileMenuActions {
         // Everything landed in RAM.  Saying so avoids the trap of power-cycling
         // and losing the whole import.  "Preset slot" rather than "preset", to
         // keep it distinct from the file that was just imported.
-        lines.append("These changes are live but not yet stored on the device. "
-                   + "Save them to a preset slot to keep them.")
+        lines.append("The imported sound is live but not yet stored on the device. "
+                   + "Save it to a preset slot to keep it.")
+        if hardwareIO {
+            lines.append("The hardware settings are stored on the device automatically. "
+                       + "Undo in Settings puts them back, except for the output limiters.")
+        }
 
         let text = lines.joined(separator: "\n\n")
         // Anything the device refused or couldn't do isn't a success, so don't
@@ -10837,57 +9788,6 @@ struct FileMenuActions {
             alert.alertStyle = .informational
             alert.addButton(withTitle: "OK")
             alert.runModal()
-        }
-    }
-
-    /// Persist the device's current live master volume to its independent
-    /// (mode 0) storage, so the value survives a reboot. Action runs on a
-    /// background queue because the underlying USB control transfer is
-    /// synchronous and we don't want to stall the menu / main thread.
-    static func saveMasterVolume() {
-        let vm = AppState.shared.viewModel
-        guard vm.isDeviceConnected else {
-            showError("No device connected.")
-            return
-        }
-        let savedDB = vm.masterVolumeDB
-        DispatchQueue.global(qos: .userInitiated).async {
-            let ok = vm.saveMasterVolume()
-            DispatchQueue.main.async {
-                if ok {
-                    let display = savedDB <= -128 ? "−∞ dB (mute)" : String(format: "%.1f dB", savedDB)
-                    showSuccess("Master volume saved (\(display)). It will be applied on next boot.")
-                } else {
-                    showError("Failed to save master volume — the device did not acknowledge the request.")
-                }
-            }
-        }
-    }
-
-    /// Persist the device's current live output configuration (output pins,
-    /// output types, I2S clocks, S/PDIF RX pin, output limiters) to its
-    /// independent (directory) storage so it survives a reboot. Relevant in
-    /// INDEPENDENT mode, where per-field edits apply live but only persist
-    /// after an explicit save. Runs on a background queue because the underlying USB control transfer
-    /// is synchronous.
-    static func saveOutputConfig() {
-        let vm = AppState.shared.viewModel
-        guard vm.isDeviceConnected else {
-            showError("No device connected.")
-            return
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = vm.saveOutputConfigResult()
-            DispatchQueue.main.async {
-                switch result {
-                case .success:
-                    showSuccess("Output configuration saved. It will be applied on next boot.")
-                case .failure(.locked):
-                    showError("Failed to save output configuration: \(DeviceLock.refusalMessage).")
-                case .failure:
-                    showError("Failed to save output configuration. The device did not acknowledge the request.")
-                }
-            }
         }
     }
 
@@ -11318,7 +10218,7 @@ struct FileMenuActions {
 
 // MARK: - Tools Menu Actions
 struct ToolsMenuActions {
-    static func commitParameters() {
+    static func savePreset() {
         let vm = AppState.shared.viewModel
         guard vm.isDeviceConnected else {
             showError("Not connected to device")
@@ -11328,7 +10228,7 @@ struct ToolsMenuActions {
         let slot = vm.activePresetSlot
         let alert = NSAlert()
         alert.messageText = "Save Preset"
-        alert.informativeText = "Save current parameters to preset slot \(slot + 1)?"
+        alert.informativeText = "Store the current sound in preset \(slot + 1)?"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
@@ -11347,7 +10247,7 @@ struct ToolsMenuActions {
     static func revertToSaved() {
         let alert = NSAlert()
         alert.messageText = "Revert to Saved"
-        alert.informativeText = "Revert to last saved parameters?\n\nCurrent unsaved changes will be lost."
+        alert.informativeText = "Go back to the preset as it was last saved?\n\nChanges to the sound since then will be lost. Device settings stay as they are."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Revert")
         alert.addButton(withTitle: "Cancel")
@@ -11361,21 +10261,21 @@ struct ToolsMenuActions {
             let result = vm.loadParams()
             switch result {
             case FLASH_OK:
-                showSuccess("Parameters reverted successfully")
+                showSuccess("Preset reverted successfully")
             case FLASH_ERR_NO_DATA:
-                showInfo("No saved parameters found.\n\nThe device is using factory defaults.")
+                showInfo("No saved preset was found.\n\nThe device is using its default sound.")
             case FLASH_ERR_CRC:
                 showError("Saved data is corrupted")
             default:
-                showError("Failed to load parameters")
+                showError("Failed to load the preset")
             }
         }
     }
 
-    static func factoryReset() {
+    static func resetSound() {
         let alert = NSAlert()
-        alert.messageText = "Factory Reset"
-        alert.informativeText = "Do you wish to clear all active parameters?\n\nThis will not overwrite your saved parameters unless you run 'Commit Parameters'."
+        alert.messageText = "Reset Sound"
+        alert.informativeText = "Reset filters, mixer and effects to their defaults?\n\nYour saved presets stay as they are until you use Save Preset. Pins, controls and other device settings are not changed."
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Reset")
         alert.addButton(withTitle: "Cancel")
@@ -11386,12 +10286,11 @@ struct ToolsMenuActions {
                 showError("Not connected to device")
                 return
             }
-            let result = vm.factoryReset()
-            switch result {
+            switch vm.resetSound() {
             case FLASH_OK:
-                showSuccess("Factory reset complete")
+                showSuccess("The sound was reset")
             default:
-                showError("Failed to reset parameters")
+                showError("Failed to reset the sound")
             }
         }
     }
@@ -11664,7 +10563,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let vm = AppState.shared.viewModel
-        guard vm.isDeviceConnected, vm.hasUnsavedChanges else { return .terminateNow }
+        guard vm.isDeviceConnected else { return .terminateNow }
+        guard vm.hasUnsavedChanges else { return finishDeviceSettings(vm) }
 
         let diff = vm.computeDiff()
         let action = PresetAlerts.showUnsavedChangesAlert(diff: diff)
@@ -11679,6 +10579,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let status = vm.savePreset(slot: slot, activeSlot: slot)
                 DispatchQueue.main.async {
                     if status == PRESET_OK {
+                        // Saving a preset stores waiting device settings too.
                         NSApp.reply(toApplicationShouldTerminate: true)
                     } else {
                         let alert = NSAlert()
@@ -11695,8 +10596,33 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return .terminateLater
         case .discard:
-            return .terminateNow
+            return finishDeviceSettings(vm)
         case .cancel:
+            AppUpdateChecker.shared.quitCancelled()
+            return .terminateCancel
+        }
+    }
+
+    /// Settings that wait for the audio to stop are stored without this app, so
+    /// this only offers not to wait.
+    @MainActor private func finishDeviceSettings(_ vm: DSPViewModel) -> NSApplication.TerminateReply {
+        guard vm.saving.deviceWaitsForSilence else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Some settings are not saved yet"
+        alert.informativeText = "The device saves them by itself when the audio stops, as long as it stays switched on.\n\nSave Now mutes the audio for a moment."
+        alert.addButton(withTitle: "Quit")
+        alert.addButton(withTitle: "Save Now and Quit")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .terminateNow
+        case .alertSecondButtonReturn:
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = vm.transport.setAndWait(VC.STORE.SAVE_NOW, data: Data())
+                DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
+            }
+            return .terminateLater
+        default:
             AppUpdateChecker.shared.quitCancelled()
             return .terminateCancel
         }
@@ -11970,16 +10896,6 @@ struct DSPi_ConsoleApp: App {
                 Button("Back Up Device...") {
                     FileMenuActions.backUpDevice()
                 }
-
-                Divider()
-
-                Button("Save Master Volume") {
-                    FileMenuActions.saveMasterVolume()
-                }
-
-                Button("Save Output Configuration") {
-                    FileMenuActions.saveOutputConfig()
-                }
                 }
                 .disabled(onboarding.shouldTakeOverMainWindow())
             }
@@ -12032,19 +10948,19 @@ struct DSPi_ConsoleApp: App {
                 // not the CommandGroup itself, because a command group is
                 // not a View and carries no .disabled.
                 Group {
-                Button("Commit Parameters...") {
-                    ToolsMenuActions.commitParameters()
+                Button("Save Preset...") {
+                    ToolsMenuActions.savePreset()
                 }
 
                 Button("Revert to Saved...") {
                     ToolsMenuActions.revertToSaved()
                 }
 
-                Button("Factory Reset...") {
-                    ToolsMenuActions.factoryReset()
+                Button("Reset Sound...") {
+                    ToolsMenuActions.resetSound()
                 }
-                .disabled(!linkStatus.isAvailable(VC.STORE.FACTORY_RESET, set: true))
-                .help(linkStatus.isAvailable(VC.STORE.FACTORY_RESET, set: true) ? "" : DeviceLinkStatus.wiredOnlyHelp)
+                .disabled(!linkStatus.isAvailable(VC.STORE.RESET_SOUND, set: true))
+                .help(linkStatus.isAvailable(VC.STORE.RESET_SOUND, set: true) ? "" : DeviceLinkStatus.wiredOnlyHelp)
 
                 // STM32H723 firmware cannot self-reboot into a USB bootloader
                 // — there's no UF2 path on that platform, so hide the entry

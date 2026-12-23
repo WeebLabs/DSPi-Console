@@ -10,24 +10,24 @@ import Foundation
 /// One phase of a restore, in the order the engine runs them.
 enum DeviceRestoreStep: Equatable {
     /// Clear control-surface bindings, disable the UART / I2C control
-    /// interfaces and the DAC mute, so a preset's pin writes are not refused
+    /// interfaces and the DAC mute, so the pin writes are not refused
     /// for a pin one of them still holds.  Each is re-applied later from the
     /// backup.
     case releasePinHolders
-    /// Board name, source names, output-config and master-volume modes.
+    /// Names, LG Sound Sync and when settings are saved.
     case deviceSettings
-    /// Bluetooth before the presets, so a preset whose source is Bluetooth
-    /// finds the input switched on.
+    /// The inputs before the presets, so a preset finds the one it plays from
+    /// switched on.
     case wireless
-    case independentOutputConfig
-    case independentMasterVolume
+    case wiring
+    case masterVolume
     case preset(slot: Int)
     case startup
     case dacMute
     case controlSurfaces
     case controlInterfaces
     /// Last: options the device refuses while an output slot is PWM depend
-    /// on the slot types the final preset left behind.
+    /// on the slot types.
     case outputLatency
 }
 
@@ -58,12 +58,8 @@ enum DeviceRestorePlanner {
         }
         steps.append(.deviceSettings)
         if let w = backup.wireless, !w.restoreSettings.isEmpty || w.vbanStreamName != nil { steps.append(.wireless) }
-        if d.outputConfigMode == OUTPUT_CONFIG_MODE_INDEPENDENT, d.outputConfig != nil {
-            steps.append(.independentOutputConfig)
-        }
-        if d.masterVolumeMode == MASTER_VOLUME_MODE_INDEPENDENT, d.savedMasterVolumeDb != nil {
-            steps.append(.independentMasterVolume)
-        }
+        if backup.wiring != nil { steps.append(.wiring) }
+        if backup.masterVolumeDb != nil || backup.startupVolume != nil { steps.append(.masterVolume) }
         steps += presetOrder(backup).map { .preset(slot: $0.slot) }
         if d.startupMode != nil || d.defaultSlot != nil { steps.append(.startup) }
         if d.dacHwMute != nil { steps.append(.dacMute) }

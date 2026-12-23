@@ -19,9 +19,10 @@ final class DeviceBackupTests: XCTestCase {
         b.device.startupMode = 1
         b.device.defaultSlot = 2
         b.device.activeSlot = 1
-        b.device.outputConfigMode = OUTPUT_CONFIG_MODE_WITH_PRESET
-        b.device.masterVolumeMode = MASTER_VOLUME_MODE_INDEPENDENT
-        b.device.savedMasterVolumeDb = -12.5
+        b.device.masterVolumeDb = -12.5
+        b.device.startupVolume = StartupVolume(fixed: true, db: -30)
+        b.device.savePolicy = SavePolicy(atSilence: true, seconds: 10)
+        b.device.outputConfig = .init()
         b.device.outputLatencyId = 2
 
         var doc = PresetDocument()
@@ -110,7 +111,9 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertEqual(back.device.name, "Living Room")
         XCTAssertEqual(back.device.inputSourceNames, original.device.inputSourceNames)
         XCTAssertEqual(back.device.activeSlot, 1)
-        XCTAssertEqual(back.device.savedMasterVolumeDb, -12.5)
+        XCTAssertEqual(back.masterVolumeDb, -12.5)
+        XCTAssertEqual(back.startupVolume, StartupVolume(fixed: true, db: -30))
+        XCTAssertEqual(back.device.savePolicy, SavePolicy(atSilence: true, seconds: 10))
         XCTAssertEqual(back.presets.map(\.slot), [3, 1, 0])
         XCTAssertEqual(back.presets[0].name, "Music")
         XCTAssertEqual(back.presets[0].document.channels.first?.eq.first?.freqHz, 1000)
@@ -245,7 +248,8 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertEqual(steps[lastPreset], .preset(slot: 1))
         XCTAssertLessThan(steps.firstIndex(of: .deviceSettings)!, firstPreset)
         XCTAssertLessThan(steps.firstIndex(of: .wireless)!, firstPreset)
-        XCTAssertLessThan(steps.firstIndex(of: .independentMasterVolume)!, firstPreset)
+        XCTAssertLessThan(steps.firstIndex(of: .masterVolume)!, firstPreset)
+        XCTAssertLessThan(steps.firstIndex(of: .wiring)!, firstPreset)
         XCTAssertGreaterThan(steps.firstIndex(of: .controlSurfaces)!, lastPreset)
         XCTAssertGreaterThan(steps.firstIndex(of: .controlInterfaces)!, lastPreset)
         XCTAssertGreaterThan(steps.firstIndex(of: .startup)!, lastPreset)
@@ -256,11 +260,53 @@ final class DeviceBackupTests: XCTestCase {
         var b = sampleBackup()
         b.controlSurfaces = nil
         b.controlInterfaces = nil
-        b.device.masterVolumeMode = MASTER_VOLUME_MODE_WITH_PRESET
         let steps = DeviceRestorePlanner.steps(for: b)
         XCTAssertFalse(steps.contains(.releasePinHolders))
-        XCTAssertFalse(steps.contains(.independentMasterVolume))
-        XCTAssertFalse(steps.contains(.independentOutputConfig))
+    }
+
+    // MARK: Files from before the device saved its settings itself
+
+    private func olderBackup(_ device: String) throws -> DeviceBackup {
+        func preset(_ slot: Int, volume: Float, pin: Int) -> String {
+            """
+            {"slot": \(slot), "name": "P\(slot)", "document":
+             {"schemaVersion": 1, "global": {"masterVolumeDb": \(volume), "lgSoundSyncEnabled": \(slot == 1)},
+              "io": {"i2sBckPin": \(pin)}}}
+            """
+        }
+        let json = """
+        {"schema": 1, "device": \(device),
+         "presets": [\(preset(0, volume: -10, pin: 11)), \(preset(1, volume: -25, pin: 12))]}
+        """
+        return try DeviceBackupFile.decode(Data(json.utf8))
+    }
+
+    func testOlderFileWithSettingsInPresetsUsesTheStartupPreset() throws {
+        let startsWithDefault = try olderBackup(#"{"startupMode": 0, "defaultSlot": 1, "activeSlot": 0, "outputConfigMode": 1, "masterVolumeMode": 1}"#)
+        XCTAssertEqual(startsWithDefault.masterVolumeDb, -25)
+        XCTAssertEqual(startsWithDefault.startupVolume, StartupVolume(fixed: false, db: -25))
+        XCTAssertEqual(startsWithDefault.wiring?.io.i2sBckPin, 12)
+        XCTAssertEqual(startsWithDefault.lgSoundSyncEnabled, true)
+
+        let startsWithLast = try olderBackup(#"{"startupMode": 1, "defaultSlot": 1, "activeSlot": 0}"#)
+        XCTAssertEqual(startsWithLast.wiring?.io.i2sBckPin, 11)
+        XCTAssertEqual(startsWithLast.lgSoundSyncEnabled, false)
+
+        // The other preset's own values have no place any more, and the user is told.
+        XCTAssertEqual(startsWithLast.settingsLost(of: startsWithLast.presets[0]), [])
+        XCTAssertEqual(startsWithLast.settingsLost(of: startsWithLast.presets[1]),
+                       ["inputs, outputs and pins", "LG Sound Sync", "master volume"])
+    }
+
+    func testOlderFileWithIndependentSettingsKeepsThem() throws {
+        let b = try olderBackup("""
+            {"startupMode": 0, "defaultSlot": 1, "activeSlot": 0, "outputConfigMode": 0, "masterVolumeMode": 0,
+             "savedMasterVolumeDb": -40, "outputConfig": {"io": {"i2sBckPin": 20}}}
+            """)
+        XCTAssertEqual(b.masterVolumeDb, -40)
+        XCTAssertEqual(b.settingsLost(of: b.presets[0]), ["LG Sound Sync"], "the presets' pins and volume were never used")
+        XCTAssertEqual(b.startupVolume, StartupVolume(fixed: true, db: -40), "that firmware always started at the stored level")
+        XCTAssertEqual(b.wiring?.io.i2sBckPin, 20)
     }
 
     // MARK: Control-surface filtering

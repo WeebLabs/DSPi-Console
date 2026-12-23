@@ -333,7 +333,6 @@ final class ControlSurfacesWireTests: XCTestCase {
     /// at 16 bytes, and its deferred outcome is reported as 0x80 | sub-slot.
     func testIrCommandHighSubSlotOutcomeEncoding() {
         XCTAssertEqual(CS_LAST_SLOT_IR_FLAG | UInt8(15), 0x8F)
-        XCTAssertNotEqual(CS_LAST_SLOT_IR_FLAG | UInt8(15), CS_LAST_SLOT_SAVE)
         let c = IrCommand(
             noun: UInt8(CS_NOUN_USER_MUTE), action: UInt8(CS_ACT_TOGGLE),
             proto: CS_IR_PROTO_RC5, code: 0x0000100D)
@@ -393,7 +392,6 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(CS_STATUS_PWM_CONFLICT, 0x19)
         XCTAssertEqual(CS_STATUS_EVENT_IN_USE, 0x1A)
         XCTAssertEqual(CS_STATUS_BUSY, 0x1B)
-        XCTAssertEqual(CS_STATUS_FLASH_ERROR, 0x1C)
         XCTAssertEqual(CS_STATUS_IR_IN_USE, 0x1D)
         XCTAssertEqual(CS_STATUS_NO_IR, 0x1E)
         XCTAssertEqual(CS_MAX_BINDINGS, 16)
@@ -414,8 +412,6 @@ final class ControlSurfacesWireTests: XCTestCase {
         XCTAssertEqual(VC.CS.IR_LEARN_STATUS.id, 0x0A31)
         XCTAssertEqual(VC.CS.IR_LEARN_ARM.id, 0x0A32)
         XCTAssertEqual(VC.CS.IR_LEARN_CANCEL.id, 0x0A33)
-        XCTAssertEqual(VC.CS.SAVE.id, 0x0A18)
-        XCTAssertEqual(VC.CS.REVERT.id, 0x0A19)
     }
 
     // MARK: - Caps v4 additions (§11.4)
@@ -840,7 +836,7 @@ final class ControlSurfacesWireTests: XCTestCase {
         let bindingSlots = (0..<CS_MAX_BINDINGS).map { UInt8($0) }
         let macroTags = (0..<CS_MAX_MACROS).map { CS_LAST_SLOT_MACRO_FLAG | UInt8($0) }
         let irTags = (0..<CS_MAX_IR_COMMANDS).map { CS_LAST_SLOT_IR_FLAG | UInt8($0) }
-        let all = bindingSlots + macroTags + irTags + [CS_LAST_SLOT_SAVE]
+        let all = bindingSlots + macroTags + irTags
         XCTAssertEqual(Set(all).count, all.count, "deferred outcome tags collide")
     }
 
@@ -1001,7 +997,7 @@ final class ControlSurfacesWireTests: XCTestCase {
     func testDisplayOutcomeTagsAreDisjoint() {
         var display: [UInt8] = [CS_LAST_SLOT_DISPLAY_FLAG]
         for i in 0..<CS_MAX_DISPLAY_PAGES { display.append(CS_LAST_SLOT_DISPLAY_FLAG | UInt8(i)) }
-        var others: [UInt8] = [CS_LAST_SLOT_SAVE]
+        var others: [UInt8] = []
         for i in 0..<CS_MAX_BINDINGS { others.append(UInt8(i)) }
         for i in 0..<CS_MAX_MACROS { others.append(CS_LAST_SLOT_MACRO_FLAG | UInt8(i)) }
         for i in 0..<CS_MAX_IR_COMMANDS { others.append(CS_LAST_SLOT_IR_FLAG | UInt8(i)) }

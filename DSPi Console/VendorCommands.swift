@@ -36,7 +36,7 @@ enum VC {
         static let CORE1_MODE = VendorCommand(0x0123)
         /// Board name, NUL padded; a SET keeps at most 31 bytes. GET and SET.
         static let DEVICE_NAME = VendorCommand(0x0124)
-        /// GET u8 LED mode, flags (1 write queued), 0, 0. SET u8 mode: 0 blink at 1 Hz, 1 solid, 2 off (else VC_ERR_VALUE); takes effect at once on every board type and is stored device-wide (not per preset, kept by factory reset). GET and SET.
+        /// LED mode: 0 blink at 1 Hz, 1 solid, 2 off (else VC_ERR_VALUE); one setting for every board type. GET and SET.
         static let LED = VendorCommand(0x0125)
         /// Reboot into the USB bootloader after the reply has gone out. SET.
         static let ENTER_BOOTLOADER = VendorCommand(0x0130)
@@ -58,7 +58,7 @@ enum VC {
         static let PIN_CLAIMS = VendorCommand(0x0151)
     }
 
-    /// Preset slots, directory, startup, IO config persistence, factory reset, bulk parameters.
+    /// Preset slots, startup, saving, sound reset, bulk parameters.
     enum STORE {
         static let page: UInt8 = 0x02
         /// Save the live state to a slot and make it active. SET.
@@ -71,17 +71,23 @@ enum VC {
         static let PRESET_NAME = VendorCommand(0x0213)
         /// Active slot. GET.
         static let PRESET_ACTIVE = VendorCommand(0x0214)
-        /// Occupied mask u16, startup mode, default slot, last active, IO config mode, master volume mode. GET.
+        /// Occupied mask u16, startup mode, startup slot, active slot. GET.
         static let DIRECTORY = VendorCommand(0x0215)
-        /// Startup mode and default slot. GET and SET.
+        /// Preset at power on: u8 mode (0 fixed slot, 1 last used), u8 slot for mode 0. GET and SET.
         static let STARTUP = VendorCommand(0x0216)
-        /// IO config persistence: 0 independent, 1 with preset; other values store 0. GET and SET.
-        static let OUTPUT_CONFIG_MODE = VendorCommand(0x0220)
-        /// Persist the live IO config to the device-wide block. SET.
-        static let OUTPUT_CONFIG_SAVE = VendorCommand(0x0221)
-        /// Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written. SET.
-        static let FACTORY_RESET = VendorCommand(0x0230)
-        /// WireBulkParams V40; a SET must be the whole struct. GET and SET.
+        /// When device settings are saved: u8 mode (0 after a delay, 1 when silent), u8 seconds 1 to 60. GET and SET.
+        static let SAVE_POLICY = VendorCommand(0x0220)
+        /// u16 flags, u8 last result, u8 seconds until the save (0xFF: silence), u32 saves, u32 pending records, 4 reserved. GET.
+        static let SAVE_STATE = VendorCommand(0x0221)
+        /// Save everything pending without waiting; VC_ERR_STATE during a hold. SET.
+        static let SAVE_NOW = VendorCommand(0x0222)
+        /// 0 ends the hold and saves, 1 holds every save for 10 s, 2 ends it and puts the stored settings back. SET.
+        static let SAVE_HOLD = VendorCommand(0x0223)
+        /// GET: u16 limiter outputs, u8 others (1 latency, 2 LG Sound Sync, 4 automation arm), u8 1 when an automation made any. SET: 1 keep, 2 undo. GET and SET.
+        static let TEMPORARY = VendorCommand(0x0224)
+        /// Reset the live sound to its defaults; nothing is stored until PRESET_SAVE. SET.
+        static let RESET_SOUND = VendorCommand(0x0230)
+        /// WireBulkParams V40; a SET must be the whole struct and applies the device sections only with header flag bit 0. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
         /// WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order. GET and SET.
         static let ALL_PARAMS_CHUNK = VendorCommand(0x0241)
@@ -202,12 +208,8 @@ enum VC {
         static let PREAMP = VendorCommand(0x0540)
         /// Master volume ceiling, f32 dB, clamped to -128..0 (-128 mutes). GET and SET.
         static let MASTER_VOLUME = VendorCommand(0x0550)
-        /// 0 independent, 1 per preset; other values store 0. GET and SET.
-        static let MASTER_VOLUME_MODE = VendorCommand(0x0551)
-        /// Save the live master volume as the independent value. SET.
-        static let MASTER_VOLUME_SAVE = VendorCommand(0x0552)
-        /// Saved independent master volume, f32 dB. GET.
-        static let MASTER_VOLUME_SAVED = VendorCommand(0x0553)
+        /// Master volume at power on: u8 mode (0 last used, 1 fixed), f32 dB for the fixed level. GET and SET.
+        static let STARTUP_VOLUME = VendorCommand(0x0551)
         /// User volume, f32 dB, clamped to -60..0, 1/256 dB steps. GET and SET.
         static let USER_VOLUME = VendorCommand(0x0560)
         /// User mute, non-zero mutes. GET and SET.
@@ -485,15 +487,11 @@ enum VC {
         static let STATUS = VendorCommand(0x0A12)
         /// Macro limits, validity and the running macro. GET.
         static let EXT_STATUS = VendorCommand(0x0A13)
-        /// Persist the whole live configuration. SET.
-        static let SAVE = VendorCommand(0x0A18)
-        /// Discard the live preview and re-apply the stored configuration. SET.
-        static let REVERT = VendorCommand(0x0A19)
         /// Slot name, NUL padded; a single NUL clears it. GET and SET.
         static let SLOT_NAME = VendorCommand(0x0A21)
         /// Pins a binding of one type in one slot could take: status, flags, generation, masks, shareable. GET.
         static let BINDING_PIN_AVAIL = VendorCommand(0x0A22)
-        /// One binding, live preview. GET and SET.
+        /// One binding. GET and SET.
         static let BINDING = VendorCommand(0x0A23)
         /// Learn state, protocol and the last learned code. GET.
         static let IR_LEARN_STATUS = VendorCommand(0x0A31)
@@ -501,7 +499,7 @@ enum VC {
         static let IR_LEARN_ARM = VendorCommand(0x0A32)
         /// Cancel IR learn. SET.
         static let IR_LEARN_CANCEL = VendorCommand(0x0A33)
-        /// One IR command, live preview. GET and SET.
+        /// One IR command. GET and SET.
         static let IR_CMD = VendorCommand(0x0A34)
         /// Macro name and step count. GET and SET.
         static let MACRO_HEADER = VendorCommand(0x0A51)
@@ -513,7 +511,7 @@ enum VC {
         static let MACRO_FIRE = VendorCommand(0x0A58)
         /// Stop the running macro. SET.
         static let MACRO_CANCEL = VendorCommand(0x0A59)
-        /// Events and conditions that fire one macro, live preview; all zero clears. GET and SET.
+        /// Events and conditions that fire one macro; all zero clears. GET and SET.
         static let AUTO_TRIGGER = VendorCommand(0x0A5A)
         /// Automation limits, queue, breaker trips, validity and run counts. GET.
         static let AUTO_STATUS = VendorCommand(0x0A5B)
@@ -775,16 +773,16 @@ enum VC {
 
 extension VendorCommandRegistry {
     static let pages: [VendorPageInfo] = [
-        VendorPageInfo(number: 0x01, name: "SYS", revision: 2),
-        VendorPageInfo(number: 0x02, name: "STORE", revision: 1),
+        VendorPageInfo(number: 0x01, name: "SYS", revision: 3),
+        VendorPageInfo(number: 0x02, name: "STORE", revision: 2),
         VendorPageInfo(number: 0x03, name: "INPUT", revision: 3),
         VendorPageInfo(number: 0x04, name: "OUTPUT", revision: 1),
-        VendorPageInfo(number: 0x05, name: "ROUTE", revision: 1),
+        VendorPageInfo(number: 0x05, name: "ROUTE", revision: 2),
         VendorPageInfo(number: 0x06, name: "FILTER", revision: 1),
         VendorPageInfo(number: 0x07, name: "DYN", revision: 3),
         VendorPageInfo(number: 0x08, name: "FX", revision: 3),
         VendorPageInfo(number: 0x09, name: "MEAS", revision: 1),
-        VendorPageInfo(number: 0x0A, name: "CS", revision: 3),
+        VendorPageInfo(number: 0x0A, name: "CS", revision: 4),
         VendorPageInfo(number: 0x0B, name: "XPORT", revision: 1),
         VendorPageInfo(number: 0x0C, name: "CLOCK", revision: 1),
         VendorPageInfo(number: 0x0D, name: "RADIO", revision: 4),
@@ -833,11 +831,11 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.SYS.DEVICE_NAME, pageName: "SYS", name: "DEVICE_NAME",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
-                          flags: [.deferred, .flash, .restart], build: nil),
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.SYS.LED, pageName: "SYS", name: "LED",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(4), setMin: 1, setMax: 1,
-                          flags: [.deferred, .flash], build: nil),
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.SYS.ENTER_BOOTLOADER, pageName: "SYS", name: "ENTER_BOOTLOADER",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
@@ -881,7 +879,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.STORE.PRESET_LOAD, pageName: "STORE", name: "PRESET_LOAD",
                           hasGet: false, hasSet: true, address: .preset,
                           getLength: .none, setMin: 0, setMax: 0,
-                          flags: [.deferred, .flash, .restart], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.PRESET_DELETE, pageName: "STORE", name: "PRESET_DELETE",
                           hasGet: false, hasSet: true, address: .preset,
                           getLength: .none, setMin: 0, setMax: 0,
@@ -889,28 +887,40 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.STORE.PRESET_NAME, pageName: "STORE", name: "PRESET_NAME",
                           hasGet: true, hasSet: true, address: .preset,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
-                          flags: [.deferred, .flash, .restart], build: nil),
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.STORE.PRESET_ACTIVE, pageName: "STORE", name: "PRESET_ACTIVE",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(1), setMin: 0, setMax: 0,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.STORE.DIRECTORY, pageName: "STORE", name: "DIRECTORY",
                           hasGet: true, hasSet: false, address: .none,
-                          getLength: .fixed(7), setMin: 0, setMax: 0,
+                          getLength: .fixed(5), setMin: 0, setMax: 0,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.STORE.STARTUP, pageName: "STORE", name: "STARTUP",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(2), setMin: 2, setMax: 2,
-                          flags: [.deferred, .flash, .restart], build: nil),
-        VendorCommandInfo(command: VC.STORE.OUTPUT_CONFIG_MODE, pageName: "STORE", name: "OUTPUT_CONFIG_MODE",
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.STORE.SAVE_POLICY, pageName: "STORE", name: "SAVE_POLICY",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .flash, .restart], build: nil),
-        VendorCommandInfo(command: VC.STORE.OUTPUT_CONFIG_SAVE, pageName: "STORE", name: "OUTPUT_CONFIG_SAVE",
+                          getLength: .fixed(2), setMin: 2, setMax: 2,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.STORE.SAVE_STATE, pageName: "STORE", name: "SAVE_STATE",
+                          hasGet: true, hasSet: false, address: .none,
+                          getLength: .fixed(16), setMin: 0, setMax: 0,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.STORE.SAVE_NOW, pageName: "STORE", name: "SAVE_NOW",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
                           flags: [.deferred, .flash, .restart], build: nil),
-        VendorCommandInfo(command: VC.STORE.FACTORY_RESET, pageName: "STORE", name: "FACTORY_RESET",
+        VendorCommandInfo(command: VC.STORE.SAVE_HOLD, pageName: "STORE", name: "SAVE_HOLD",
+                          hasGet: false, hasSet: true, address: .none,
+                          getLength: .none, setMin: 1, setMax: 1,
+                          flags: [.deferred, .flash, .restart], build: nil),
+        VendorCommandInfo(command: VC.STORE.TEMPORARY, pageName: "STORE", name: "TEMPORARY",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 1, setMax: 1,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.STORE.RESET_SOUND, pageName: "STORE", name: "RESET_SOUND",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
                           flags: [.deferred, .restart], build: nil),
@@ -933,7 +943,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.INPUT.SOURCE_NAME, pageName: "INPUT", name: "SOURCE_NAME",
                           hasGet: true, hasSet: true, address: .source,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
-                          flags: [.deferred, .flash, .restart], build: nil),
+                          flags: [], build: nil),
         VendorCommandInfo(command: VC.INPUT.SOURCES, pageName: "INPUT", name: "SOURCES",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(4), setMin: 0, setMax: 0,
@@ -1049,7 +1059,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.OUTPUT.LATENCY, pageName: "OUTPUT", name: "LATENCY",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .flash, .restart], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.OUTPUT.LATENCY_STATUS, pageName: "OUTPUT", name: "LATENCY_STATUS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(12), setMin: 0, setMax: 0,
@@ -1077,7 +1087,7 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.OUTPUT.DAC_MUTE_CONFIG, pageName: "OUTPUT", name: "DAC_MUTE_CONFIG",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(16), setMin: 16, setMax: 16,
-                          flags: [.deferred, .flash, .restart], build: nil),
+                          flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.OUTPUT.DAC_MUTE_TEST, pageName: "OUTPUT", name: "DAC_MUTE_TEST",
                           hasGet: false, hasSet: true, address: .none,
                           getLength: .none, setMin: 0, setMax: 0,
@@ -1126,17 +1136,9 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [], build: nil),
-        VendorCommandInfo(command: VC.ROUTE.MASTER_VOLUME_MODE, pageName: "ROUTE", name: "MASTER_VOLUME_MODE",
+        VendorCommandInfo(command: VC.ROUTE.STARTUP_VOLUME, pageName: "ROUTE", name: "STARTUP_VOLUME",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(1), setMin: 1, setMax: 1,
-                          flags: [.deferred, .flash, .restart], build: nil),
-        VendorCommandInfo(command: VC.ROUTE.MASTER_VOLUME_SAVE, pageName: "ROUTE", name: "MASTER_VOLUME_SAVE",
-                          hasGet: false, hasSet: true, address: .none,
-                          getLength: .none, setMin: 0, setMax: 0,
-                          flags: [.deferred, .flash, .restart], build: nil),
-        VendorCommandInfo(command: VC.ROUTE.MASTER_VOLUME_SAVED, pageName: "ROUTE", name: "MASTER_VOLUME_SAVED",
-                          hasGet: true, hasSet: false, address: .none,
-                          getLength: .fixed(4), setMin: 0, setMax: 0,
+                          getLength: .fixed(5), setMin: 5, setMax: 5,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.ROUTE.USER_VOLUME, pageName: "ROUTE", name: "USER_VOLUME",
                           hasGet: true, hasSet: true, address: .none,
@@ -1642,14 +1644,6 @@ extension VendorCommandRegistry {
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(12), setMin: 0, setMax: 0,
                           flags: [], build: nil),
-        VendorCommandInfo(command: VC.CS.SAVE, pageName: "CS", name: "SAVE",
-                          hasGet: false, hasSet: true, address: .none,
-                          getLength: .none, setMin: 0, setMax: 0,
-                          flags: [.deferred, .flash, .restart], build: nil),
-        VendorCommandInfo(command: VC.CS.REVERT, pageName: "CS", name: "REVERT",
-                          hasGet: false, hasSet: true, address: .none,
-                          getLength: .none, setMin: 0, setMax: 0,
-                          flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.CS.SLOT_NAME, pageName: "CS", name: "SLOT_NAME",
                           hasGet: true, hasSet: true, address: .csSlot,
                           getLength: .fixed(32), setMin: 1, setMax: 32,
@@ -1741,11 +1735,11 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.XPORT.UART_CONFIG, pageName: "XPORT", name: "UART_CONFIG",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(8), setMin: 8, setMax: 8,
-                          flags: [.setUsbOnly, .deferred, .flash, .restart], build: nil),
+                          flags: [.setUsbOnly, .deferred], build: nil),
         VendorCommandInfo(command: VC.XPORT.I2C_CONFIG, pageName: "XPORT", name: "I2C_CONFIG",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(8), setMin: 8, setMax: 8,
-                          flags: [.setUsbOnly, .deferred, .flash, .restart], build: nil),
+                          flags: [.setUsbOnly, .deferred], build: nil),
         VendorCommandInfo(command: VC.XPORT.STATUS, pageName: "XPORT", name: "STATUS",
                           hasGet: true, hasSet: false, address: .none,
                           getLength: .fixed(8), setMin: 0, setMax: 0,

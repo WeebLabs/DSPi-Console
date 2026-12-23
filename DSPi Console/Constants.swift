@@ -116,6 +116,8 @@ let NOTIFY_EVT_INPUT_SOURCES: UInt8 = 0x16
 /// An automation started, tripped or was refused; 8 bytes with the automation at 4,
 /// the CS_AUTO_REASON_* at 5 and the event term at 6 (automations_spec.md section 3).
 let NOTIFY_EVT_CS_AUTOMATION: UInt8 = 0x17
+/// The save state changed; 8 bytes, decoded by `DeviceSaveState`.
+let NOTIFY_EVT_SAVE_STATE: UInt8 = 0x18
 
 /// Levels ride the wire as one byte in 0.5 dB steps, with 243 meaning 0 dBFS -
 /// six decibels of headroom above it, because upmix-derived rows and hot EQ can
@@ -596,20 +598,6 @@ let PIN_CONFIG_INVALID_PARAM: UInt8  = 0x05
 // wired-only SET over Wi-Fi).  Distinct from 0xFF, which means no answer.
 let PIN_CONFIG_WIRED_ONLY: UInt8     = 0xFE
 
-// Preset request codes (0x90-0x9A)
-// 0x98/0x99 were REQ_PRESET_SET/GET_INCLUDE_PINS; repurposed as the
-// output-config persistence mode (the former include-pins flag is now a
-// mode governing the whole IO block — pins, output types, I2S MCK/BCK, and
-// the S/PDIF RX pin).  Payload/return is the 0/1 mode byte.
-
-// Output-config persistence modes (payload of 0x98 / response of 0x99, and
-// byte [5] of the REQ_PRESET_GET_DIR summary).  Mirrors the master-volume
-// independent/with-preset mechanism, but defaults to WITH_PRESET.
-let OUTPUT_CONFIG_MODE_INDEPENDENT: Int = 0   // Stored in directory, applied at boot, untouched by presets
-let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restored on preset load (default)
-
-// Channel name request codes
-
 // Bulk parameters (STORE.ALL_PARAMS): one flat WireBulkParams image, sized for
 // RP2350 on both platforms; RP2040 zero-pads the entries it lacks.  Only this
 // exact version is accepted.  Layout: firmware bulk_params.h.
@@ -729,12 +717,6 @@ let BASE_MATRIX_INPUTS: Int             = 2
 // Range: float dB, clamped to [-CENTER_VOLUME_INDEX, 0] = [-60, 0] dB.
 let USER_VOLUME_MIN_DB: Float          = -60.0
 let USER_VOLUME_MAX_DB: Float          = 0.0
-
-// Master volume request codes
-
-// Master volume persistence modes (payload of 0xD4 / response of 0xD5)
-let MASTER_VOLUME_MODE_INDEPENDENT: Int  = 0   // Saved in directory, applied at boot, untouched by presets
-let MASTER_VOLUME_MODE_WITH_PRESET: Int  = 1   // Saved with each preset, restored on preset load
 
 // Input source switching request codes
 // REQ_SET/GET_SPDIF_RX_PIN are indexed since firmware v1.1.5: wValue high byte
@@ -875,8 +857,8 @@ let PARAM_SRC_BLE: UInt8               = 11
 // Control Surfaces (user-wired physical controls and indicators).  See
 // Documentation/Features/control_surfaces_spec.md.  Buttons, toggle switches,
 // potentiometers, rotary encoders, and indicator LEDs on spare GPIOs, each
-// bound to one firmware parameter.  Config is device-global (stored in the
-// preset directory, survives factory reset), configured over USB.  SET is
+// bound to one firmware parameter.  Config is device-global and stored by the
+// device itself, configured over USB.  SET is
 // deferred: the outcome is polled back via REQ_GET_CS_STATUS.
 
 // Change-notification source tag for parameter changes a physical control
@@ -885,11 +867,10 @@ let PARAM_SRC_GPIO: UInt8              = 5
 /// A change the firmware made on its own, such as a linked channel following another.
 let PARAM_SRC_INTERNAL: UInt8          = 6
 
-// Request codes (0x84-0x87, 0x8B-0x8F, 0x9D-0x9E).  Capability format version 17
+// Capability format version 17
 // (spec §"Wire reference" / §11): v2 grew the binding 16 -> 24 bytes, the
 // noun descriptor 8 -> 12, added per-slot names; v3 adds the IR remote receiver
-// component with a learned-command table, and the Apply/Save/Revert preview
-// model.  The caps header is 40 bytes (8 types + max_ir_commands tail).  v4
+// component with a learned-command table.  The caps header is 40 bytes (8 types + max_ir_commands tail).  v4
 // changes no structure: it adds nouns 35-48 (stereo upmixer, psychoacoustic
 // bass, per-output delay, preset reload) and the CS_UNIT_MS unit.  v5 is
 // enum-only (UPMIX_CENTER_MODE gains Off = 2).  v6 raises the IR command table
@@ -916,11 +897,10 @@ let PARAM_SRC_INTERNAL: UInt8          = 6
 // tone nouns 111-114.
 
 // Macro commands (caps v9).  Same conventions as the rest of the feature: SETs
-// are deferred previews polled back through REQ_GET_CS_STATUS, and REQ_CS_SAVE /
-// REQ_CS_REVERT cover this config too.  A whole 132-byte CsMacro exceeds the 64-byte vendor SET buffer,
+// are deferred and polled back through REQ_GET_CS_STATUS.  A whole 132-byte CsMacro exceeds the 64-byte vendor SET buffer,
 // so a macro is written as a header plus one SET per step.
 
-// I2C display commands (caps v10; display spec §2.4).  Same deferred-preview
+// I2C display commands (caps v10; display spec §2.4).  Same
 // conventions as the rest of the feature, reported with `lastSlot` 0x50 for
 // the config and 0x50 | page for a page.
 
@@ -945,8 +925,7 @@ let CS_STATUS_INVALID_TARGET: UInt8  = 0x17   // target/index out of range for t
 let CS_STATUS_INVALID_EVENT: UInt8   = 0x18   // bad event, event on a non-button, or MOMENTARY/REPEAT on a non-press event
 let CS_STATUS_PWM_CONFLICT: UInt8    = 0x19   // PWM LED collides with another on the same slice+channel
 let CS_STATUS_EVENT_IN_USE: UInt8    = 0x1A   // another button binding already has this GPIO+event pair
-let CS_STATUS_BUSY: UInt8            = 0x1B   // SET dropped; a previous SET (or save/revert) of the same kind is still queued
-let CS_STATUS_FLASH_ERROR: UInt8     = 0x1C   // the directory persist failed (name SET or REQ_CS_SAVE)
+let CS_STATUS_BUSY: UInt8            = 0x1B   // SET dropped; a previous SET of the same kind, or a discard, is still queued
 let CS_STATUS_IR_IN_USE: UInt8       = 0x1D   // another slot already holds the IR component (one receiver per device)
 let CS_STATUS_NO_IR: UInt8           = 0x1E   // learn was armed with no live CS_TYPE_IR binding
 let CS_STATUS_INVALID_MACRO: UInt8   = 0x20   // bad macro index or step_count
@@ -972,8 +951,6 @@ let CS_IR_CONFIG_VERSION: UInt8 = 3   // CsIrConfig.version (IR command table)
 /// Older firmware short-reads it (32 bytes for caps v3-v5, 22 pre-v3) and
 /// CsStatusPacket parses whichever of the three layouts comes back.
 let CS_STATUS_LEN: UInt16      = 41
-/// `lastSlot` sentinel for a save/revert outcome (spec §2.6).
-let CS_LAST_SLOT_SAVE: UInt8   = 0xFF
 /// `lastSlot` high bit marks an IR sub-slot outcome: 0x80 | sub-slot.
 let CS_LAST_SLOT_IR_FLAG: UInt8 = 0x80
 /// `lastSlot` tag for a macro header or step outcome: 0x60 | macro.
@@ -1045,7 +1022,7 @@ let CS_AUX_LEVEL_MAX_Q8: UInt16 = 25600
 /// live values first.  There is deliberately no "remember on every change": a
 /// flash write freezes the audio clocks for about 44 ms (aux spec 4).
 let CS_AUX_X_BOOT_ON: UInt8    = 0x01   // boot with the output on
-let CS_AUX_X_BOOT_SAVED: UInt8 = 0x02   // REQ_CS_SAVE folds the live flag / level into the boot fields
+let CS_AUX_X_BOOT_SAVED: UInt8 = 0x02   // the live flag / level is what the output starts with
 let CS_AUX_X_LINEAR: UInt8     = 0x04   // AUX_PWM: linear duty instead of the squared perceptual curve
 let CS_AUX_X_MASK: UInt8       = 0x07
 

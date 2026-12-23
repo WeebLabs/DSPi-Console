@@ -156,9 +156,8 @@ struct ContentView: View {
 
     private func commitSourceRename(_ source: Int, _ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        // An explicit rename supersedes any unsaved edit in Settings.
-        SettingsSaveCoordinator.shared.sourceNameEdits[source] = nil
         guard trimmed != vm.inputSourceNames[source] else { return }
+        SettingsHistory.shared.willEditDevice()
         // Bound to the device the menu was opened on, like channel renames.
         let generation = vm.transport.generation
         DispatchQueue.global(qos: .userInitiated).async {
@@ -733,8 +732,7 @@ struct ContentView: View {
                                 },
                                 onSetDefault: {
                                     let slot = vm.activePresetSlot
-                                    vm.presetStartupMode = 0
-                                    vm.presetDefaultSlot = slot
+                                    SettingsHistory.shared.willEditDevice()
                                     DispatchQueue.global(qos: .userInitiated).async {
                                         vm.setPresetStartup(mode: 0, defaultSlot: slot)
                                     }
@@ -836,6 +834,8 @@ struct ContentView: View {
 
                         Spacer()
 
+                        DeviceSaveReminder(saving: vm.saving, outputName: vm.outputName)
+                            .padding(.trailing, 6)
                         ConnectionStatusIndicator(vm: vm)
                     }
                     .padding(.horizontal)

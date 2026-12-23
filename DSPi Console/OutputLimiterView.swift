@@ -175,22 +175,12 @@ struct OutputLimiterSettings: View {
     @ObservedObject var vm: DSPViewModel
     /// Observed separately from `vm`; see ToolParameters.swift.
     @ObservedObject var limiter: LimiterParameters
+    @ObservedObject var saving: DeviceSaving
     let output: Int
 
+    private var isTemporary: Bool { saving.temporary.limiters & (1 << UInt16(output)) != 0 }
+
     private var outputCount: Int { min(vm.numOutputChannels, limiter.outputs.count) }
-
-    private func outputName(_ out: Int) -> String {
-        let idx = vm.chOut1 + out
-        return idx < vm.channelNames.count ? vm.channelNames[idx] : "Out \(out + 1)"
-    }
-
-    /// Every committed change goes through here.  In independent mode the
-    /// limiter is part of the output configuration, so an edit must mark it
-    /// unsaved (and capture the revert baseline) before it lands.
-    private func edit(_ change: () -> Void) {
-        SettingsSaveCoordinator.shared.beginOutputEdit()
-        change()
-    }
 
     var body: some View {
         let s = output < limiter.outputs.count ? limiter.outputs[output] : LimiterOutputSettings()
@@ -199,7 +189,7 @@ struct OutputLimiterSettings: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Output Limiter")
                         .font(.system(size: 13, weight: .semibold))
-                    Text(outputName(output))
+                    Text(vm.outputName(output))
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -207,7 +197,7 @@ struct OutputLimiterSettings: View {
                 Spacer()
                 Toggle("", isOn: Binding(
                     get: { s.enabled },
-                    set: { on in edit { vm.setLimiterEnabled(output: output, on) } }
+                    set: { on in vm.setLimiterEnabled(output: output, on) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -223,6 +213,12 @@ struct OutputLimiterSettings: View {
             settings(s)
                 .disabled(!s.enabled)
                 .opacity(s.enabled ? 1 : 0.4)
+
+            if isTemporary {
+                Divider()
+                TemporaryChangesRow(saving: saving, outputName: vm.outputName,
+                                    namesSubject: !saving.temporary.isOnlyLimiter(of: output))
+            }
         }
         .padding(16)
         .frame(width: 320)
@@ -251,7 +247,7 @@ struct OutputLimiterSettings: View {
                 isEnabled: vm.isDeviceConnected,
                 help: "The limiter runs after every gain stage, so this is the absolute level leaving the device. The -1 dBFS default leaves room for the small overshoot a DAC can produce between samples.",
                 live: { vm.sendLimiterParamToDevice(output: output, LIMITER_PARAM_THRESHOLD_DB, $0) },
-                set: { v in edit { vm.setLimiterThreshold(output: output, v) } }
+                set: { v in vm.setLimiterThreshold(output: output, v) }
             )
 
             ParameterRow(
@@ -266,7 +262,7 @@ struct OutputLimiterSettings: View {
                 isEnabled: vm.isDeviceConnected,
                 help: "The gain recovers 8.7 dB per release time. Short releases keep the level up but can be heard pumping on dense material; long ones are smoother but hold the level down for longer after a peak. Attack is fixed at 16 samples and always completes before the peak arrives.",
                 live: { vm.sendLimiterParamToDevice(output: output, LIMITER_PARAM_RELEASE_MS, $0) },
-                set: { v in edit { vm.setLimiterRelease(output: output, v) } }
+                set: { v in vm.setLimiterRelease(output: output, v) }
             )
 
             linkSection(group: s.linkGroup)
@@ -274,15 +270,15 @@ struct OutputLimiterSettings: View {
             Divider()
 
             HStack {
-                Button("Copy to all outputs") { edit { vm.copyLimiterToAllOutputs(from: output) } }
+                Button("Copy to all outputs") { vm.copyLimiterToAllOutputs(from: output) }
                     .controlSize(.small)
                     .help("Give every output this output's threshold, release and on/off state. Link groups are left as they are.")
                 Spacer()
                 Menu {
-                    Button("Link all stereo pairs") { edit { vm.setLimiterLinkGroups(stereoPairGroups) } }
-                    Button("Unlink all outputs") { edit { vm.setLimiterLinkGroups([]) } }
+                    Button("Link all stereo pairs") { vm.setLimiterLinkGroups(stereoPairGroups) }
+                    Button("Unlink all outputs") { vm.setLimiterLinkGroups([]) }
                     Divider()
-                    Button("Switch every limiter off") { edit { vm.setLimiterEnabledOnAll(false) } }
+                    Button("Switch every limiter off") { vm.setLimiterEnabledOnAll(false) }
                 } label: {
                     Text("All outputs")
                         .font(.system(size: 11))
@@ -300,7 +296,7 @@ struct OutputLimiterSettings: View {
                 .font(.system(size: 12, weight: .medium))
 
             LinkGroupSegments(selection: group) { g in
-                edit { vm.setLimiterLinkGroup(output: output, g) }
+                vm.setLimiterLinkGroup(output: output, g)
             }
 
             Text(linkSummary(group: group))
@@ -315,7 +311,7 @@ struct OutputLimiterSettings: View {
         guard group != 0 else { return "Not linked." }
         let others = (0..<outputCount)
             .filter { $0 != output && limiter.outputs[$0].linkGroup == group }
-            .map(outputName)
+            .map(vm.outputName)
         guard let last = others.last else { return "No other outputs in group \(group)." }
         let list = others.count == 1 ? last : others.dropLast().joined(separator: ", ") + " and " + last
         return "Linked with \(list)."

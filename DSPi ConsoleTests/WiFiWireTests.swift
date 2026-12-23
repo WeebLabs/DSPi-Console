@@ -184,7 +184,7 @@ final class WiFiWireTests: XCTestCase {
     func testRefusedOverWiFi() {
         XCTAssertTrue(WiFiWire.isRefusedOverWiFi(VC.SYS.ENTER_BOOTLOADER, isSet: true))
         // Allowed over Wi-Fi since firmware 908d029.
-        for cmd in [VC.STORE.FACTORY_RESET, VC.INPUT.SPDIF_RX_PIN, VC.CLOCK.MCK_PIN, VC.CS.BINDING,
+        for cmd in [VC.STORE.RESET_SOUND, VC.INPUT.SPDIF_RX_PIN, VC.CLOCK.MCK_PIN, VC.CS.BINDING,
                     VC.RADIO.WIFI_ENABLE] {
             XCTAssertFalse(WiFiWire.isRefusedOverWiFi(cmd, isSet: true), "\(cmd)")
         }

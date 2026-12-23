@@ -97,11 +97,6 @@ struct PresetDocument: Codable {
         var wireFormatVersion: Int = 0
         var inputChannelCount: Int = 0
         var outputChannelCount: Int = 0
-        /// additive: the source device's master-volume and output-config modes,
-        /// so an import can explain why it left one of them alone.
-        var masterVolumeMode: Int?
-        var outputConfigMode: Int?
-
         init() {}
 
         init(from decoder: Decoder) throws {
@@ -114,8 +109,6 @@ struct PresetDocument: Codable {
             wireFormatVersion = c.value(.wireFormatVersion, 0)
             inputChannelCount = c.value(.inputChannelCount, 0)
             outputChannelCount = c.value(.outputChannelCount, 0)
-            masterVolumeMode = c.value(.masterVolumeMode, nil)
-            outputConfigMode = c.value(.outputConfigMode, nil)
         }
     }
 
@@ -125,8 +118,7 @@ struct PresetDocument: Codable {
         /// Per-input preamp trim, indexed by wire input 0..7.
         var inputPreampsDb: [Float] = Array(repeating: 0, count: MAX_MATRIX_INPUTS)
         var bypass = false
-        /// Master volume.  Per-preset only when the device's master-volume mode
-        /// says so; otherwise it is device-global and left alone on import.
+        /// A device setting: kept for the record, never applied from a document.
         var masterVolumeDb: Float = 0
         /// The user/listening volume the firmware restores with a preset.
         var userVolumeDb: Float = 0
@@ -557,7 +549,7 @@ struct PresetDocument: Codable {
     }
 
     /// AC-3 / DTS decode settings.  Additive.
-    struct DecodeBlock: Codable {
+    struct DecodeBlock: Codable, Equatable {
         var enabled = true
         /// 0 off, 1 full, 2 half (AC-3 only).
         var drcMode: Int = Int(DECODE_DRC_FULL)
@@ -697,7 +689,7 @@ struct PresetDocument: Codable {
 
     /// One output's limiter, as the firmware holds it.  Defaults are the
     /// firmware's factory values.
-    struct LimiterBlock: Codable {
+    struct LimiterBlock: Codable, Equatable {
         var enabled = false
         var thresholdDb: Float = LIMITER_DEFAULT_THRESHOLD_DB
         var releaseMs: Float = LIMITER_DEFAULT_RELEASE_MS
@@ -791,7 +783,7 @@ struct PresetDocument: Codable {
     /// GPIO assignments, clocking, and the optical/serial input wiring.  Kept in
     /// its own block because it describes a board, not a listening setup - the
     /// same split the firmware makes with output_config_mode.
-    struct IoBlock: Codable {
+    struct IoBlock: Codable, Equatable {
         /// By slot.  Documents from before PWM carry a fifth entry, the removed
         /// PDM pin (third on RP2040, after its two slots); readers take one per slot.
         var outputPins: [UInt8] = OUTPUT_PIN_DEFAULTS
@@ -892,7 +884,7 @@ struct PresetDocument: Codable {
         }
     }
 
-    struct DacHwMuteBlock: Codable {
+    struct DacHwMuteBlock: Codable, Equatable {
         var enabled = false
         var activeLow = true
         var pin: UInt8 = DAC_HW_MUTE_PIN_NONE

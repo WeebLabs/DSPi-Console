@@ -164,7 +164,6 @@ final class AutomationsTests: XCTestCase {
                        [107, 108, 109, 110])
         let tags = (0..<CS_MAX_MACROS).flatMap { [CS_LAST_SLOT_AUTO_FLAG | UInt8($0), CS_LAST_SLOT_MACRO_FLAG | UInt8($0)] }
         XCTAssertEqual(Set(tags).count, 2 * CS_MAX_MACROS)
-        XCTAssertFalse(tags.contains(CS_LAST_SLOT_SAVE))
     }
 
     // MARK: Editing

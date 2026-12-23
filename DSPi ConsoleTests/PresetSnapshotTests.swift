@@ -13,9 +13,6 @@ final class PresetSnapshotTests: XCTestCase {
     /// the defaults once for all tests.
     private func makeSnapshot(
         preampDB: [Float] = [0, 0],
-        masterVolumeDB: Float = 0,
-        masterVolumeMode: Int = 0,
-        outputConfigMode: Int = 0,
         platformName: String = "RP2350",
         bypass: Bool = false,
         toneOutputMask: UInt16 = TONE_DEFAULT_OUTPUT_MASK,
@@ -24,18 +21,10 @@ final class PresetSnapshotTests: XCTestCase {
         channelFilters: [Int: [SnapshotFilterParams]] = [:],
         crossoverFilters: [Int: [SnapshotFilterParams]] = [:],
         channelNames: [String] = ["USB L", "USB R", "Out L", "Out R", "Sub"],
-        outputPins: [UInt8] = [6, 7, 8, 9, 10],
-        outputSlotTypes: [UInt8] = [0, 0, 0, 0],
-        spdifRxPin: UInt8 = 11,
-        adatEnabled: Bool? = nil,
-        adatPin: UInt8? = nil,
-        limiterOutputs: [LimiterOutputSettings] = LimiterParameters().outputs
+        outputSlotTypes: [UInt8] = [0, 0, 0, 0]
     ) -> PresetSnapshot {
         PresetSnapshot(
             preampDB: preampDB,
-            masterVolumeDB: masterVolumeDB,
-            masterVolumeMode: masterVolumeMode,
-            outputConfigMode: outputConfigMode,
             platformName: platformName,
             bypass: bypass,
             loudnessEnabled: false,
@@ -86,7 +75,6 @@ final class PresetSnapshotTests: XCTestCase {
             tubeXfmrResHz: TUBE_DEFAULT_XFMR_RES_HZ,
             tubeMixPct: 100,
             tubeTrimDB: 0,
-            limiterOutputs: limiterOutputs,
             upmixProfiles: [UpmixProfile](repeating: UpmixProfile(), count: UPMIX_NUM_PROFILES),
             spatial: SpatialConfig(),
             levellerEnabled: false,
@@ -108,21 +96,8 @@ final class PresetSnapshotTests: XCTestCase {
             channelFilters: channelFilters,
             crossoverFilters: crossoverFilters,
             channelNames: channelNames,
-            outputPins: outputPins,
             outputSlotTypes: outputSlotTypes,
-            i2sBckPin: 6,
-            mckEnabled: false,
-            mckPin: 21,
-            mckMultiplier: 128,
-            spdifRxPin: spdifRxPin,
-            inputSource: nil,
-            i2sRxPins: nil,
-            i2sInputChannels: nil,
-            i2sInputRate: nil,
-            i2sClockMode: nil,
-            lgSoundSyncEnabled: nil,
-            adatEnabled: adatEnabled,
-            adatPin: adatPin
+            inputSource: nil
         )
     }
 
@@ -160,66 +135,5 @@ final class PresetSnapshotTests: XCTestCase {
         let new = makeSnapshot(channelNames: ["USB L", "USB R", "Living Room Mains", "Out R", "Sub"])
         let diff = PresetSnapshot.diff(from: old, to: new, channelNames: names)
         XCTAssertTrue(diff.hasChanges, "renaming a channel to a custom value must be detected")
-    }
-
-    func testMasterVolumeChangeGatedByMode() {
-        // In WITH_PRESET mode a master-volume change counts toward dirtiness.
-        let old = makeSnapshot(masterVolumeDB: 0, masterVolumeMode: MASTER_VOLUME_MODE_WITH_PRESET)
-        let new = makeSnapshot(masterVolumeDB: -10, masterVolumeMode: MASTER_VOLUME_MODE_WITH_PRESET)
-        XCTAssertTrue(PresetSnapshot.diff(from: old, to: new, channelNames: names).hasChanges,
-                      "master volume change should be dirty in WITH_PRESET mode")
-
-        // In INDEPENDENT mode the same change must NOT dirty the preset.
-        let oldI = makeSnapshot(masterVolumeDB: 0, masterVolumeMode: MASTER_VOLUME_MODE_INDEPENDENT)
-        let newI = makeSnapshot(masterVolumeDB: -10, masterVolumeMode: MASTER_VOLUME_MODE_INDEPENDENT)
-        XCTAssertFalse(PresetSnapshot.diff(from: oldI, to: newI, channelNames: names).hasChanges,
-                       "master volume change should be ignored in INDEPENDENT mode")
-    }
-
-    /// The limiter follows output_config_mode like the pins: it dirties the
-    /// preset only in WITH_PRESET mode, one line per changed setting.
-    func testLimiterChangeGatedByOutputConfigMode() {
-        // RP2040, so output 1 is unified channel 3 ("Out R") in `names`.
-        var outs = LimiterParameters().outputs
-        outs[1].enabled = true
-        outs[1].thresholdDB = -3
-
-        let withPreset = OUTPUT_CONFIG_MODE_WITH_PRESET
-        let old = makeSnapshot(outputConfigMode: withPreset, platformName: "RP2040")
-        let new = makeSnapshot(outputConfigMode: withPreset, platformName: "RP2040", limiterOutputs: outs)
-        let diff = PresetSnapshot.diff(from: old, to: new, channelNames: names)
-        XCTAssertEqual(diff.changes.filter { $0.category == "Limiter" }.count, 2)
-        XCTAssertTrue(diff.changes.allSatisfy { $0.description.hasPrefix("Out R limiter") },
-                      "\(diff.changes.map(\.description))")
-
-        let independent = OUTPUT_CONFIG_MODE_INDEPENDENT
-        let oldI = makeSnapshot(outputConfigMode: independent, platformName: "RP2040")
-        let newI = makeSnapshot(outputConfigMode: independent, platformName: "RP2040", limiterOutputs: outs)
-        XCTAssertFalse(PresetSnapshot.diff(from: oldI, to: newI, channelNames: names).hasChanges,
-                       "a limiter change must not dirty the preset in INDEPENDENT mode")
-    }
-
-    func testAdatChangeGatedByOutputConfigMode() {
-        // ADAT config is part of the IO block: in WITH_PRESET mode an
-        // enable/pin change dirties the preset; in INDEPENDENT mode it doesn't
-        // (it lives in the device directory, saved via Save Output Config).
-        let old = makeSnapshot(outputConfigMode: OUTPUT_CONFIG_MODE_WITH_PRESET,
-                               adatEnabled: false, adatPin: 12)
-        let newEnabled = makeSnapshot(outputConfigMode: OUTPUT_CONFIG_MODE_WITH_PRESET,
-                                      adatEnabled: true, adatPin: 12)
-        XCTAssertTrue(PresetSnapshot.diff(from: old, to: newEnabled, channelNames: names).hasChanges,
-                      "ADAT enable change should be dirty in WITH_PRESET mode")
-
-        let newPin = makeSnapshot(outputConfigMode: OUTPUT_CONFIG_MODE_WITH_PRESET,
-                                  adatEnabled: false, adatPin: 13)
-        XCTAssertTrue(PresetSnapshot.diff(from: old, to: newPin, channelNames: names).hasChanges,
-                      "ADAT pin change should be dirty in WITH_PRESET mode")
-
-        let oldI = makeSnapshot(outputConfigMode: OUTPUT_CONFIG_MODE_INDEPENDENT,
-                                adatEnabled: false, adatPin: 12)
-        let newI = makeSnapshot(outputConfigMode: OUTPUT_CONFIG_MODE_INDEPENDENT,
-                                adatEnabled: true, adatPin: 13)
-        XCTAssertFalse(PresetSnapshot.diff(from: oldI, to: newI, channelNames: names).hasChanges,
-                       "ADAT change should be ignored in INDEPENDENT mode")
     }
 }

@@ -18,7 +18,6 @@ import IOKit.usb
 private let NOTIFY_EP_MAX_PKT: UInt32 = 64
 private let NOTIFY_EP_ADDRESS: UInt8 = 0x83
 private let NOTIFY_EVT_IDLE: UInt8 = 0x00
-private let NOTIFY_V2_VERSION: UInt8 = 0x02
 private let NOTIFY_EVT_PARAM_CHANGED: UInt8 = 0x02
 private let NOTIFY_EVT_BULK_INVALIDATED: UInt8 = 0x03
 private let NOTIFY_EVT_CS_AUX: UInt8 = 0x0C

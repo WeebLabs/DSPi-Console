@@ -5,8 +5,8 @@ import Combine
 //
 // Backup reads every occupied preset slot by loading it and capturing the live
 // state as a `PresetDocument`, then reloads the slot that was active.  Restore
-// applies each slot's document live through `PresetDocumentApply` and saves it
-// back to its slot, then the device-wide settings.  Both run under one device
+// writes the device settings, then applies each slot's document live through
+// `PresetDocumentApply` and saves it to its slot.  Both run under one device
 // lock, with blocking transfers off the main thread and `@Published` state
 // touched only on it, and both hold a runtime mute while slots change.
 
@@ -83,6 +83,10 @@ enum DeviceBackupCapture {
         case failed(String)
     }
 
+    static func reason(_ error: Error) -> String {
+        (error as? DeviceSaveHold.Refused)?.message ?? error.localizedDescription
+    }
+
     /// Read the whole device into a backup.  Call on the main thread;
     /// `progress` and `completion` land on it.  The device ends on the slot it
     /// started on whether or not the backup succeeds.
@@ -100,6 +104,13 @@ enum DeviceBackupCapture {
                 return
             }
             let generation = transport.generation
+            // Loading slots moves the input and the volume, which are not worth storing.
+            let hold: DeviceSaveHold
+            do { hold = try DeviceSaveHold(transport) } catch {
+                transport.releaseDeviceLock()
+                finish(.failure(.failed(Self.reason(error))))
+                return
+            }
             report("Reading device settings...", 0)
 
             // Device-wide state, re-read under the lock so it is current.
@@ -113,6 +124,7 @@ enum DeviceBackupCapture {
             vm.fetchDacHwMuteConfig()
             vm.fetchControlInterfaces()
             vm.fetchControlSurfaces()
+            vm.saving.fetch()
             let sources = transport.implements(VC.RADIO.WL_SOURCES, set: false) == true
                 ? transport.getData(VC.RADIO.WL_SOURCES, length: WirelessSwitches.replyLength)
                     .flatMap(WirelessSources.init(reply:))
@@ -121,8 +133,6 @@ enum DeviceBackupCapture {
                 && transport.implements(VC.RADIO.VBAN_NAME, set: false) != false
                 ? transport.getData(VC.RADIO.VBAN_NAME, length: VbanStreamName.replyLength).flatMap(VbanStreamName.init(reply:))
                 : nil
-            let savedMaster = transport.getData(VC.ROUTE.MASTER_VOLUME_SAVED, length: 4)
-                .flatMap { $0.count >= 4 ? $0.withUnsafeBytes { $0.loadUnaligned(as: Float.self) } : nil }
             vm.fetchAllParams()
             guard transport.generation == generation else {
                 transport.releaseDeviceLock()
@@ -130,8 +140,7 @@ enum DeviceBackupCapture {
                 return
             }
 
-            var backup = DeviceStateCapture.onMain(vm: vm, sources: sources, vbanName: vbanName,
-                                                   savedMasterVolume: savedMaster)
+            var backup = DeviceStateCapture.onMain(vm: vm, sources: sources, vbanName: vbanName)
             let active = backup.device.activeSlot ?? 0
             let slots = (0..<DeviceRestorePlanner.presetSlotCount).filter { occupied & UInt16(1 << $0) != 0 }
 
@@ -178,6 +187,7 @@ enum DeviceBackupCapture {
                 }
             }
             if transport.generation == generation { mute.release(transport) }
+            _ = hold.save()
             transport.releaseDeviceLock()
 
             if let failure {
@@ -204,9 +214,8 @@ private enum DeviceStepsCapture {
 enum DeviceStateCapture {
     /// Everything outside the preset slots, from the view model.  Blocks on
     /// the main thread; call from a background queue after the fetches.
-    static func onMain(vm: DSPViewModel, sources: WirelessSources?, vbanName: VbanStreamName? = nil,
-                       savedMasterVolume: Float?) -> DeviceBackup {
-        DeviceSteps.onMain { capture(vm: vm, sources: sources, vbanName: vbanName, savedMasterVolume: savedMasterVolume) }
+    static func onMain(vm: DSPViewModel, sources: WirelessSources?, vbanName: VbanStreamName? = nil) -> DeviceBackup {
+        DeviceSteps.onMain { capture(vm: vm, sources: sources, vbanName: vbanName) }
     }
 
     /// The settings in effect of every built source; the Bluetooth row also as
@@ -221,8 +230,7 @@ enum DeviceStateCapture {
         return w
     }
 
-    private static func capture(vm: DSPViewModel, sources: WirelessSources?, vbanName: VbanStreamName?,
-                                savedMasterVolume: Float?) -> DeviceBackup {
+    private static func capture(vm: DSPViewModel, sources: WirelessSources?, vbanName: VbanStreamName?) -> DeviceBackup {
         var b = DeviceBackup()
         let live = PresetDocument.capture(from: vm)
         b.meta.savedUtc = ISO8601DateFormatter().string(from: Date())
@@ -244,23 +252,20 @@ enum DeviceStateCapture {
         d.startupMode = vm.presetStartupMode
         d.defaultSlot = vm.presetDefaultSlot
         d.activeSlot = vm.activePresetSlot
-        d.outputConfigMode = vm.presetOutputConfigMode
-        d.masterVolumeMode = vm.presetMasterVolumeMode
-        if vm.presetMasterVolumeMode == MASTER_VOLUME_MODE_INDEPENDENT {
-            d.savedMasterVolumeDb = savedMasterVolume ?? vm.masterVolumeDB
-        }
+        d.masterVolumeDb = vm.masterVolumeDB
+        d.startupVolume = vm.saving.startupVolume
+        d.savePolicy = vm.saving.policy
+        if vm.lgSoundSyncSupported { d.lgSoundSyncEnabled = vm.lgSoundSyncEnabled }
         if vm.outputLatencySupported { d.outputLatencyId = Int(vm.outputLatencyStatus.requestedId) }
         if vm.dacHwMuteSupported { d.dacHwMute = PresetDocument.DacHwMuteBlock(vm.dacHwMuteConfig) }
-        if vm.presetOutputConfigMode == OUTPUT_CONFIG_MODE_INDEPENDENT {
-            var oc = DeviceBackup.OutputConfigBlock()
-            oc.io = live.io
-            oc.io.dacHwMute = nil   // kept once, in `dacHwMute`
-            let limiters = live.channels.filter(\.isOutput)
-                .sorted { ($0.outputIndex ?? 0) < ($1.outputIndex ?? 0) }.compactMap(\.limiter)
-            oc.limiters = limiters.isEmpty ? nil : limiters
-            oc.decode = live.decode
-            d.outputConfig = oc
-        }
+        var oc = DeviceBackup.OutputConfigBlock()
+        oc.io = live.io
+        oc.io.dacHwMute = nil   // kept once, in `dacHwMute`
+        let limiters = live.channels.filter(\.isOutput)
+            .sorted { ($0.outputIndex ?? 0) < ($1.outputIndex ?? 0) }.compactMap(\.limiter)
+        oc.limiters = limiters.isEmpty ? nil : limiters
+        oc.decode = live.decode
+        d.outputConfig = oc
         b.device = d
 
         if vm.controlSurfacesSupported {
@@ -356,10 +361,12 @@ final class DeviceRestoreEngine {
 
     private var generation: UInt64 = 0
     private var mute = DeviceRuntimeMute(prior: nil)
-    /// Bindings were cleared live and not yet saved, so an early stop reverts
-    /// control surfaces to what flash holds.
-    private var csTouched = false
+    /// Keeps the device from storing a half-done restore.
+    private var hold: DeviceSaveHold?
     private var automationsWereArmed = false
+    /// The preset and input an early stop goes back to.
+    private var before = (slot: 0, input: INPUT_SOURCE_USB)
+    private var soundReplaced = false, soundReloaded = false
     /// Source settings refused with VC_ERR_STATE (turning off the current
     /// input), tried again after the presets, which may change the input.
     private var wirelessRetry: [DeviceBackup.WirelessBlock.SourceSettings] = []
@@ -371,11 +378,6 @@ final class DeviceRestoreEngine {
         get { phaseLock.withLock { _phase } }
         set { phaseLock.withLock { _phase = newValue } }
     }
-    /// Pin holders `releasePinHolders` turned off and no later phase has
-    /// re-applied yet; an aborted restore writes these back.
-    private var disabledUart: UartCtrlConfig?
-    private var disabledI2c: I2cCtrlConfig?
-    private var disabledDacMute: DacHwMuteConfig?
     private var refusalWatch: AnyCancellable?
 
     init(backup: DeviceBackup, vm: DSPViewModel, progress: @escaping (String, Double) -> Void) {
@@ -406,6 +408,13 @@ final class DeviceRestoreEngine {
                 return
             }
             generation = transport.generation
+            do { hold = try DeviceSaveHold(transport) } catch {
+                report.aborted = DeviceBackupCapture.reason(error)
+                transport.releaseDeviceLock()
+                DispatchQueue.main.async(execute: finish)
+                return
+            }
+            before = DeviceSteps.onMain { (vm.activePresetSlot, vm.inputSource) }
             mute = DeviceRuntimeMute.engage(transport)
             report.muted = mute.isEngaged
             runStep(steps, index: 0) { [self] in
@@ -444,8 +453,8 @@ final class DeviceRestoreEngine {
         case .releasePinHolders:       releasePinHolders(); next()
         case .deviceSettings:          deviceSettings(); next()
         case .wireless:                wireless(final: false); next()
-        case .independentOutputConfig: independentOutputConfig(then: next)
-        case .independentMasterVolume: independentMasterVolume(); next()
+        case .wiring:                  wiring(then: next)
+        case .masterVolume:            masterVolume(); next()
         case .preset(let slot):        preset(slot, then: next)
         case .startup:                 startup(); next()
         case .dacMute:                 dacMute(); next()
@@ -460,8 +469,8 @@ final class DeviceRestoreEngine {
         case .releasePinHolders:       return "Releasing pins"
         case .deviceSettings:          return "Device settings"
         case .wireless:                return "Wireless inputs"
-        case .independentOutputConfig: return "Output configuration"
-        case .independentMasterVolume: return "Master volume"
+        case .wiring:                  return "Inputs and outputs"
+        case .masterVolume:            return "Master volume"
         case .preset(let slot):        return "Preset \(presetLabel(slot))"
         case .startup:                 return "Startup preset"
         case .dacMute:                 return "DAC hardware mute"
@@ -490,12 +499,17 @@ final class DeviceRestoreEngine {
             }
             vm.fetchWirelessInputConfig()
         }
-        if sameDevice, csTouched, report.aborted != nil {
-            // Stopped between clearing the bindings and saving them: put back
-            // what flash holds rather than leave the device half-configured.
-            _ = vm.csRevert()
+        if sameDevice {
+            DispatchQueue.main.async { self.progress("Saving...", 1) }
+            if report.aborted != nil {
+                if hold?.discard() != true { report.skip("The earlier device settings could not all be put back") }
+                soundReloaded = soundReplaced && reloadSound()
+                if !soundReplaced { putInputBack() }
+            } else if hold?.save() != true {
+                report.skip("The device settings are active but could not be stored. Use Save Now in Settings to try again")
+            }
         }
-        if sameDevice, report.aborted != nil { restorePinHolders() }
+        hold = nil
         phase = ""
         if sameDevice {
             DispatchQueue.main.async { self.progress("Reading the device back...", 1) }
@@ -504,14 +518,30 @@ final class DeviceRestoreEngine {
         }
         transport.releaseDeviceLock()
         guard sameDevice else { return }
-        // Everything written is now what flash holds, so start the app's
-        // unsaved-change tracking from here.
+        // The live sound is the last saved or reloaded preset, unless a stop
+        // left another one in its place: that stays marked as unsaved.
+        let soundIsStored = report.aborted == nil ? !backup.presets.isEmpty : soundReloaded
         DeviceSteps.onMain {
-            vm.updateSavedSnapshot()
-            if !vm.csStatus.dirty { vm.captureCsCleanSnapshot() }
-            SettingsSaveCoordinator.shared.discardPendingAfterRestore()
+            if soundIsStored { vm.updateSavedSnapshot() }
+            SettingsHistory.shared.forget()
             AppState.shared.wirelessSwitches.refresh(discardingEdits: true)
         }
+    }
+
+    /// After an early stop: the preset that was active, in place of a half-restored one.
+    private func reloadSound() -> Bool {
+        guard vm.loadPreset(slot: before.slot) == PRESET_OK,
+              DeviceSteps.waitForActive(transport, slot: before.slot, timeout: 5) else {
+            report.skip("The preset that was active could not be loaded again")
+            return false
+        }
+        putInputBack()
+        return true
+    }
+
+    private func putInputBack() {
+        guard transport.getData(VC.INPUT.SOURCE, length: 1)?.first.map(Int.init) != before.input else { return }
+        if vm.setInputSourceAndWait(before.input) != PIN_CONFIG_SUCCESS { report.skip("The input could not be put back") }
     }
 
     // MARK: Phases
@@ -527,27 +557,20 @@ final class DeviceRestoreEngine {
             // Nothing may start by itself while its steps and events are replaced.
             // A bound control moves the switch without a notification, so read it now.
             automationsWereArmed = state.automations && vm.fetchCsAutoStatus()?.isArmed ?? state.armed
-            if automationsWereArmed {
-                csTouched = true
-                _ = vm.setCsAutoArm(CS_AUTO_ARM_OFF)
-            }
+            if automationsWereArmed { _ = vm.setCsAutoArm(CS_AUTO_ARM_OFF) }
             for (slot, b) in state.cs.enumerated() where b.isConfigured {
-                csTouched = true
                 _ = vm.setCsBinding(slot: slot, binding: CsBinding())
             }
         }
         if backup.controlInterfaces != nil, state.ifaces, isLocalUSB {
             if state.uart.enabled {
-                disabledUart = state.uart
                 var c = state.uart; c.enabled = false; _ = vm.setUartCtrlConfig(c)
             }
             if state.i2c.enabled {
-                disabledI2c = state.i2c
                 var c = state.i2c; c.enabled = false; _ = vm.setI2cCtrlConfig(c)
             }
         }
         if backup.device.dacHwMute != nil, var m = state.mute, m.enabled {
-            disabledDacMute = m
             m.enabled = false
             _ = transport.setAndWait(VC.OUTPUT.DAC_MUTE_CONFIG, data: m.toData())
             Thread.sleep(forTimeInterval: 0.15)
@@ -556,38 +579,12 @@ final class DeviceRestoreEngine {
         DispatchQueue.main.async { self.vm.refreshPinMap(force: true) }
     }
 
-    /// Runs on `work` after an early stop: turn back on what `releasePinHolders`
-    /// disabled and no later phase re-applied.  Best effort; a pin taken
-    /// meanwhile just leaves that holder off.
-    private func restorePinHolders() {
-        if let m = disabledDacMute {
-            phase = "DAC hardware mute"
-            let status = transport.setAndWait(VC.OUTPUT.DAC_MUTE_CONFIG, data: m.toData())
-            if status != .ok {
-                report.skip("DAC hardware mute was left off (\(VendorRefusal(command: VC.OUTPUT.DAC_MUTE_CONFIG, value: 0, status: status).reason))")
-            }
-            Thread.sleep(forTimeInterval: 0.15)
-            vm.fetchDacHwMuteConfig()
-        }
-        if let c = disabledUart {
-            phase = "Control interfaces"
-            let s = vm.setUartCtrlConfig(c)
-            if s != PIN_CONFIG_SUCCESS { report.skip("UART control interface was left off (\(Self.csStatusText(s)))") }
-        }
-        if let c = disabledI2c {
-            phase = "Control interfaces"
-            let s = vm.setI2cCtrlConfig(c)
-            if s != PIN_CONFIG_SUCCESS { report.skip("I2C control interface was left off (\(Self.csStatusText(s)))") }
-        }
-        disabledDacMute = nil; disabledUart = nil; disabledI2c = nil
-    }
-
     private func deviceSettings() {
         let d = backup.device
         let cur = DeviceSteps.onMain {
             (nameOK: vm.deviceNameSupported, name: vm.deviceName,
              namesOK: vm.inputSourceNamesSupported, names: vm.inputSourceNames,
-             ocm: vm.presetOutputConfigMode, mvm: vm.presetMasterVolumeMode)
+             lgOK: vm.lgSoundSyncSupported)
         }
         if let name = d.name {
             if cur.nameOK {
@@ -616,26 +613,18 @@ final class DeviceRestoreEngine {
                 report.skip("Input source names (not supported by this firmware)")
             }
         }
-        if let mode = d.outputConfigMode {
-            if mode == OUTPUT_CONFIG_MODE_INDEPENDENT || mode == OUTPUT_CONFIG_MODE_WITH_PRESET {
-                if mode != cur.ocm { vm.setOutputConfigMode(mode) }
-                report.restored("Output configuration mode")
-            } else {
-                report.skip("Output configuration mode \(mode) (not understood by this version)")
+        if let on = backup.lgSoundSyncEnabled {
+            if cur.lgOK {
+                vm.setLgSoundSyncEnabled(on)
+                report.restored("LG Sound Sync")
+            } else if on {
+                report.skip("LG Sound Sync (not supported by this firmware)")
             }
         }
-        if let mode = d.masterVolumeMode {
-            if mode == MASTER_VOLUME_MODE_INDEPENDENT || mode == MASTER_VOLUME_MODE_WITH_PRESET {
-                if mode != cur.mvm { vm.setMasterVolumeMode(mode) }
-                report.restored("Master volume mode")
-            } else {
-                report.skip("Master volume mode \(mode) (not understood by this version)")
-            }
+        if let policy = d.savePolicy {
+            DeviceSteps.onMain { vm.saving.setPolicy(policy) }
+            report.restored("When settings are saved")
         }
-        // Read the directory back so the modes the presets depend on are the
-        // device's, not just our optimistic copy.
-        _ = vm.fetchPresetDirectory()
-        _ = DeviceSteps.onMain { () }
     }
 
     private func wireless(final: Bool) {
@@ -706,48 +695,49 @@ final class DeviceRestoreEngine {
         }
     }
 
-    private func independentOutputConfig(then next: @escaping () -> Void) {
-        guard let block = backup.device.outputConfig else { next(); return }
-        let independent = DeviceSteps.onMain { vm.presetOutputConfigMode == OUTPUT_CONFIG_MODE_INDEPENDENT }
-        guard independent else { next(); return }
-        var doc = block.asDocument()
+    private func wiring(then next: @escaping () -> Void) {
+        guard var doc = backup.wiring else { next(); return }
         doc.io.dacHwMute = nil
         let options = PresetApplyOptions(audioProcessing: false, volumeLevels: false,
                                          hardwareIO: true, restoreMode: true)
+        // An input cannot be switched off while it plays, and each preset chooses its own.
+        if !backup.presets.isEmpty, before.input != INPUT_SOURCE_USB {
+            let device = ViewModelPinIODevice(vm)
+            if device.perform(.inputSource(INPUT_SOURCE_USB)) != PIN_CONFIG_SUCCESS
+                || !device.waitForApply(.inputSource(INPUT_SOURCE_USB)) {
+                report.skip("The input in use could not be left, so it may keep its old settings")
+            }
+        }
         DispatchQueue.main.async { [self] in
             PresetDocumentApply.apply(doc, to: vm, options: options, holdingLock: true) { [self] applied in
                 work.async { [self] in
-                    merge(applied, prefix: "Output configuration")
-                    Thread.sleep(forTimeInterval: 0.3)
-                    if transport.generation == generation {
-                        let ok = transport.legacyAction(VC.STORE.OUTPUT_CONFIG_SAVE, family: .preset)?.first == PRESET_OK
-                        if ok { report.restored("Output configuration") }
-                        else { report.skip("Output configuration could not be saved to the device") }
-                    }
+                    merge(applied, prefix: "Inputs and outputs")
+                    report.restored("Inputs and outputs")
                     next()
                 }
             }
         }
     }
 
-    private func independentMasterVolume() {
-        guard let db = backup.device.savedMasterVolumeDb else { return }
-        DeviceSteps.onMain { vm.setMasterVolume(db) }
-        if transport.legacyAction(VC.ROUTE.MASTER_VOLUME_SAVE, family: .preset)?.first == PRESET_OK {
-            report.restored("Master volume")
-        } else {
-            report.skip("Master volume could not be saved to the device")
+    private func masterVolume() {
+        DeviceSteps.onMain {
+            if let db = backup.masterVolumeDb { vm.setMasterVolume(db) }
+            if let start = backup.startupVolume { vm.saving.setStartupVolume(start) }
         }
+        report.restored("Master volume")
     }
 
     private func preset(_ slot: Int, then next: @escaping () -> Void) {
         guard let entry = backup.presets.first(where: { $0.slot == slot }) else { next(); return }
-        var doc = entry.document
-        doc.io.dacHwMute = nil   // board-level; restored once from the device block
+        let doc = entry.document
         let label = "Preset \(presetLabel(slot))"
-        let withIO = DeviceSteps.onMain { vm.presetOutputConfigMode == OUTPUT_CONFIG_MODE_WITH_PRESET }
+        let lost = backup.settingsLost(of: entry)
+        if !lost.isEmpty {
+            report.skip("\(label): its own \(ListFormatter.localizedString(byJoining: lost)) (now one setting for the whole device, taken from the startup preset)")
+        }
+        soundReplaced = true
         let options = PresetApplyOptions(audioProcessing: true, volumeLevels: true,
-                                         hardwareIO: withIO, restoreMode: true)
+                                         hardwareIO: false, restoreMode: true)
         DispatchQueue.main.async { [self] in
             PresetDocumentApply.apply(doc, to: vm, options: options, holdingLock: true) { [self] applied in
                 work.async { [self] in
@@ -773,8 +763,8 @@ final class DeviceRestoreEngine {
             return
         }
         if wasActive {
-            // Saving the already-active slot changes nothing readable (the save
-            // only rewrites last_active), so give the deferred flash write time to run.
+            // Saving the already-active slot changes nothing readable, so give the
+            // deferred flash write time to run.
             Thread.sleep(forTimeInterval: 1.0)
         } else if !DeviceSteps.waitForActive(transport, slot: slot, timeout: 5) {
             report.skip("\(label): the device did not confirm the save")
@@ -810,7 +800,6 @@ final class DeviceRestoreEngine {
             report.skip("DAC hardware mute (\(VendorRefusal(command: VC.OUTPUT.DAC_MUTE_CONFIG, value: 0, status: status).reason))")
             return
         }
-        disabledDacMute = nil
         // The device claims the pin on its main loop; a held pin shows up as
         // a readback that did not take.
         Thread.sleep(forTimeInterval: 0.15)
@@ -830,8 +819,7 @@ final class DeviceRestoreEngine {
             (ok: vm.controlSurfacesSupported,
              caps: CsRestoreCaps(caps: vm.csCaps, nouns: vm.csNounDescs, displayMaxPages: vm.csDisplayMaxPages,
                                  inputCount: vm.chOut1, outputCount: vm.numOutputChannels),
-             names: vm.csNames, ir: vm.csIrCommands, macros: vm.csMacros, triggers: vm.csAutoTriggers,
-             cfg: vm.csDisplayCfg, pages: vm.csDisplayPages)
+             live: vm.controlsConfig)
         }
         guard block.isReadable else {
             report.skip("Control surfaces (saved by a test build whose format was never released)")
@@ -848,51 +836,18 @@ final class DeviceRestoreEngine {
         let plan = CsRestorePlan.make(block, for: cur.caps,
                                       savedInputCount: DeviceBackup.inputCount(platform: backup.meta.platform))
         plan.skipped.forEach(report.skip)
-        DispatchQueue.main.async { SettingsSaveCoordinator.shared.beginCsOperation() }
-        defer { DispatchQueue.main.async { SettingsSaveCoordinator.shared.endCsOperation() } }
-        csTouched = true
-
-        func check(_ status: UInt8, _ what: String) {
-            if status != PIN_CONFIG_SUCCESS { report.skip("\(what) was refused (\(Self.csStatusText(status)))") }
-        }
-        let containers: Set<Int> = [CS_TYPE_IR, CS_TYPE_DISPLAY, CS_TYPE_AUX_OUT, CS_TYPE_AUX_PWM]
-        func writeBindings(containers wanted: Bool) {
-            for (slot, b) in plan.bindings.enumerated()
-            where b.isConfigured && containers.contains(Int(b.type)) == wanted {
-                check(vm.setCsBinding(slot: slot, binding: b), "Control surface slot \(slot + 1)")
-            }
-        }
-        // Containers (IR, display, aux outputs) first and macros next, since
-        // the other records refer to them.
-        writeBindings(containers: true)
-        vm.restoreCsAutomations(macros: plan.macros, triggers: plan.triggers,
-                                over: cur.macros, cur.triggers, check: check, skip: report.skip)
-        writeBindings(containers: false)
-        for (slot, name) in plan.names.enumerated() where slot >= cur.names.count || cur.names[slot] != name {
-            check(vm.setCsName(slot: slot, name: name), "Name of control surface slot \(slot + 1)")
-        }
-        for (sub, cmd) in plan.irCommands.enumerated() where sub >= cur.ir.count || cur.ir[sub] != cmd {
-            check(vm.setCsIrCommand(sub: sub, command: cmd), "IR remote command \(sub + 1)")
-        }
-        if let cfg = plan.displayConfig, cfg != cur.cfg {
-            check(vm.setCsDisplayCfg(cfg), "Display settings")
-        }
-        for (i, page) in plan.displayPages.enumerated() where i >= cur.pages.count || cur.pages[i] != page {
-            check(vm.setCsDisplayPage(i, page: page), "Display page \(i + 1)")
-        }
-        guard transport.generation == generation else { return }
-        if cur.caps.automationsSupported, block.automationsArmed ?? automationsWereArmed,
-           !vm.setCsAutoArm(CS_AUTO_ARM_RESET) {
-            report.skip("Automatic Runs was left off (the device refused the change)")
-        }
-        let saved = vm.csSave()
-        if saved == PIN_CONFIG_SUCCESS {
-            csTouched = false
-            report.controlSurfaceRecords = plan.configuredCount
-            report.restored("Control surfaces")
-        } else {
-            report.skip("Control surfaces could not be saved (\(Self.csStatusText(saved)))")
-        }
+        DispatchQueue.main.async { SettingsHistory.shared.beginCsOperation(isEdit: false) }
+        defer { DispatchQueue.main.async { SettingsHistory.shared.endCsOperation() } }
+        vm.writeControls(ControlsConfig(bindings: plan.bindings, names: plan.names, irCommands: plan.irCommands,
+                                        macros: plan.macros, triggers: plan.triggers,
+                                        armed: cur.caps.automationsSupported
+                                            ? block.automationsArmed ?? automationsWereArmed : nil,
+                                        displayConfig: plan.displayConfig, displayPages: plan.displayPages),
+                         over: cur.live, on: generation,
+                         check: { if $0 != PIN_CONFIG_SUCCESS { report.skip("\($1) was refused (\(Self.csStatusText($0)))") } },
+                         skip: report.skip)
+        report.controlSurfaceRecords = plan.configuredCount
+        report.restored("Control surfaces")
     }
 
     private func controlInterfaces() {
@@ -911,19 +866,17 @@ final class DeviceRestoreEngine {
         }
         if let uart, uart != cur.1 {
             let s = vm.setUartCtrlConfig(uart)
-            if s == PIN_CONFIG_SUCCESS { report.restored("UART control interface"); disabledUart = nil }
+            if s == PIN_CONFIG_SUCCESS { report.restored("UART control interface") }
             else { report.skip("UART control interface was refused (\(Self.csStatusText(s)))") }
         } else if uart != nil {
             report.restored("UART control interface")
-            disabledUart = nil
         }
         if let i2c, i2c != cur.2 {
             let s = vm.setI2cCtrlConfig(i2c)
-            if s == PIN_CONFIG_SUCCESS { report.restored("I2C control interface"); disabledI2c = nil }
+            if s == PIN_CONFIG_SUCCESS { report.restored("I2C control interface") }
             else { report.skip("I2C control interface was refused (\(Self.csStatusText(s)))") }
         } else if i2c != nil {
             report.restored("I2C control interface")
-            disabledI2c = nil
         }
     }
 
@@ -974,7 +927,6 @@ final class DeviceRestoreEngine {
         case CS_STATUS_INVALID_TRIGGER: return "a trigger or condition is not valid here"
         case CS_STATUS_WIRED_ONLY:     return "one of its actions can only be set up over USB"
         case CS_STATUS_BUSY:           return "the device stayed busy"
-        case CS_STATUS_FLASH_ERROR:    return "flash write failed"
         case 0xFF:                     return "no answer from the device"
         default:                       return String(format: "status 0x%02X", status)
         }

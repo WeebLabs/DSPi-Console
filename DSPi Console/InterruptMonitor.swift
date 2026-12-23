@@ -34,7 +34,7 @@ private let NOTIFY_EVT_IDLE: UInt8 = 0x00
 private let NOTIFY_EVT_MASTER_VOLUME_V1: UInt8 = 0x01
 
 // v2 protocol: byte 0 == 0x02 (version), byte 1 == event_id.
-private let NOTIFY_V2_VERSION: UInt8 = 0x02
+let NOTIFY_V2_VERSION: UInt8 = 0x02
 private let NOTIFY_EVT_PARAM_CHANGED: UInt8 = 0x02
 private let NOTIFY_EVT_BULK_INVALIDATED: UInt8 = 0x03
 private let NOTIFY_EVT_PRESET_LOADED: UInt8 = 0x04
@@ -58,6 +58,7 @@ private func sourceLabel(_ src: UInt8) -> String {
     case 7: return "UAC1"
     case 8: return "UART"
     case 9: return "I2C"
+    case 12: return "AUTOMATION"
     default: return String(format: "src=0x%02X", src)
     }
 }
@@ -246,6 +247,13 @@ struct InterruptEvent: Identifiable {
             let what = e.reason.map { "\($0)" } ?? "reason \(bytes[5])"
             return "\(seqStr) v2.Automation                 automation=\(e.automation + 1) \(what)"
                 + (bytes[6] == 0xFF ? "" : " event=\(bytes[6] + 1)")
+
+        case NOTIFY_EVT_SAVE_STATE:
+            guard let s = DeviceSaveState(notification: Data(bytes)) else {
+                return "\(seqStr) v2.SaveState (malformed: \(bytes.count) bytes)"
+            }
+            return "\(seqStr) v2.SaveState                  flags=\(String(format: "0x%04X", s.flags.rawValue)) "
+                + (s.seconds == DeviceSaveState.atSilence ? "at silence" : "in \(s.seconds) s") + " result=\(s.lastResult)"
 
         case NOTIFY_EVT_PIN_MAP_CHANGED:
             guard bytes.count >= 8 else { return "\(seqStr) v2.PinMapChanged (short: \(bytes.count) bytes)" }
@@ -806,6 +814,9 @@ class InterruptMonitor: ObservableObject {
     /// (NOTIFY_EVT_PIN_MAP_CHANGED).  Carries the new pin generation.
     var onPinMapChanged: ((_ generation: UInt32) -> Void)?
 
+    /// What the device's save is doing changed.  Main thread.
+    var onSaveState: ((_ state: DeviceSaveState) -> Void)?
+
     /// Fires on the main thread with each NOTIFY_EVT_INPUT_SOURCES packet.
     var onInputSources: ((_ packet: Data) -> Void)?
 
@@ -1040,6 +1051,10 @@ class InterruptMonitor: ObservableObject {
             DispatchQueue.main.async {
                 handler(gen)
             }
+        }
+
+        if let handler = onSaveState, let state = DeviceSaveState(notification: notification.packet) {
+            DispatchQueue.main.async { handler(state) }
         }
 
         if let handler = onInputSources, InputSourceMasks(notification: notification.packet) != nil {

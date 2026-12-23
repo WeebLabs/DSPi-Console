@@ -371,7 +371,7 @@ struct ChannelLinkPanel: View {
 
     // MARK: Limiter
 
-    /// The limiter keeps its own groups, saved with the output configuration, because
+    /// The limiter keeps its own groups, a device setting, because
     /// they share gain reduction too.  This row sets the group for the link's outputs.
     private func limiterRow(_ link: ChannelLink) -> some View {
         let outputs = link.list.map { $0 - vm.chOut1 }.filter { limiter.outputs.indices.contains($0) }
@@ -380,14 +380,13 @@ struct ChannelLinkPanel: View {
         let used = Set(limiter.outputs.prefix(vm.numOutputChannels).map(\.linkGroup))
         let group = groups.first { $0 != 0 } ?? (1...4).first { !used.contains($0) }
         return row("Limiter", isOn: Binding(get: { on }, set: { link in
-            SettingsSaveCoordinator.shared.beginOutputEdit()
             for output in outputs { vm.setLimiterLinkGroup(output: output, link ? group ?? 0 : 0) }
         })) {
             if on { Text(limiterLinkGroupName(groups[0])) } else if group == nil { Text("No free group") }
         }
         .disabled(!on && group == nil)
         .help(group == nil ? "All four limiter groups are in use"
-                           : "The outputs share gain reduction. Saved with the output configuration, not the preset.")
+                           : "The outputs share gain reduction. A device setting, not part of the preset.")
     }
 
     // MARK: Questions
