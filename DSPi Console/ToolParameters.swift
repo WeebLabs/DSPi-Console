@@ -143,6 +143,16 @@ final class LoudnessParameters: ObservableObject {
     @Published var trebleEnabled: Bool = true
 }
 
+/// Tone parameters. `toneEnabled` stays on the view model.
+final class ToneParameters: ObservableObject {
+    @Published var bassDB: Float = 0
+    @Published var trebleDB: Float = 0
+    /// Positive leans the balance toward treble, negative toward bass.
+    @Published var tiltDB: Float = 0
+    /// Bit k runs the tone filters on output channel k.
+    @Published var outputMask: UInt16 = TONE_DEFAULT_OUTPUT_MASK
+}
+
 /// Crossfeed parameters. `crossfeedEnabled` stays on the view model.
 final class CrossfeedParameters: ObservableObject {
     @Published var preset: Int = 0

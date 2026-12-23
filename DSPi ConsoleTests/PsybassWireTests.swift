@@ -21,8 +21,8 @@ final class PsybassWireTests: XCTestCase {
 
     /// WirePsybassParams (24 bytes) follows the ADAT config (spec §4).
     func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 39)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6208)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
         XCTAssertEqual(BULK_PSYBASS_OFFSET, 5516)
         // The psybass section is 24 bytes; the upmixer section follows it (V25).
         XCTAssertEqual(BULK_PSYBASS_OFFSET + 24, BULK_UPMIX_OFFSET)

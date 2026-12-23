@@ -131,6 +131,8 @@ struct ParameterRow: View {
     /// Shown under the slider as secondary text, for the windows that caption
     /// their controls rather than hiding the explanation in a tooltip.
     var caption: String? = nil
+    /// Double-clicking the slider returns the row to this value.
+    var resetValue: Float? = nil
     /// Device-only, called for values delivered during a drag - coalesced to
     /// the latest value at most 30 times a second.
     var live: ((Float) -> Void)? = nil
@@ -237,6 +239,11 @@ struct ParameterRow: View {
                 }
             )
             .disabled(!isEnabled)
+            .overlay {
+                if let resetValue, isEnabled {
+                    DoubleClickHandler { localValue = resetValue; set(resetValue) }
+                }
+            }
             .onAppear { localValue = value }
             // While a drag is in progress the model is not an input, so a late
             // echo cannot pull the thumb backwards.

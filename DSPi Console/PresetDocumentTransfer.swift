@@ -55,6 +55,12 @@ extension PresetDocument {
         doc.loudness.outputMask = Int(vm.loudness.outputMask)
         doc.loudness.trebleEnabled = vm.loudness.trebleEnabled
 
+        doc.tone.enabled = vm.toneEnabled
+        doc.tone.bassDb = vm.tone.bassDB
+        doc.tone.trebleDb = vm.tone.trebleDB
+        doc.tone.tiltDb = vm.tone.tiltDB
+        doc.tone.outputMask = Int(vm.tone.outputMask)
+
         doc.crossfeed.enabled = vm.crossfeedEnabled
         doc.crossfeed.preset = vm.crossfeed.preset
         doc.crossfeed.freqHz = vm.crossfeed.freq
@@ -724,6 +730,16 @@ enum PresetDocumentApply {
             report.skip("Loudness bass only (not supported by this firmware)")
         }
         vm.setLoudness(doc.loudness.enabled)
+
+        if vm.firmwareSupportsTone {
+            vm.setToneBass(doc.tone.bassDb)
+            vm.setToneTreble(doc.tone.trebleDb)
+            vm.setToneTilt(doc.tone.tiltDb)
+            vm.setToneMask(UInt16(truncatingIfNeeded: doc.tone.outputMask))
+            vm.setTone(doc.tone.enabled)
+        } else if doc.tone != PresetDocument.ToneBlock() {
+            report.skip("Tone controls (not supported by this firmware)")
+        }
 
         vm.setCrossfeedPreset(doc.crossfeed.preset)
         vm.setCrossfeedFreq(doc.crossfeed.freqHz)

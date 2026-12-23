@@ -81,7 +81,7 @@ enum VC {
         static let OUTPUT_CONFIG_SAVE = VendorCommand(0x0221)
         /// Reset the live state to factory defaults; stored presets and radio settings are kept and no flash is written. SET.
         static let FACTORY_RESET = VendorCommand(0x0230)
-        /// WireBulkParams V39; a SET must be the whole struct. GET and SET.
+        /// WireBulkParams V40; a SET must be the whole struct. GET and SET.
         static let ALL_PARAMS = VendorCommand(0x0240)
         /// WireBulkParams in pieces at a byte offset; offset 0 opens the session and SET chunks must follow in order. GET and SET.
         static let ALL_PARAMS_CHUNK = VendorCommand(0x0241)
@@ -225,7 +225,7 @@ enum VC {
         static let EQ_BYPASS = VendorCommand(0x0612)
     }
 
-    /// Limiter, leveller, loudness.
+    /// Limiter, leveller, loudness, tone.
     enum DYN {
         static let page: UInt8 = 0x07
         /// Limiter enable as f32 (non-zero enables); linked outputs follow. GET and SET.
@@ -264,6 +264,16 @@ enum VC {
         static let LOUDNESS_MASK = VendorCommand(0x0733)
         /// Loudness treble shelf, non-zero enables; zero leaves the bass shelf only. GET and SET.
         static let LOUDNESS_TREBLE = VendorCommand(0x0734)
+        /// Tone controls enable, non-zero enables; the change glides. GET and SET.
+        static let TONE_ENABLE = VendorCommand(0x0740)
+        /// Bass at 20 Hz, f32 dB, clamped to -12..12. GET and SET.
+        static let TONE_BASS = VendorCommand(0x0741)
+        /// Treble at 20 kHz, f32 dB, clamped to -12..12. GET and SET.
+        static let TONE_TREBLE = VendorCommand(0x0742)
+        /// Tilt, f32 dB: + raises 20 kHz and lowers 20 Hz by this much; clamped to -12..12. GET and SET.
+        static let TONE_TILT = VendorCommand(0x0743)
+        /// Tone output mask, u16, bit n = output n. GET and SET.
+        static let TONE_MASK = VendorCommand(0x0744)
     }
 
     /// Crossfeed, subharmonic synth, psychoacoustic bass, tube, upmixer, spatializer.
@@ -771,7 +781,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x04, name: "OUTPUT", revision: 1),
         VendorPageInfo(number: 0x05, name: "ROUTE", revision: 1),
         VendorPageInfo(number: 0x06, name: "FILTER", revision: 1),
-        VendorPageInfo(number: 0x07, name: "DYN", revision: 2),
+        VendorPageInfo(number: 0x07, name: "DYN", revision: 3),
         VendorPageInfo(number: 0x08, name: "FX", revision: 3),
         VendorPageInfo(number: 0x09, name: "MEAS", revision: 1),
         VendorPageInfo(number: 0x0A, name: "CS", revision: 3),
@@ -906,7 +916,7 @@ extension VendorCommandRegistry {
                           flags: [.deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS, pageName: "STORE", name: "ALL_PARAMS",
                           hasGet: true, hasSet: true, address: .none,
-                          getLength: .fixed(6208), setMin: 0, setMax: 0,
+                          getLength: .fixed(6224), setMin: 0, setMax: 0,
                           flags: [.bulk, .deferred, .restart], build: nil),
         VendorCommandInfo(command: VC.STORE.ALL_PARAMS_CHUNK, pageName: "STORE", name: "ALL_PARAMS_CHUNK",
                           hasGet: true, hasSet: true, address: .offset,
@@ -1219,6 +1229,26 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.DYN.LOUDNESS_TREBLE, pageName: "DYN", name: "LOUDNESS_TREBLE",
                           hasGet: true, hasSet: true, address: .none,
                           getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.DYN.TONE_ENABLE, pageName: "DYN", name: "TONE_ENABLE",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(1), setMin: 1, setMax: 1,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.DYN.TONE_BASS, pageName: "DYN", name: "TONE_BASS",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.DYN.TONE_TREBLE, pageName: "DYN", name: "TONE_TREBLE",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.DYN.TONE_TILT, pageName: "DYN", name: "TONE_TILT",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
+                          flags: [], build: nil),
+        VendorCommandInfo(command: VC.DYN.TONE_MASK, pageName: "DYN", name: "TONE_MASK",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(2), setMin: 2, setMax: 2,
                           flags: [], build: nil),
         VendorCommandInfo(command: VC.FX.CROSSFEED_ENABLE, pageName: "FX", name: "CROSSFEED_ENABLE",
                           hasGet: true, hasSet: true, address: .none,

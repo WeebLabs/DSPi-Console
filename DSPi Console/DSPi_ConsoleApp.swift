@@ -11807,6 +11807,7 @@ struct DSPi_ConsoleApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var statsWindowController = StatsWindowController()
     @StateObject private var loudnessWindowController = LoudnessWindowController()
+    @StateObject private var toneWindowController = ToneWindowController()
     @StateObject private var crossfeedWindowController = CrossfeedWindowController()
     @StateObject private var psybassWindowController = PsychoacousticBassWindowController()
     @StateObject private var subharmWindowController = SubharmonicSynthWindowController()
@@ -11854,6 +11855,7 @@ struct DSPi_ConsoleApp: App {
             MainWindowRoot(vm: AppState.shared.viewModel)
                 .environmentObject(matrixMixerWindowController)
                 .environmentObject(loudnessWindowController)
+                .environmentObject(toneWindowController)
                 .environmentObject(crossfeedWindowController)
                 .environmentObject(psybassWindowController)
                 .environmentObject(subharmWindowController)
@@ -12066,6 +12068,11 @@ struct DSPi_ConsoleApp: App {
                     loudnessWindowController.show(vm: AppState.shared.viewModel)
                 }
                 .keyboardShortcut("L", modifiers: [.command, .shift])
+
+                Button("Tone Controls...") {
+                    toneWindowController.show(vm: AppState.shared.viewModel)
+                }
+                .keyboardShortcut("E", modifiers: [.command, .shift])
 
                 Button("Headphone Crossfeed...") {
                     crossfeedWindowController.show(vm: AppState.shared.viewModel)

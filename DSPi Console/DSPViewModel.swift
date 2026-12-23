@@ -1358,6 +1358,9 @@ class DSPViewModel: ObservableObject {
     /// The board answers DYN.LOUDNESS_TREBLE (firmware from 2026-12-16).
     @Published var loudnessTrebleSupported = false
     let loudness = LoudnessParameters()
+    /// On by default: at 0 dB the filters are flat and the device skips them.
+    @Published var toneEnabled: Bool = true
+    let tone = ToneParameters()
     @Published var crossfeedEnabled: Bool = false
     let crossfeed = CrossfeedParameters()
 
@@ -2220,6 +2223,8 @@ class DSPViewModel: ObservableObject {
     var firmwareSupportsSpatializer: Bool { firmwareWireFormatVersion >= 36 }
     /// PWM output slot type (and the PDM output's removal) arrived with wire V38.
     var firmwareSupportsPWM: Bool { firmwareWireFormatVersion >= 38 }
+    /// Tone controls (DYN.TONE_*) arrived with wire V40, on both platforms.
+    var firmwareSupportsTone: Bool { firmwareWireFormatVersion >= 40 }
 
     /// The upmixer profile whose routes claim outputs at the current input
     /// count, judged from the config rather than the live status so routing
@@ -3000,6 +3005,11 @@ class DSPViewModel: ObservableObject {
             loudnessRefSPL: loudness.refSPL,
             loudnessIntensity: loudness.intensity,
             loudnessTreble: loudness.trebleEnabled,
+            toneEnabled: toneEnabled,
+            toneOutputMask: tone.outputMask,
+            toneBassDB: tone.bassDB,
+            toneTrebleDB: tone.trebleDB,
+            toneTiltDB: tone.tiltDB,
             crossfeedEnabled: crossfeedEnabled,
             crossfeedPreset: crossfeed.preset,
             crossfeedFreq: crossfeed.freq,

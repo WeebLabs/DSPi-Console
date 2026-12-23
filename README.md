@@ -76,6 +76,7 @@ This README is the user guide for Console. It explains every part of the app and
   - [Common Tool Controls](#common-tool-controls)
   - [Matrix Mixer](#matrix-mixer)
   - [Loudness Compensation](#loudness-compensation)
+  - [Tone Controls](#tone-controls)
   - [Headphone Crossfeed](#headphone-crossfeed)
   - [Volume Leveller](#volume-leveller)
   - [Psychoacoustic Bass](#psychoacoustic-bass)
@@ -257,6 +258,7 @@ A row of icons at the bottom of the sidebar gives one-click access to common too
 | Vertical sliders | Matrix Mixer | Opens or closes the [Matrix Mixer](#matrix-mixer) | - |
 | Headphones | Headphone Crossfeed | Turns crossfeed on or off | Opens the [Crossfeed](#headphone-crossfeed) window |
 | Speaker | Loudness Compensation | Turns loudness on or off | Opens the [Loudness](#loudness-compensation) window |
+| Dial | Tone Controls | Turns the tone controls on or off | Opens the [Tone Controls](#tone-controls) window |
 | Waveform | Volume Leveller | Turns the leveller on or off | Opens the [Volume Leveller](#volume-leveller) window |
 | Bass clef | Psychoacoustic Bass | Turns psychoacoustic bass on or off | Opens the [Psychoacoustic Bass](#psychoacoustic-bass) window |
 | Info | Stats for Nerbs | Opens or closes [System Statistics](#system-statistics) | - |
@@ -979,6 +981,7 @@ The **Tools** menu opens a separate window for each processing feature and diagn
 |---|---|---|
 | [Matrix Mixer](#matrix-mixer) | Cmd+Shift+M (opens or closes) | Sidebar button |
 | [Loudness Compensation](#loudness-compensation) | Cmd+Shift+L | Right-click its sidebar button |
+| [Tone Controls](#tone-controls) | Cmd+Shift+E | Right-click its sidebar button |
 | [Headphone Crossfeed](#headphone-crossfeed) | Cmd+Shift+X | Right-click its sidebar button |
 | [Psychoacoustic Bass](#psychoacoustic-bass) | Cmd+Shift+P | Right-click its sidebar button |
 | [Subharmonic Synthesizer](#subharmonic-synthesizer) | Cmd+Shift+S | - |
@@ -996,12 +999,13 @@ If a feature needs newer firmware than the board runs, its window says so and it
 
 The effect windows share the same kinds of control.
 
-- **On/off switch**: every effect window has a switch at the top right that turns the whole effect on or off. For Crossfeed, Loudness, Leveller and Psychoacoustic Bass, this is the same switch as the sidebar button.
+- **On/off switch**: every effect window has a switch at the top right that turns the whole effect on or off. For Crossfeed, Loudness, Tone, Leveller and Psychoacoustic Bass, this is the same switch as the sidebar button.
 - **Parameter rows**: each row has a name, a value field with its unit, a slider, and often a short explanation underneath.
   - Drag the slider and the device follows live; the value is committed when you let go.
   - Click the number to type a value, then press Return.
   - Hold **Cmd** and scroll over the number to step it.
   - Values you type are kept within the row's range.
+  - In Tone Controls, double-click a slider to return it to 0 dB.
   - In the Subharmonic Synthesizer and Tube Modeller, hover a row to read a longer explanation.
 - **Channel chips**: a row of numbered buttons chooses which outputs (or inputs) an effect applies to.
   - A filled chip is on and a grey chip is off. Click to toggle.
@@ -1062,6 +1066,21 @@ Your ears hear less bass and treble at low volume. Loudness compensation adds ba
 - **Reference SPL** (40 to 100 dB, default 83) is the loudness of your system at 1 kHz with the volume at 0 dB. A lower value gives more compensation for each dB you turn down.
 - **Intensity** (0 to 200%, default 100) scales the effect. 100% is the standard curve, 0% bypasses it, and values above 100% exaggerate it.
 - **OUTPUTS** chooses which outputs are compensated. Use it to compensate only the outputs feeding your low-level listening chain. Keep a sub and its main speakers together so the crossover stays coherent. The presets are **All outputs**, **Slot 1 only (Headphones)** and **None**.
+
+### Tone Controls
+
+Bass, Treble and Tilt adjust the overall balance by ear, on top of your EQ. They need firmware with wire format V40 or newer.
+
+![Tone Controls](Images/tone-controls.png)
+
+- **They cut and never boost.** Turning Bass up lowers everything above the bass by the same amount. The sound gets quieter and the tone controls can never cause clipping. Turn the volume up if you want the loudness back.
+- **TONE CURVE** shows the response at the board's current sample rate. The loudest part always sits at 0 dB. **Level** is how far the controls lower the overall level.
+- **Bass** (-12 to +12 dB, default 0) changes the low end, below about 500 Hz.
+- **Treble** (-12 to +12 dB, default 0) changes the high end, above about 1 kHz.
+- **Tilt** (-12 to +12 dB, default 0) leans the whole range in a straight line. Positive values are brighter and negative values are warmer.
+- **OUTPUTS** chooses which outputs the controls affect. Keep outputs that share a crossover together, such as a woofer and its tweeter or the mains and a sub, so the drivers stay level with each other. The presets are **All outputs**, **Slot 1 only (Headphones)** and **None**.
+
+The switch is on by default. With all three controls at 0 dB the sound is unchanged.
 
 ### Headphone Crossfeed
 
@@ -1611,6 +1630,7 @@ The functions available on current firmware are:
 |---|---|
 | **Volume & Mute** | Volume, Master Volume, Mute |
 | **Loudness** | On/off, Reference SPL, Intensity |
+| **Tone** | On/off, Bass, Treble, Tilt |
 | **Crossfeed** | On/off, Preset, ITD |
 | **Volume Leveller** | On/off, Amount, Speed, Lookahead |
 | **Psychoacoustic Bass** | On/off, Cutoff Frequency, Harmonics, Drive, Character, Original Level |
@@ -2056,6 +2076,7 @@ The board's **BOOT** button resets the bridge. Hold it, then let go:
 |---|---|
 | Cmd+Shift+M | Matrix Mixer (opens or closes) |
 | Cmd+Shift+L | Loudness Compensation |
+| Cmd+Shift+E | Tone Controls |
 | Cmd+Shift+X | Headphone Crossfeed |
 | Cmd+Shift+P | Psychoacoustic Bass |
 | Cmd+Shift+S | Subharmonic Synthesizer |

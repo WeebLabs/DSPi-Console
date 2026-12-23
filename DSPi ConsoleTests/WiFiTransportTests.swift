@@ -16,7 +16,7 @@ final class WiFiTransportTests: XCTestCase {
     private var cancellables = Set<AnyCancellable>()
 
     private static let serial = "0123456789ABCDEF"
-    private static let bulkSize = 6208
+    private static let bulkSize = 6224
 
     private func fast(resend: TimeInterval = 0.05) -> UDPControlTuning {
         var t = UDPControlTuning()

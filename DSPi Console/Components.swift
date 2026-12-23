@@ -83,6 +83,50 @@ struct OptionClickHandler: NSViewRepresentable {
     }
 }
 
+// MARK: - Double Click Handler
+
+/// Invisible overlay that takes the second press of a double-click on what is under it.
+/// An event monitor, as AppKit sends that press to the view that got the first one, with no hit test.
+struct DoubleClickHandler: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> DoubleClickNSView {
+        let view = DoubleClickNSView()
+        view.action = action
+        return view
+    }
+
+    func updateNSView(_ nsView: DoubleClickNSView, context: Context) {
+        nsView.action = action
+    }
+
+    class DoubleClickNSView: NSView {
+        var action: (() -> Void)?
+        private var monitor: Any?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self, event.clickCount == 2, event.window === self.window,
+                      self.bounds.contains(self.convert(event.locationInWindow, from: nil)) else { return event }
+                self.action?()
+                return nil
+            }
+        }
+
+        private func removeMonitor() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        deinit { removeMonitor() }
+    }
+}
+
 // MARK: - Meter Components
 
 /// A level bar drawn by one Core Animation layer.

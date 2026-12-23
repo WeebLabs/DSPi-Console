@@ -774,6 +774,40 @@ extension DSPViewModel {
         setLoudnessMask(mask)
     }
 
+    // MARK: - Tone
+
+    func setTone(_ enabled: Bool) {
+        toneEnabled = enabled
+        transport.send(VC.DYN.TONE_ENABLE, data: Data([enabled ? 1 : 0]))
+    }
+
+    func setToneBass(_ db: Float) {
+        let v = db.clamped(to: TONE_RANGE_DB); tone.bassDB = v
+        sendFloatParamToDevice(VC.DYN.TONE_BASS, v)
+    }
+
+    func setToneTreble(_ db: Float) {
+        let v = db.clamped(to: TONE_RANGE_DB); tone.trebleDB = v
+        sendFloatParamToDevice(VC.DYN.TONE_TREBLE, v)
+    }
+
+    func setToneTilt(_ db: Float) {
+        let v = db.clamped(to: TONE_RANGE_DB); tone.tiltDB = v
+        sendFloatParamToDevice(VC.DYN.TONE_TILT, v)
+    }
+
+    /// Bit k runs the tone filters on output channel k.
+    func setToneMask(_ mask: UInt16) {
+        tone.outputMask = mask
+        transport.send(VC.DYN.TONE_MASK, data: Data([UInt8(mask & 0xFF), UInt8(mask >> 8)]))
+    }
+
+    func setToneOutputChannel(_ output: Int, enabled: Bool) {
+        guard output >= 0, output < 16 else { return }
+        let bit = UInt16(1) << output
+        setToneMask(enabled ? tone.outputMask | bit : tone.outputMask & ~bit)
+    }
+
     // MARK: - Headphone Crossfeed
 
     func setCrossfeed(_ enabled: Bool) {
@@ -3816,6 +3850,12 @@ extension DSPViewModel {
             ChannelLink(data, at: BULK_LINKS_OFFSET + $0 * ChannelLink.size) ?? ChannelLink()
         })
 
+        // --- Tone (WireToneParams, 16 bytes) ---
+        let tnEnabled = data[BULK_TONE_OFFSET] != 0
+        let tnOutputMask = UInt16(data[BULK_TONE_OFFSET + 2]) | (UInt16(data[BULK_TONE_OFFSET + 3]) << 8)
+        func tnF(_ off: Int) -> Float { data.withUnsafeBytes { $0.load(fromByteOffset: BULK_TONE_OFFSET + off, as: Float.self) } }
+        let tnBass = tnF(4), tnTreble = tnF(8), tnTilt = tnF(12)
+
         // --- Subharmonic Synthesizer (WireSubharmParams, 36 bytes) ---
         // `solo` is deliberately not on the wire, so it is not parsed here and a
         // bulk apply can never switch the program signal off.
@@ -3874,6 +3914,12 @@ extension DSPViewModel {
             self.loudness.intensity = loudnessInt
             self.loudnessTrebleSupported = trebleSupported
             if let t = loudnessTreble { self.loudness.trebleEnabled = t }
+
+            self.toneEnabled = tnEnabled
+            self.tone.outputMask = tnOutputMask
+            self.tone.bassDB = tnBass
+            self.tone.trebleDB = tnTreble
+            self.tone.tiltDB = tnTilt
 
             self.crossfeedEnabled = cfEnabled
             self.crossfeed.preset = cfPreset
@@ -4424,7 +4470,7 @@ extension DSPViewModel {
     ///
     /// The listed offsets are decoded in place: EQ and crossover bands, channel
     /// names, dac_hw_mute, user volume, LG, and the input / I2S / ADAT config.
-    /// Anything else - the DSP feature blocks (loudness, crossfeed, leveller,
+    /// Anything else - the DSP feature blocks (loudness, tone, crossfeed, leveller,
     /// psybass, subharm, tube, limiter, upmixer, spatializer, preamp, output gain / mute / delay) - falls through to
     /// a coalesced full re-read instead, which costs one bulk transfer but
     /// needs no per-block decoder here and cannot drift out of step with the

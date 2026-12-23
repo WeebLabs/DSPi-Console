@@ -331,12 +331,12 @@ final class WiFiControlEngineTests: XCTestCase {
 
     func testKickedDuringABulkReadThenTheTakerReadsFromOffsetZero() throws {
         let f = try fake()
-        f.bulkBlob = WiFiFakeDevice.patternBlob(6208)
+        f.bulkBlob = WiFiFakeDevice.patternBlob(6224)
         f.replyDelay = 0.03
         let a = link(f, identity("Studio Mac", id: 1))
         XCTAssertEqual(get(a), .ok)
         let bulk = LinkCmdRequest(tag: 3, handle: 0, direction: .get, bRequest: VC.STORE.ALL_PARAMS.number,
-                                  wIndex: VC.STORE.ALL_PARAMS.usbIndex, wLength: 6208)
+                                  wIndex: VC.STORE.ALL_PARAMS.usbIndex, wLength: 6224)
         let done = expectation(description: "A's read ends")
         var aStatus: LinkStatus?
         DispatchQueue.global().async { aStatus = a.execute(bulk).status; done.fulfill() }

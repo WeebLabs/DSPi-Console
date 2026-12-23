@@ -57,6 +57,7 @@ struct ContentView: View {
     @ObservedObject private var pairing = PairingPromptCenter.shared
     @EnvironmentObject var matrixMixerController: MatrixMixerWindowController
     @EnvironmentObject var loudnessController: LoudnessWindowController
+    @EnvironmentObject var toneController: ToneWindowController
     @EnvironmentObject var crossfeedController: CrossfeedWindowController
     @EnvironmentObject var statsController: StatsWindowController
     @EnvironmentObject var graphWindowController: GraphWindowController
@@ -496,7 +497,7 @@ struct ContentView: View {
                         )
                         // Its own anchor, separate from the strip's: routing is
                         // a tour step in its own right, and the spotlight has
-                        // to land on this button rather than all eight.
+                        // to land on this button rather than all nine.
                         .onboardingAnchor("basics.routing")
 
                         SidebarIconButton(
@@ -514,6 +515,14 @@ struct ContentView: View {
                             action: { vm.setLoudness(!vm.loudnessEnabled) }
                         )
                         .onRightClick { loudnessController.show(vm: vm) }
+
+                        SidebarIconButton(
+                            icon: "dial.medium",
+                            isActive: vm.toneEnabled,
+                            tooltip: "Tone Controls",
+                            action: { vm.setTone(!vm.toneEnabled) }
+                        )
+                        .onRightClick { toneController.show(vm: vm) }
 
                         SidebarIconButton(
                             icon: "waveform.path.ecg",
@@ -1361,6 +1370,7 @@ struct MasterModeSection: View {
     ContentView(vm: .preview)
         .environmentObject(MatrixMixerWindowController())
         .environmentObject(LoudnessWindowController())
+        .environmentObject(ToneWindowController())
         .environmentObject(CrossfeedWindowController())
         .environmentObject(StatsWindowController())
         .environmentObject(GraphWindowController())
@@ -1375,6 +1385,7 @@ struct MasterModeSection: View {
     ContentView(vm: .preview)
         .environmentObject(MatrixMixerWindowController())
         .environmentObject(LoudnessWindowController())
+        .environmentObject(ToneWindowController())
         .environmentObject(CrossfeedWindowController())
         .environmentObject(StatsWindowController())
         .environmentObject(GraphWindowController())

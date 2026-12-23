@@ -17,6 +17,10 @@ let DEVICE_NAME_LEN: Int = 32
 // Loudness output mask (V19): 2 bytes uint16 LE, bit k = output channel k
 /// Factory-default loudness output mask (all outputs compensated).
 let LOUDNESS_DEFAULT_OUTPUT_MASK: UInt16 = 0xFFFF
+// Tone (V40): three f32 dB values and a uint16 LE output mask, bit k = output k
+let TONE_RANGE_DB: ClosedRange<Float> = -12...12
+/// Factory-default tone output mask (every output).
+let TONE_DEFAULT_OUTPUT_MASK: UInt16 = 0xFFFF
 // Crossfeed output-pair mask (V20): 1 byte, bit p = run crossfeed on output pair p
 // (outputs 2p / 2p+1).  Filter settings stay global; the mask only selects pairs.
 /// Factory-default crossfeed output-pair mask (pair 1 only, i.e. outputs 0/1).
@@ -609,17 +613,18 @@ let OUTPUT_CONFIG_MODE_WITH_PRESET: Int = 1   // Saved with each preset, restore
 // Bulk parameters (STORE.ALL_PARAMS): one flat WireBulkParams image, sized for
 // RP2350 on both platforms; RP2040 zero-pads the entries it lacks.  Only this
 // exact version is accepted.  Layout: firmware bulk_params.h.
-/// V39 appended the channel links (BULK_LINKS_OFFSET).  V38 dropped the PDM sub
+/// V40 appended the tone controls (BULK_TONE_OFFSET) and V39 the channel links
+/// (BULK_LINKS_OFFSET).  V38 dropped the PDM sub
 /// output (8 / 4 outputs, 4 / 2 pin outputs) and grew the pin section to 16 bytes with the PWM right pins and quality levels.
-let WIRE_FORMAT_VERSION: Int            = 39
-let BULK_PARAMS_SIZE: UInt16            = 6208
+let WIRE_FORMAT_VERSION: Int            = 40
+let BULK_PARAMS_SIZE: UInt16            = 6224
 
 /// Wire array dimensions (RP2350 counts; the header carries the live ones).
 let WIRE_MAX_OUTPUT_CHANNELS: Int       = 8
 let WIRE_MAX_CHANNELS: Int              = 16
 let WIRE_MAX_PIN_OUTPUTS: Int           = 4
 
-// --- V39 absolute section offsets ---
+// --- V40 absolute section offsets ---
 let BULK_GLOBAL_OFFSET: Int             = 16
 let BULK_CROSSFEED_OFFSET: Int          = 32
 let BULK_DELAYS_OFFSET: Int             = 64    // float delay_ms[16]
@@ -693,6 +698,10 @@ let WIRE_UPMIX2_PARAMS_SIZE: Int        = 116
 /// WireSpatialParams, byte-identical to SpatialConfigPacket.  Followed by the
 /// decode section at BULK_DECODE_OFFSET.
 let BULK_SPATIAL_OFFSET: Int            = 5880
+/// WireToneParams (16 bytes): enabled, reserved, output_mask u16, then bass,
+/// treble and tilt as f32 dB.  Follows the channel links and ends the image.
+let BULK_TONE_OFFSET: Int               = 6208
+let WIRE_TONE_PARAMS_SIZE: Int          = 16
 
 /// Bytes per WireCrosspoint (enabled, phase_invert, reserved[2], gain_db).
 let WIRE_CROSSPOINT_SIZE: Int           = 8
@@ -903,7 +912,8 @@ let PARAM_SRC_INTERNAL: UInt8          = 6
 // CS_UNIT_KBPS.  v27 puts a channel mask in every record and a label on every
 // display page, on new command numbers; see
 // control_surfaces_channel_selection_plan.md.  v28 adds the automation triggers
-// beside the macros and nouns 107-110; see automations_spec.md.
+// beside the macros and nouns 107-110; see automations_spec.md.  v29 adds the
+// tone nouns 111-114.
 
 // Macro commands (caps v9).  Same conventions as the rest of the feature: SETs
 // are deferred previews polled back through REQ_GET_CS_STATUS, and REQ_CS_SAVE /
@@ -1310,6 +1320,11 @@ let CS_NOUN_SPDIF_FORMAT: Int       = 107  // enum, read-only: SPDIF_FORMAT_* of
 let CS_NOUN_BT_CONNECTED: Int       = 108  // bool, read-only (radio builds)
 let CS_NOUN_PRESET_PREVIOUS: Int    = 109  // trigger: the last preset that differs from the active one
 let CS_NOUN_AUTOMATION_ARM: Int     = 110  // bool: the global arm switch
+// Caps v29.
+let CS_NOUN_TONE: Int               = 111  // bool: the tone switch
+let CS_NOUN_TONE_BASS: Int          = 112  // continuous dB -12..12
+let CS_NOUN_TONE_TREBLE: Int        = 113  // continuous dB -12..12
+let CS_NOUN_TONE_TILT: Int          = 114  // continuous dB -12..12
 /// `CS_NOUN_MACRO` live value while no macro is running (also
 /// `CsExtStatusPacket.macroRunning` when idle).
 let CS_MACRO_NONE: UInt8            = 0xFF

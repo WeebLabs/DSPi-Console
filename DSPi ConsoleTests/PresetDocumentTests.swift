@@ -31,6 +31,11 @@ final class PresetDocumentTests: XCTestCase {
         doc.global.inputPairLinked = [true, false, true, false]
         doc.loudness.enabled = true
         doc.loudness.outputMask = 0x00F0
+        doc.tone.enabled = false
+        doc.tone.bassDb = 3.5
+        doc.tone.trebleDb = -2
+        doc.tone.tiltDb = 1.5
+        doc.tone.outputMask = 0x0003
         doc.crossfeed.freqHz = 650
         doc.leveller.detectorMask = 0x03
         doc.psybass = PresetDocument.PsybassBlock()
@@ -86,6 +91,7 @@ final class PresetDocumentTests: XCTestCase {
         XCTAssertEqual(decoded.global.inputSource, INPUT_SOURCE_SPDIF2)
         XCTAssertEqual(decoded.global.inputPairLinked, [true, false, true, false])
         XCTAssertEqual(decoded.loudness.outputMask, 0x00F0)
+        XCTAssertEqual(decoded.tone, doc.tone)
         XCTAssertEqual(decoded.crossfeed.freqHz, 650)
         XCTAssertEqual(decoded.leveller.detectorMask, 0x03)
         XCTAssertEqual(decoded.psybass?.cutoffHz, 95)
@@ -193,6 +199,8 @@ final class PresetDocumentTests: XCTestCase {
         XCTAssertNil(doc.psybass)
         XCTAssertEqual(doc.global.inputSource, INPUT_SOURCE_USB)
         XCTAssertEqual(doc.loudness.outputMask, Int(LOUDNESS_DEFAULT_OUTPUT_MASK))
+        XCTAssertEqual(doc.tone, PresetDocument.ToneBlock(), "a document from before tone reads as flat")
+        XCTAssertTrue(doc.tone.enabled)
         XCTAssertEqual(doc.io.mckMultiplier, 128)
     }
 
@@ -374,7 +382,7 @@ final class PresetDocumentTests: XCTestCase {
         }
 
         XCTAssertTrue(Set(object.keys).isSuperset(of: [
-            "schemaVersion", "meta", "global", "loudness", "crossfeed",
+            "schemaVersion", "meta", "global", "loudness", "tone", "crossfeed",
             "leveller", "psybass", "upmix", "subharm", "tube", "channels", "matrix", "io",
         ]), "top-level keys drifted: \(Set(object.keys).sorted())")
 
@@ -387,6 +395,7 @@ final class PresetDocumentTests: XCTestCase {
             "inputSource", "lgSoundSyncEnabled", "inputPairLinked",
         ]))
         try XCTAssertTrue(keys(["loudness"]).isSuperset(of: ["enabled", "refSpl", "intensityPct", "outputMask"]))
+        try XCTAssertTrue(keys(["tone"]).isSuperset(of: ["enabled", "bassDb", "trebleDb", "tiltDb", "outputMask"]))
         try XCTAssertTrue(keys(["crossfeed"]).isSuperset(of: [
             "enabled", "preset", "freqHz", "feedDb", "itd", "outputPairMask",
         ]))

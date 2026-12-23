@@ -76,8 +76,8 @@ final class TubeWireTests: XCTestCase {
 
     /// WireTubeParams (48 bytes) sits between subharm and the limiter.
     func testWireFormatSizing() {
-        XCTAssertEqual(WIRE_FORMAT_VERSION, 39)
-        XCTAssertEqual(BULK_PARAMS_SIZE, 6208)
+        XCTAssertEqual(WIRE_FORMAT_VERSION, 40)
+        XCTAssertEqual(BULK_PARAMS_SIZE, 6224)
         XCTAssertEqual(BULK_TUBE_OFFSET, 5620)
         XCTAssertEqual(WIRE_TUBE_PARAMS_SIZE, 48)
         XCTAssertEqual(BULK_SUBHARM_OFFSET + WIRE_SUBHARM_PARAMS_SIZE, BULK_TUBE_OFFSET)

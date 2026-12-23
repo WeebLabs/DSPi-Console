@@ -35,6 +35,8 @@ struct PresetDocument: Codable {
     var meta = Meta()
     var global = GlobalBlock()
     var loudness = LoudnessBlock()
+    /// Additive: a document from before V40 reads as flat tone controls.
+    var tone = ToneBlock()
     var crossfeed = CrossfeedBlock()
     var leveller = LevellerBlock()
     /// Absent when the source device had no psychoacoustic bass (pre-V23).
@@ -64,6 +66,7 @@ struct PresetDocument: Codable {
         meta = c.value(.meta, Meta())
         global = c.value(.global, GlobalBlock())
         loudness = c.value(.loudness, LoudnessBlock())
+        tone = c.value(.tone, ToneBlock())
         crossfeed = c.value(.crossfeed, CrossfeedBlock())
         leveller = c.value(.leveller, LevellerBlock())
         psybass = c.value(.psybass, nil)
@@ -256,6 +259,25 @@ struct PresetDocument: Codable {
             intensityPct = c.value(.intensityPct, 100)
             outputMask = c.value(.outputMask, Int(LOUDNESS_DEFAULT_OUTPUT_MASK))
             trebleEnabled = c.value(.trebleEnabled, true)
+        }
+    }
+
+    struct ToneBlock: Codable, Equatable {
+        var enabled = true
+        var bassDb: Float = 0
+        var trebleDb: Float = 0
+        var tiltDb: Float = 0
+        var outputMask: Int = Int(TONE_DEFAULT_OUTPUT_MASK)
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = c.value(.enabled, true)
+            bassDb = c.value(.bassDb, 0)
+            trebleDb = c.value(.trebleDb, 0)
+            tiltDb = c.value(.tiltDb, 0)
+            outputMask = c.value(.outputMask, Int(TONE_DEFAULT_OUTPUT_MASK))
         }
     }
 

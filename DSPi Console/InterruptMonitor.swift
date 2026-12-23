@@ -632,6 +632,18 @@ private enum ParamOffsetDecoder {
             }
         }
 
+        // Tone controls - WireToneParams.
+        if off >= BULK_TONE_OFFSET && off < BULK_TONE_OFFSET + WIRE_TONE_PARAMS_SIZE {
+            switch off - BULK_TONE_OFFSET {
+            case 0:  return ("tone.enabled", fmtBool(payload))
+            case 2:  return ("tone.output_mask", fmtHex(payload))
+            case 4:  return ("tone.bass_db", fmtFloat(payload, suffix: " dB"))
+            case 8:  return ("tone.treble_db", fmtFloat(payload, suffix: " dB"))
+            case 12: return ("tone.tilt_db", fmtFloat(payload, suffix: " dB"))
+            default: break
+            }
+        }
+
         if sz == ChannelLink.size, off >= BULK_LINKS_OFFSET, let link = ChannelLink(payload) {
             let value = link.isActive ? "channels \(csTargetList(link.channels)) settings 0x\(String(link.settings.rawValue, radix: 16))" : "empty"
             return ("links[\((off - BULK_LINKS_OFFSET) / ChannelLink.size)]", value)
