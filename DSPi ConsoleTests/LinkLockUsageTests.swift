@@ -180,15 +180,116 @@ final class LinkLockUsageTests: XCTestCase {
         XCTAssertEqual(holder(rig), rig.remote.id)
     }
 
-    func testCopyPresetHoldsOneLockAcrossBothSaves() {
+    /// A device whose presets each bring back their own input and volumes, all
+    /// different from what it uses at the start.
+    private final class PresetDevice {
+        private let lock = NSLock()
+        private var active: UInt8, input: UInt8 = 1, saves: UInt8 = 7, muted: UInt8 = 0
+        private var user = Data([0, 0, 0xF0, 0xC1]), master = Data([0, 0, 0xA0, 0xC0])
+        /// The state-changing commands in the order they arrived.
+        private var log: [String] = []
+        private let occupied: UInt8
+
+        init(active: UInt8, occupied: UInt8 = 0) { self.active = active; self.occupied = occupied }
+
+        var writes: [String] { lock.lock(); defer { lock.unlock() }; return log }
+        /// Active preset, input, volumes and mute in use.
+        var state: String {
+            lock.lock(); defer { lock.unlock() }
+            return "\(active) \(input) \([UInt8](user)) \([UInt8](master)) \(muted)"
+        }
+
+        func answer(_ req: LinkCmdRequest) -> LinkCmdResponse {
+            lock.lock(); defer { lock.unlock() }
+            let set = req.direction == .set
+            var reply = Data([0])
+            switch req.commandID {
+            case VC.STORE.PRESET_SAVE.id:
+                active = UInt8(req.wValue); saves += 1; log.append("save \(req.wValue)")
+            case VC.STORE.PRESET_LOAD.id:
+                active = UInt8(req.wValue); input = 2; user = Data(count: 4); master = Data(count: 4)
+                log.append("load \(req.wValue)")
+            case VC.STORE.PRESET_NAME.id where set:
+                log.append("name \(req.wValue) \(DSPViewModel.decodeStoredName(req.payload))")
+            case VC.STORE.SAVE_HOLD.id:
+                if req.payload.first != 1 { log.append("hold \(req.payload.first ?? 9)") }
+            case VC.STORE.PRESET_ACTIVE.id: reply = Data([active])
+            case VC.STORE.DIRECTORY.id:     reply = Data([occupied, 0, 0, 0, active])
+            case VC.STORE.SAVE_STATE.id:
+                reply = Data(count: Int(DeviceSaveState.replyLength)); reply[4] = saves
+            case VC.INPUT.SOURCE.id:
+                if set { input = req.payload.first ?? 0; log.append("input") }
+                reply = Data([input])
+            case VC.ROUTE.USER_VOLUME.id:
+                if set { user = req.payload; log.append("volume") }
+                reply = user
+            case VC.ROUTE.MASTER_VOLUME.id:
+                if set { master = req.payload; log.append("master") }
+                reply = master
+            case VC.ROUTE.USER_MUTE.id:
+                if set { muted = req.payload.first ?? 0; log.append(muted == 1 ? "mute" : "unmute") }
+                reply = Data([muted])
+            default: break
+            }
+            return LinkCmdResponse(tag: req.tag, status: .ok, payload: set ? Data() : reply)
+        }
+    }
+
+    func testCopyPresetSavesOnlyTheDestinationAndPutsEverythingElseBack() {
         let rig = makeRig()
-        let rec = instrument(rig, code: VC.STORE.PRESET_SAVE, answer: savingDevice())
-        let status = offMain { rig.vm.copyPreset(from: 1, to: 4) }
-        XCTAssertEqual(status, PRESET_OK)
-        XCTAssertEqual(rec.seenHolders, [LinkHub.localSessionID, LinkHub.localSessionID],
-                       "both saves under the lock, not released between them")
-        XCTAssertEqual(rec.seenProbes, [.locked, .locked])
+        let device = PresetDevice(active: 1)
+        let before = device.state
+        let rec = instrument(rig, code: VC.STORE.PRESET_SAVE, answer: device.answer)
+        XCTAssertEqual(offMain { rig.vm.copyPreset(from: 1, to: 4) }, PRESET_OK)
+        XCTAssertEqual(rec.seenHolders, [LinkHub.localSessionID])
+        XCTAssertEqual(rec.seenProbes, [.locked])
+        // The probe is another session's refused write, so it is not in the log.
+        XCTAssertEqual(device.writes, ["save 4", "mute", "load 1", "volume", "master", "input", "unmute"])
+        XCTAssertEqual(device.state, before)
+        settle(0.1)
+        XCTAssertEqual(rig.vm.activePresetSlot, 1)
         XCTAssertNil(holder(rig))
+    }
+
+    func testBackupPutsTheInputAndVolumesBackBeforeTheDeviceSaves() {
+        let rig = makeRig()
+        let device = PresetDevice(active: 1, occupied: 0b0110)
+        let before = device.state
+        rig.device.responder = device.answer
+        let done = expectation(description: "backup")
+        DeviceBackupCapture.run(vm: rig.vm, progress: { _, _ in }) {
+            if case .success(let backup) = $0 { XCTAssertEqual(backup.presets.map(\.slot), [1, 2]) } else { XCTFail("\($0)") }
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 60)
+        XCTAssertEqual(device.writes, ["mute", "load 2", "load 1", "volume", "master", "input", "unmute", "hold 0"])
+        XCTAssertEqual(device.state, before)
+        XCTAssertNil(holder(rig))
+    }
+
+    func testRestoreNamesAPresetBeforeSavingIt() {
+        let rig = makeRig()
+        let device = PresetDevice(active: 1)
+        rig.device.responder = device.answer
+        var backup = DeviceBackup()
+        backup.presets = [.init(slot: 3, name: "Café", document: PresetDocument())]
+        let done = expectation(description: "restore")
+        let engine = DeviceRestoreEngine(backup: backup, vm: rig.vm) { _, _ in }
+        engine.run { XCTAssertEqual($0.presetsRestored.count, 1); done.fulfill() }
+        wait(for: [done], timeout: 60)
+        let order = device.writes.filter { $0.hasPrefix("name") || $0.hasPrefix("save") || $0.hasPrefix("hold") }
+        XCTAssertEqual(order, ["name 3 Café", "save 3", "hold 0"])
+        XCTAssertNil(holder(rig))
+    }
+
+    func testStoredNamesAreUTF8() {
+        for name in ["", "Living Room", "Café Müller", String(repeating: "é", count: 16)] {
+            var data = Data(name.utf8)
+            data.append(Data(count: 32 - data.count))
+            XCTAssertEqual(DSPViewModel.decodeStoredName(data), name)
+            XCTAssertEqual(DSPViewModel.decodeStoredName((Data([1, 2]) + data).dropFirst(2)), name, "a slice")
+        }
+        XCTAssertTrue(DSPViewModel.decodeStoredName(Data([0x43, 0x61, 0xC3])).hasPrefix("Ca"))
     }
 
     func testCopyPresetReleasesWhenTheFirstSaveFails() {

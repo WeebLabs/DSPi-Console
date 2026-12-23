@@ -239,14 +239,14 @@ final class ToneTests: XCTestCase {
 
     // MARK: Presets
 
-    func testCaptureCarriesTone() {
+    func testCaptureCarriesTone() throws {
         let vm = DSPViewModel(transport: LinksFakeTransport())
         vm.toneEnabled = false
         vm.tone.mode = .quad33
         vm.tone.bassDB = 4
         vm.tone.tiltDB = -3
         vm.tone.outputMask = 0x000C
-        let block = PresetDocument.capture(from: vm).tone
+        let block = try XCTUnwrap(PresetDocument.capture(from: vm).tone)
         XCTAssertFalse(block.enabled)
         XCTAssertEqual([block.bassDb, block.trebleDb, block.tiltDb], [4, 0, -3])
         XCTAssertEqual(block.outputMask, 0x000C)

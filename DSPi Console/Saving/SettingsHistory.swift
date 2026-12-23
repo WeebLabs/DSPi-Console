@@ -93,7 +93,7 @@ final class SettingsHistory: ObservableObject {
     func willEditControls() { record(.controls(vm.controlsConfig)) }
     func willEditDevice() { record(.device(device)) }
 
-    /// A restore replaced everything the entries describe.
+    /// A restore or an erase replaced everything the entries describe.
     func forget() { entries = [] }
 
     private var wiring: Wiring { Wiring(io: vm.currentPinIOConfig(), decode: vm.decodeConfig) }

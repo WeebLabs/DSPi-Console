@@ -3593,12 +3593,7 @@ extension DSPViewModel {
         for ch in 0..<numCh {
             let base = BULK_CHANNEL_NAMES_OFFSET + ch * 32
             let end = min(base + 32, data.count)
-            let slice = data[base..<end]
-            if let nulIdx = slice.firstIndex(of: 0) {
-                names[ch] = String(data: data[base..<nulIdx], encoding: .ascii) ?? ""
-            } else {
-                names[ch] = String(data: slice, encoding: .ascii) ?? ""
-            }
+            names[ch] = Self.decodeStoredName(data[base..<end])
         }
 
         // --- Wiring: output types and I2S clocks ---
@@ -3998,12 +3993,7 @@ extension DSPViewModel {
             }
             return
         }
-        let name: String
-        if let nulIndex = data.firstIndex(of: 0) {
-            name = String(data: data[0..<nulIndex], encoding: .ascii) ?? ""
-        } else {
-            name = String(data: data, encoding: .ascii) ?? ""
-        }
+        let name = Self.decodeStoredName(data)
         DispatchQueue.main.async {
             self.presetNames[slot] = name
         }
@@ -4089,17 +4079,27 @@ extension DSPViewModel {
 
     /// Copy the current live DSP state into `destinationSlot` while leaving
     /// `sourceSlot` as the active preset.  A save makes its slot active, so the
-    /// source is saved again after the destination.  One lock covers both, so
-    /// no other session can write between them.
+    /// source is loaded again after it: saving it again would replace what the
+    /// device can undo.  One lock covers both.
     @discardableResult
     func copyPreset(from sourceSlot: Int, to destinationSlot: Int) -> UInt8 {
         transport.withDeviceLock(reason: "Copying preset", timeout: 10) {
             let generation = transport.generation
+            // The load may bring back another input and volume.
+            let listening = DeviceListening.read(transport)
             let status = savePresetUnlocked(slot: destinationSlot)
-            // A device switch during the save must not let the second one run
+            // A device switch during the save must not let the load run
             // against the new device.
             guard status == PRESET_OK, transport.generation == generation else { return status == PRESET_OK ? 0xFF : status }
-            return savePresetUnlocked(slot: sourceSlot)
+            let mute = DeviceRuntimeMute.engage(transport)
+            let loaded = loadPreset(slot: sourceSlot)
+            let active = loaded == PRESET_OK && waitForPresetActivation(slot: sourceSlot, timeout: 5)
+            guard transport.generation == generation else { return 0xFF }
+            listening.putBack(transport)
+            mute.release(transport)
+            if !active { fetchPresetActive() }
+            fetchAllParams()
+            return loaded == PRESET_OK && !active ? 0xFF : loaded
         } ?? PRESET_STATUS_LOCKED
     }
 
@@ -4273,12 +4273,7 @@ extension DSPViewModel {
 
     func fetchChannelName(channel: Int) {
         guard let data = transport.getData(VC.ROUTE.CHANNEL_NAME, value: UInt16(channel), length: 32) else { return }
-        let name: String
-        if let nulIndex = data.firstIndex(of: 0) {
-            name = String(data: data[0..<nulIndex], encoding: .ascii) ?? ""
-        } else {
-            name = String(data: data, encoding: .ascii) ?? ""
-        }
+        let name = Self.decodeStoredName(data)
         DispatchQueue.main.async {
             self.channelNames[channel] = name
         }
@@ -4393,12 +4388,7 @@ extension DSPViewModel {
            (off - channelNamesBase) % channelNameSize == 0,
            payload.count >= channelNameSize {
             let ch = (off - channelNamesBase) / channelNameSize
-            let nulIdx = payload.firstIndex(of: 0) ?? payload.endIndex
-            let slice = payload[payload.startIndex..<nulIdx]
-            let name = String(data: slice, encoding: .utf8)
-                ?? String(data: slice, encoding: .ascii)
-                ?? ""
-            self.channelNames[ch] = name
+            self.channelNames[ch] = Self.decodeStoredName(payload.prefix(channelNameSize))
             return
         }
 

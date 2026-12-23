@@ -54,12 +54,14 @@ extension PresetDocument {
         doc.loudness.outputMask = Int(vm.loudness.outputMask)
         doc.loudness.trebleEnabled = vm.loudness.trebleEnabled
 
-        doc.tone.enabled = vm.toneEnabled
-        doc.tone.mode = vm.tone.mode.rawValue
-        doc.tone.bassDb = vm.tone.bassDB
-        doc.tone.trebleDb = vm.tone.trebleDB
-        doc.tone.tiltDb = vm.tone.tiltDB
-        doc.tone.outputMask = Int(vm.tone.outputMask)
+        var tone = PresetDocument.ToneBlock()
+        tone.enabled = vm.toneEnabled
+        tone.mode = vm.tone.mode.rawValue
+        tone.bassDb = vm.tone.bassDB
+        tone.trebleDb = vm.tone.trebleDB
+        tone.tiltDb = vm.tone.tiltDB
+        tone.outputMask = Int(vm.tone.outputMask)
+        doc.tone = tone
 
         doc.crossfeed.enabled = vm.crossfeedEnabled
         doc.crossfeed.preset = vm.crossfeed.preset
@@ -315,6 +317,8 @@ extension PresetDocument {
     /// feature it lacks is not reported as skipped.
     func filledForRestore(_ caps: PresetRestoreCapabilities) -> PresetDocument {
         var doc = self
+        // The apply ignores it where the device has no tone controls.
+        if doc.tone == nil { doc.tone = ToneBlock() }
         if doc.psybass == nil, caps.psybass { doc.psybass = PsybassBlock() }
         if doc.subharm == nil, caps.subharm { doc.subharm = SubharmBlock() }
         if doc.tube == nil, caps.tube { doc.tube = TubeBlock() }
@@ -537,6 +541,9 @@ enum PresetDocumentApply {
 
         // No links while the channels are written: the device would carry each
         // value on to the linked channels.  The document's links come last.
+        // A restored preset must not take links from the one before it.
+        let links = doc.linkTable(inputCount: vm.chOut1, outputCount: vm.numOutputChannels,
+                                  keeping: restoring ? nil : vm.channelLinks)
         steps.append(Step(blocking: false) { vm.setChannelLinks(ChannelLinkTable()) })
         steps.append(Step(blocking: true) { DSPViewModel.waitForLinkWrites() })
 
@@ -564,7 +571,7 @@ enum PresetDocumentApply {
         }
 
         steps.append(Step(blocking: false) {
-            vm.setChannelLinks(doc.linkTable(inputCount: vm.chOut1, outputCount: vm.numOutputChannels))
+            vm.setChannelLinks(links)
         })
         steps.append(Step(blocking: true) { DSPViewModel.waitForLinkWrites() })
 
@@ -743,19 +750,19 @@ enum PresetDocumentApply {
         }
         vm.setLoudness(doc.loudness.enabled)
 
-        if vm.firmwareSupportsTone {
-            let mode = ToneMode(rawValue: doc.tone.mode) ?? .standard
+        if let tone = doc.tone, vm.firmwareSupportsTone {
+            let mode = ToneMode(rawValue: tone.mode) ?? .standard
             if vm.firmwareSupportsToneModes {
                 vm.setToneMode(mode)
             } else if mode != .standard {
                 report.skip("Tone mode \(mode.name) (not supported by this firmware)")
             }
-            vm.setToneBass(doc.tone.bassDb)
-            vm.setToneTreble(doc.tone.trebleDb)
-            vm.setToneTilt(doc.tone.tiltDb)
-            vm.setToneMask(UInt16(truncatingIfNeeded: doc.tone.outputMask))
-            vm.setTone(doc.tone.enabled)
-        } else if doc.tone != PresetDocument.ToneBlock() {
+            vm.setToneBass(tone.bassDb)
+            vm.setToneTreble(tone.trebleDb)
+            vm.setToneTilt(tone.tiltDb)
+            vm.setToneMask(UInt16(truncatingIfNeeded: tone.outputMask))
+            vm.setTone(tone.enabled)
+        } else if let tone = doc.tone, tone != PresetDocument.ToneBlock() {
             report.skip("Tone controls (not supported by this firmware)")
         }
 

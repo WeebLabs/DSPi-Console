@@ -43,6 +43,45 @@ struct DeviceRuntimeMute {
     }
 }
 
+// MARK: - Input and volume
+
+/// The input and volumes in use.  Loading a preset may change them, and they
+/// are not part of its sound, so a flow that loads presets puts them back.
+struct DeviceListening {
+    private let input, userVolume, masterVolume: Data?
+
+    /// Blocking, like `putBack`; call off the main thread.
+    static func read(_ transport: any DeviceTransport) -> DeviceListening {
+        DeviceListening(input: transport.getData(VC.INPUT.SOURCE, length: 1),
+                        userVolume: transport.getData(VC.ROUTE.USER_VOLUME, length: 4),
+                        masterVolume: transport.getData(VC.ROUTE.MASTER_VOLUME, length: 4))
+    }
+
+    /// Returns when the device uses them again.  Says so when it does not.
+    func putBack(_ transport: any DeviceTransport) {
+        var done = true
+        for (command, was) in [(VC.ROUTE.USER_VOLUME, userVolume), (VC.ROUTE.MASTER_VOLUME, masterVolume)] {
+            guard let was, transport.getData(command, length: 4) != was else { continue }
+            done = transport.setAndWait(command, data: was) == .ok && done
+        }
+        // Sent even when it still reads the same: that cancels a switch the load queued.
+        if let input {
+            done = transport.setAndWait(VC.INPUT.SOURCE, data: input) == .ok && Self.waitForInput(transport, input) && done
+        }
+        if !done { DeviceRefusal.notice.show("The input or volume could not be put back", lines: 2) }
+    }
+
+    /// The device switches on its main loop, after a fade to silence.
+    private static func waitForInput(_ transport: any DeviceTransport, _ input: Data) -> Bool {
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if transport.getData(VC.INPUT.SOURCE, length: 1) == input { return true }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return false
+    }
+}
+
 // MARK: - Shared device helpers
 
 private enum DeviceSteps {
@@ -125,13 +164,14 @@ enum DeviceBackupCapture {
                 return
             }
             let generation = transport.generation
-            // Loading slots moves the input and the volume, which are not worth storing.
+            // Loading slots moves the input and the volume, which are put back at the end.
             let hold: DeviceSaveHold
             do { hold = try DeviceSaveHold(transport) } catch {
                 transport.releaseDeviceLock()
                 finish(.failure(.failed(Self.reason(error))))
                 return
             }
+            let listening = DeviceListening.read(transport)
             report("Reading device settings...", 0)
 
             // Device-wide state, re-read under the lock so it is current.
@@ -222,11 +262,11 @@ enum DeviceBackupCapture {
                 _ = DeviceSteps.renewLock(transport, reason: reason)
                 if vm.loadPreset(slot: active) == PRESET_OK {
                     _ = DeviceSteps.waitForActive(transport, slot: active, timeout: 5)
-                    Thread.sleep(forTimeInterval: 0.3)
-                    vm.fetchAllParams()
                 } else if failure == nil {
                     failure = "The original preset slot \(active + 1) could not be reloaded."
                 }
+                if transport.generation == generation { listening.putBack(transport) }
+                vm.fetchAllParams()
             }
             if transport.generation == generation { mute.release(transport) }
             _ = hold.save()
@@ -816,12 +856,15 @@ final class DeviceRestoreEngine {
         // Settle the other deferred writes the apply queued.
         Thread.sleep(forTimeInterval: 0.3)
         guard transport.generation == generation else { return }
+        // Named first: the save stores the name with the preset, which an early stop then keeps.
+        let oldName = DeviceSteps.onMain { vm.presetNames[slot] }
+        vm.setPresetName(slot: slot, name: name)
         let status = vm.savePresetUnlocked(slot: slot)
         guard status == PRESET_OK else {
+            if transport.generation == generation { vm.setPresetName(slot: slot, name: oldName) }
             report.skip("\(label) could not be saved (\(presetFailureText(status)))")
             return
         }
-        vm.setPresetName(slot: slot, name: name)
         report.presetRestored(label.replacingOccurrences(of: "Preset ", with: ""))
     }
 

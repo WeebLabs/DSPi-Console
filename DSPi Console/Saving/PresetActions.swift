@@ -118,7 +118,7 @@ enum PresetActions {
         if vm.isPresetOccupied(destination) {
             let alert = NSAlert()
             alert.messageText = "Replace \"\(vm.presetTitle(destination))\"?"
-            alert.informativeText = "Preset \(destination + 1) becomes a copy of \"\(vm.presetTitle(source))\" and keeps its name. This cannot be undone."
+            alert.informativeText = "Preset \(destination + 1) becomes a copy of \"\(vm.presetTitle(source))\" and keeps its name."
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Replace")
             alert.addButton(withTitle: "Cancel")
@@ -131,7 +131,14 @@ enum PresetActions {
                 }
                 let status = vm.copyPreset(from: source, to: destination)
                 guard status != PRESET_OK else { return }
-                DispatchQueue.main.async { warn("Copy Failed", "The preset could not be copied (\(presetFailureText(status))).") }
+                DispatchQueue.main.async {
+                    // A save makes its slot active, so the copy itself was made.
+                    if vm.activePresetSlot == destination {
+                        warn("Preset \(destination + 1) Is Now Active", "The copy was made, but \"\(vm.presetTitle(source))\" could not be loaded again (\(presetFailureText(status))).")
+                    } else {
+                        warn("Copy Failed", "The preset could not be copied (\(presetFailureText(status))).")
+                    }
+                }
             }
         }
         guard vm.hasUnsavedChanges || vm.hasAutomaticChanges else { return copyNow() }

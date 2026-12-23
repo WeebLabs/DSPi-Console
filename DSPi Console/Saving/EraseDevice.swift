@@ -32,6 +32,8 @@ enum EraseDevice {
 
     static func run(_ vm: DSPViewModel) {
         guard vm.isDeviceConnected else { return PresetActions.warn("Not Connected", "Connect a DSPi first.") }
+        // The dialog can stay open while another device takes this one's place.
+        let generation = vm.transport.generation
         let choice = Choice(hasRadio: vm.transport.implements(VC.RADIO.WL_SOURCES, set: true) == true)
         let stack = NSStackView(views: choice.boxes.map(\.0))
         stack.orientation = .vertical
@@ -55,9 +57,16 @@ enum EraseDevice {
 
         let data = choice.parts.payload
         DispatchQueue.global(qos: .userInitiated).async {
+            guard vm.transport.generation == generation else {
+                DispatchQueue.main.async {
+                    PresetActions.warn("Nothing Was Erased", "The device was disconnected or replaced while this dialog was open.")
+                }
+                return
+            }
             let status = vm.transport.setAndWait(VC.STORE.ERASE, data: data)
             DispatchQueue.main.async {
                 if status == .ok {
+                    SettingsHistory.shared.forget()
                     DeviceRefusal.notice.show("Erased. The device is restarting.", seconds: 6)
                 } else {
                     let reason = VendorRefusal(command: VC.STORE.ERASE, value: 0, status: status).reason

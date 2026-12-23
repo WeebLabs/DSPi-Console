@@ -373,6 +373,31 @@ final class ChannelLinksTests: XCTestCase {
         XCTAssertEqual(doc.linkTable(inputCount: 2, outputCount: 4).active.count, 1)
     }
 
+    /// A 1.1.6 file has neither tone nor output links.  An import leaves both
+    /// alone; a restored preset must not take them from the one before it.
+    func testAFileFromBeforeLinksAndToneLeavesThemAlone() throws {
+        for restoring in [false, true] {
+            let vm = DSPViewModel(transport: LinksFakeTransport())
+            vm.firmwareWireFormatVersion = WIRE_FORMAT_VERSION
+            let (first, outputs) = (vm.chOut1, link([vm.chOut1, vm.chOut1 + 1], [.gain, .mute]))
+            vm.setChannelLinks(ChannelLinkTable([link([0, 1], .inputs), outputs]))
+            vm.setTone(false)
+            vm.setToneBass(4)
+            let doc = try JSONDecoder().decode(PresetDocument.self,
+                                               from: Data(#"{"schemaVersion":1,"global":{"inputPairLinked":[false,false,false,false]}}"#.utf8))
+            XCTAssertNil(doc.tone)
+            let done = expectation(description: "applied")
+            PresetDocumentApply.apply(doc, to: vm, options: PresetApplyOptions(audioProcessing: true, volumeLevels: false,
+                                                                               hardwareIO: false, restoreMode: restoring),
+                                      holdingLock: true) { _ in done.fulfill() }
+            wait(for: [done], timeout: 20)
+            XCTAssertNil(vm.channelLinks.link(for: .eq, channel: 0), "the file says the inputs are not linked")
+            XCTAssertEqual(vm.channelLinks.link(for: .gain, channel: first)?.channels, restoring ? nil : outputs.channels)
+            XCTAssertEqual(vm.toneEnabled, restoring)
+            XCTAssertEqual(vm.tone.bassDB, restoring ? 0 : 4)
+        }
+    }
+
     // MARK: Control Surfaces channel list
 
     private let out = CsNounDesc(actions: 0x0FFF, targetKind: CS_TARGET_OUTPUT_CH, targetCount: 8)

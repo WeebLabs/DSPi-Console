@@ -35,8 +35,8 @@ struct PresetDocument: Codable {
     var meta = Meta()
     var global = GlobalBlock()
     var loudness = LoudnessBlock()
-    /// Additive: a document from before V40 reads as flat tone controls.
-    var tone = ToneBlock()
+    /// Absent when the source device had no tone controls (pre-V40).  Additive.
+    var tone: ToneBlock?
     var crossfeed = CrossfeedBlock()
     var leveller = LevellerBlock()
     /// Absent when the source device had no psychoacoustic bass (pre-V23).
@@ -66,7 +66,7 @@ struct PresetDocument: Codable {
         meta = c.value(.meta, Meta())
         global = c.value(.global, GlobalBlock())
         loudness = c.value(.loudness, LoudnessBlock())
-        tone = c.value(.tone, ToneBlock())
+        tone = c.value(.tone, nil)
         crossfeed = c.value(.crossfeed, CrossfeedBlock())
         leveller = c.value(.leveller, LevellerBlock())
         psybass = c.value(.psybass, nil)
@@ -219,9 +219,15 @@ struct PresetDocument: Codable {
     }
 
     /// The links this document describes, for a device with these channels.
-    func linkTable(inputCount: Int, outputCount: Int) -> ChannelLinkTable {
+    /// A file from before `links` knows only input pairs, so the output links of
+    /// `current` stay.  Without `current` there are none.
+    func linkTable(inputCount: Int, outputCount: Int, keeping current: ChannelLinkTable? = nil) -> ChannelLinkTable {
         var table = ChannelLinkTable()
         guard let blocks = global.links else {
+            if let current {
+                let inputs = csTargetMask(Array(0..<inputCount))
+                for i in current.active where current[i].channels & inputs == 0 { table[i] = current[i] }
+            }
             for (pair, linked) in global.inputPairLinked.enumerated() where linked && 2 * pair + 1 < inputCount {
                 guard let i = table.freeIndex else { break }
                 table[i] = table.starting(csTargetMask([2 * pair, 2 * pair + 1]), input: true)

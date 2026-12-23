@@ -1684,6 +1684,12 @@ class DSPViewModel: ObservableObject {
         return String(data: data[data.startIndex..<end], encoding: .ascii) ?? ""
     }
 
+    /// A stored preset or channel name: up to the first NUL.  These are UTF-8,
+    /// and one another program cut inside a character still reads as text.
+    static func decodeStoredName(_ data: Data) -> String {
+        String(decoding: data.prefix { $0 != 0 }, as: UTF8.self)
+    }
+
     /// User-facing title for an input-source value: the user's name when one is
     /// set, otherwise the built-in label.
     func inputSourceTitle(_ source: Int) -> String {

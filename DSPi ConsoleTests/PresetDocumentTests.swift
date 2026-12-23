@@ -31,12 +31,13 @@ final class PresetDocumentTests: XCTestCase {
         doc.global.inputPairLinked = [true, false, true, false]
         doc.loudness.enabled = true
         doc.loudness.outputMask = 0x00F0
-        doc.tone.enabled = false
-        doc.tone.mode = 1
-        doc.tone.bassDb = 3.5
-        doc.tone.trebleDb = -2
-        doc.tone.tiltDb = 1.5
-        doc.tone.outputMask = 0x0003
+        doc.tone = PresetDocument.ToneBlock()
+        doc.tone?.enabled = false
+        doc.tone?.mode = 1
+        doc.tone?.bassDb = 3.5
+        doc.tone?.trebleDb = -2
+        doc.tone?.tiltDb = 1.5
+        doc.tone?.outputMask = 0x0003
         doc.crossfeed.freqHz = 650
         doc.leveller.detectorMask = 0x03
         doc.psybass = PresetDocument.PsybassBlock()
@@ -200,8 +201,7 @@ final class PresetDocumentTests: XCTestCase {
         XCTAssertNil(doc.psybass)
         XCTAssertEqual(doc.global.inputSource, INPUT_SOURCE_USB)
         XCTAssertEqual(doc.loudness.outputMask, Int(LOUDNESS_DEFAULT_OUTPUT_MASK))
-        XCTAssertEqual(doc.tone, PresetDocument.ToneBlock(), "a document from before tone reads as flat")
-        XCTAssertTrue(doc.tone.enabled)
+        XCTAssertNil(doc.tone, "a document from before tone leaves it alone")
         XCTAssertEqual(doc.io.mckMultiplier, 128)
     }
 
@@ -357,6 +357,7 @@ final class PresetDocumentTests: XCTestCase {
         doc.channels = [PresetDocument.ChannelBlock()]
         doc.channels[0].limiter = PresetDocument.LimiterBlock()
         doc.matrix = [PresetDocument.CrosspointBlock()]
+        doc.tone = PresetDocument.ToneBlock()
         doc.psybass = PresetDocument.PsybassBlock()
         doc.upmix = PresetDocument.UpmixBlock()
         doc.subharm = PresetDocument.SubharmBlock()
