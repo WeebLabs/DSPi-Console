@@ -488,9 +488,10 @@ class USBDevice: ObservableObject {
             guard let notifyPort = IONotificationPortCreate(kIOMasterPortDefault) else { return }
             self.notificationPort = notifyPort
 
-            // 3. Add to RunLoop
+            // 3. Add to RunLoop.  Common modes, so a board that goes away while an
+            // alert is open is noticed (Erase Device relies on it).
             if let runLoopSource = IONotificationPortGetRunLoopSource(notifyPort)?.takeUnretainedValue() {
-                CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .defaultMode)
+                CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
             }
 
             // 4. Define Matching Dictionary
