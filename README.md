@@ -1944,8 +1944,8 @@ Each paired client has a role, which you can change at any time from the menu ne
 | Role | What the client can do |
 |---|---|
 | **Viewer** | Watch levels, meters and settings, but change nothing. |
-| **Control** | Change the sound live: EQ, volume, routing, delays and effects. A Control client cannot save presets to the device, change pins or wiring, edit control surfaces, reset its sound or erase it. A new Console client pairs as Control. |
-| **Admin** | Everything, including saving presets, pins and wiring, control surfaces, reset and erase, and managing the hub: renaming it, and changing or removing its paired clients. |
+| **Control** | Change the sound live: EQ, volume, routing, delays and effects. A Control client cannot save presets to the device, change pins or wiring, edit control surfaces or erase it. A new Console client pairs as Control. |
+| **Admin** | Everything, including saving presets, pins and wiring, control surfaces and erase, and managing the hub: renaming it, and changing or removing its paired clients. |
 
 To save presets or change wiring from another Mac, set that client's role to **Admin** on the hub.
 

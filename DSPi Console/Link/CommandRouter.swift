@@ -167,7 +167,7 @@ final class CommandRouter {
 
         // 1. Authorization: the role must permit this command.  Fails safe:
         // an unclassified command is config, admin-only.
-        guard policy.isAllowed(role: session.role, id: request.commandID, direction: direction) else {
+        guard session.role.permits(policy.classify(request)) else {
             return completion(reject(request, .denied))
         }
 

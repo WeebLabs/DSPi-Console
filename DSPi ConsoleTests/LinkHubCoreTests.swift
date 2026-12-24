@@ -103,6 +103,40 @@ final class LinkHubCoreTests: XCTestCase {
         XCTAssertTrue(dev.executedOrder.isEmpty, "a denied command never reaches the device")
     }
 
+    /// A bulk SET with the device flag rewires the board, so only an admin may send it.
+    func testBulkWriteWithTheDeviceFlagNeedsAdmin() {
+        func block(_ count: Int, byte12: UInt8, from start: Int = 0) -> Data {
+            var d = Data(repeating: 0xFF, count: count)
+            if (start..<start + count).contains(12) { d[12 - start] = byte12 }
+            return d
+        }
+        func status(_ command: VendorCommand, _ payload: Data, at offset: UInt16 = 0, as session: RouterSession) -> LinkStatus? {
+            let dev = FakeDevice()   // the router holds it weakly
+            let router = CommandRouter(handle: 0, device: dev, policy: makePolicy())
+            let e = expectation(description: "answered")
+            var got: LinkStatus?
+            router.submit(LinkCmdRequest(tag: 1, handle: 0, direction: .set, bRequest: command.number,
+                                         wValue: offset, wIndex: command.usbIndex, payload: payload),
+                          session: session) { got = $0.response.status; e.fulfill() }
+            wait(for: [e], timeout: 2)
+            XCTAssertEqual(dev.executedOrder.count, got == .ok ? 1 : 0)
+            return got
+        }
+        let all = VC.STORE.ALL_PARAMS, chunk = VC.STORE.ALL_PARAMS_CHUNK
+        XCTAssertEqual(status(all, block(5692, byte12: 1), as: control(2)), .denied)
+        XCTAssertEqual(status(all, block(5692, byte12: 0), as: control(2)), .ok)
+        XCTAssertEqual(status(all, block(5692, byte12: 0xFE), as: control(2)), .ok, "only bit 0 counts")
+        XCTAssertEqual(status(all, block(5692, byte12: 1), as: admin(1)), .ok)
+        XCTAssertEqual(status(all, block(5692, byte12: 0), as: viewer(3)), .denied)
+        XCTAssertEqual(status(chunk, block(256, byte12: 1), as: control(2)), .denied)
+        XCTAssertEqual(status(chunk, block(256, byte12: 0), as: control(2)), .ok)
+        XCTAssertEqual(status(chunk, block(12, byte12: 0), as: control(2)), .ok, "ends before the flag")
+        XCTAssertEqual(status(chunk, block(4, byte12: 1, from: 12), at: 12, as: control(2)), .denied, "a split header")
+        XCTAssertEqual(status(chunk, block(256, byte12: 0, from: 256), at: 256, as: control(2)), .ok, "past the header")
+        // A slice keeps its parent's indices.
+        XCTAssertEqual(status(all, (Data([9, 9]) + block(5692, byte12: 1)).dropFirst(2), as: control(2)), .denied)
+    }
+
     func testViewerAllowedReadCommand() {
         let dev = FakeDevice(); dev.responsePayload = Data([1,2,3,4])
         let router = CommandRouter(handle: 0, device: dev, policy: makePolicy())

@@ -129,6 +129,29 @@ struct LinkPolicy {
         role.permits(classify(id: id, direction: direction))
     }
 
+    /// The class of one actual request (spec 9.3).  A bulk SET whose header has
+    /// the device flag also applies the wiring, so that one needs config.
+    func classify(_ request: LinkCmdRequest) -> LinkCommandClass {
+        Self.carriesDeviceFlag(request)
+            ? .config
+            : classify(id: request.commandID, direction: request.direction == .set ? .set : .get)
+    }
+
+    /// Bit 0 of the bulk header's flags, at block byte 12.  A chunk starts at
+    /// block offset wValue, and small chunks can split the header.
+    private static func carriesDeviceFlag(_ request: LinkCmdRequest) -> Bool {
+        guard request.direction == .set else { return false }
+        let start: Int
+        switch request.commandID {
+        case VC.STORE.ALL_PARAMS.id: start = 0
+        case VC.STORE.ALL_PARAMS_CHUNK.id: start = Int(request.wValue)
+        default: return false
+        }
+        let offset = 12 - start
+        guard offset >= 0, offset < request.payload.count else { return false }
+        return request.payload[request.payload.startIndex + offset] & 1 != 0
+    }
+
     /// Every (id, direction) pair in the table this role may not use, for the
     /// `policy.denied_ids` array in the auth `ok` (spec 7.3), so clients can
     /// grey out controls without replicating the classification.  IDs absent
