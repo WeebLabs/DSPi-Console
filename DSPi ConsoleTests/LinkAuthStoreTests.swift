@@ -243,9 +243,8 @@ final class LinkAuthStoreTests: XCTestCase {
     func testAuthenticateUpdatesLastSeen() throws {
         let store = makeStore()
         let pairing = try pairSucceeding(store)
-        // lastSeen starts nil: pairing records `created`, a session records
-        // `last_seen` (spec 7.3 auth.list).
-        XCTAssertNil(pairing.client.lastSeen)
+        // Pairing opens a session too, so it counts as seen (spec 7.3 auth.list).
+        XCTAssertEqual(pairing.client.lastSeen, pairing.client.created)
 
         let seen = Date(timeIntervalSince1970: 1_800_000_000)
         _ = store.authenticate(token: pairing.token, from: "192.168.1.10", now: seen)

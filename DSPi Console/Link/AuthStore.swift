@@ -258,7 +258,7 @@ final class LinkAuthStore {
                                   name: clientName,
                                   role: requestedRole,
                                   created: now,
-                                  lastSeen: nil,
+                                  lastSeen: now,   // pairing signs it in
                                   tokenHash: Self.hashHex(raw))
         state.nextCID += 1
         state.clients.append(client)
