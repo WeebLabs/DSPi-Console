@@ -17,29 +17,48 @@ import Combine
 /// RAM only: it is not in a preset slot or the directory, a slot load leaves it
 /// alone (only the factory-defaults path clears it), and this app does not
 /// capture it into a document.  So it cannot leak into what is saved, and the
-/// prior value is put back at the end.
+/// prior value is put back at the end.  The user's automations are paused
+/// meanwhile: they would react to the mute and to every preset.
 struct DeviceRuntimeMute {
     /// The value before engaging, or nil when the device has no such control
     /// (or the reads failed), in which case nothing was changed.
-    let prior: UInt8?
+    var prior: UInt8?
+    /// Automations were on, and go on again.
+    var automationsPaused = false
 
     /// Blocking; call off the main thread.
     static func engage(_ transport: any DeviceTransport) -> DeviceRuntimeMute {
+        var mute = DeviceRuntimeMute(prior: nil)
+        mute.pauseAutomations(transport)
         guard transport.implements(VC.ROUTE.USER_MUTE, set: true) != false,
-              let d = transport.getData(VC.ROUTE.USER_MUTE, length: 1), let prior = d.first else {
-            return DeviceRuntimeMute(prior: nil)
-        }
-        guard transport.setAndWait(VC.ROUTE.USER_MUTE, data: Data([1])) == .ok else {
-            return DeviceRuntimeMute(prior: nil)
-        }
-        return DeviceRuntimeMute(prior: prior)
+              let d = transport.getData(VC.ROUTE.USER_MUTE, length: 1), let prior = d.first,
+              transport.setAndWait(VC.ROUTE.USER_MUTE, data: Data([1])) == .ok else { return mute }
+        mute.prior = prior
+        return mute
     }
 
     var isEngaged: Bool { prior != nil }
 
-    func release(_ transport: any DeviceTransport) {
-        guard let prior else { return }
-        _ = transport.setAndWait(VC.ROUTE.USER_MUTE, data: Data([prior != 0 ? 1 : 0]))
+    mutating func release(_ transport: any DeviceTransport) {
+        if let prior {
+            _ = transport.setAndWait(VC.ROUTE.USER_MUTE, data: Data([prior != 0 ? 1 : 0]))
+        }
+        resumeAutomations(transport)
+    }
+
+    /// Automations, when they are on, stop reacting.
+    mutating func pauseAutomations(_ transport: any DeviceTransport) {
+        guard transport.implements(VC.CS.AUTO_ARM, set: true) != false,
+              transport.getData(VC.CS.AUTO_ARM, length: 1)?.first == CS_AUTO_ARM_ON,
+              transport.setAndWait(VC.CS.AUTO_ARM, data: Data([CS_AUTO_ARM_OFF])) == .ok else { return }
+        automationsPaused = true
+    }
+
+    /// Automations react to what changes from now on.
+    mutating func resumeAutomations(_ transport: any DeviceTransport) {
+        guard automationsPaused else { return }
+        automationsPaused = false
+        _ = transport.setAndWait(VC.CS.AUTO_ARM, data: Data([CS_AUTO_ARM_ON]))
     }
 }
 
@@ -446,6 +465,8 @@ final class DeviceRestoreEngine {
     /// Keeps the device from storing a half-done restore.
     private var hold: DeviceSaveHold?
     private var automationsWereArmed = false
+    /// Whether automations are on is the backup's to say.
+    private var controlsReplaced = false
     /// The preset and input an early stop goes back to.
     private var before = (slot: 0, input: INPUT_SOURCE_USB)
     private var soundReplaced = false
@@ -499,6 +520,7 @@ final class DeviceRestoreEngine {
             before = DeviceSteps.onMain { (vm.activePresetSlot, vm.inputSource) }
             mute = DeviceRuntimeMute.engage(transport)
             report.muted = mute.isEngaged
+            automationsWereArmed = mute.automationsPaused
             runStep(steps, index: 0) { [self] in
                 work.async { [self] in
                     wrapUp()
@@ -585,9 +607,16 @@ final class DeviceRestoreEngine {
             DispatchQueue.main.async { self.progress("Saving...", 1) }
             if report.aborted != nil {
                 if hold?.discard() != true { report.skip("The earlier device settings could not all be put back") }
+                mute.pauseAutomations(transport)
                 if soundReplaced { reloadSound() } else { putInputBack() }
-            } else if hold?.save() != true {
-                report.skip("The device settings are active but could not be stored. Use Save Now in Settings to try again")
+            } else {
+                // Stored as they are to stay.
+                if controlsReplaced { mute.automationsPaused = false }
+                mute.resumeAutomations(transport)
+                if hold?.save() != true {
+                    report.skip("The device settings are active but could not be stored. Use Save Now in Settings to try again")
+                }
+                mute.pauseAutomations(transport)
             }
             // Its own wiring gave way to the device's, and no restored preset took its place.
             if report.aborted == nil, soundReplaced, backup.presets.isEmpty { reloadSound() }
@@ -598,6 +627,7 @@ final class DeviceRestoreEngine {
             DispatchQueue.main.async { self.progress("Reading the device back...", 1) }
             vm.fetchAll()
             mute.release(transport)
+            vm.fetchCsAutoStatus()
         }
         transport.releaseDeviceLock()
         guard sameDevice else { return }
@@ -634,8 +664,11 @@ final class DeviceRestoreEngine {
         if backup.controlSurfaces?.isReadable == true {
             // Nothing may start by itself while its steps and events are replaced.
             // A bound control moves the switch without a notification, so read it now.
-            automationsWereArmed = state.automations && vm.fetchCsAutoStatus()?.isArmed ?? state.armed
-            if automationsWereArmed { _ = vm.setCsAutoArm(CS_AUTO_ARM_OFF) }
+            controlsReplaced = true
+            if state.automations, vm.fetchCsAutoStatus()?.isArmed ?? state.armed {
+                automationsWereArmed = true
+                _ = vm.setCsAutoArm(CS_AUTO_ARM_OFF)
+            }
             for (slot, b) in state.cs.enumerated() where b.isConfigured {
                 _ = vm.setCsBinding(slot: slot, binding: CsBinding())
             }

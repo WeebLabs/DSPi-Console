@@ -4086,7 +4086,7 @@ extension DSPViewModel {
             // A device switch during the save must not let the load run
             // against the new device.
             guard status == PRESET_OK, transport.generation == generation else { return status == PRESET_OK ? 0xFF : status }
-            let mute = DeviceRuntimeMute.engage(transport)
+            var mute = DeviceRuntimeMute.engage(transport)
             let loaded = loadPreset(slot: sourceSlot)
             let active = loaded == PRESET_OK && waitForPresetActivation(slot: sourceSlot, timeout: 5)
             guard transport.generation == generation else { return 0xFF }

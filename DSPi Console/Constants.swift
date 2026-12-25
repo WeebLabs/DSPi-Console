@@ -1021,6 +1021,7 @@ let CS_AUTO_RELEASE_DEFAULT_SECONDS: Float = 2
 let CS_AUTO_HOLD_OFF_DEFAULT: UInt16 = 50
 /// CS.AUTO_ARM values.
 let CS_AUTO_ARM_OFF: UInt8   = 0
+let CS_AUTO_ARM_ON: UInt8    = 1
 let CS_AUTO_ARM_RESET: UInt8 = 2   // arm, and clear every breaker trip
 
 let CS_DISPLAY_CFG_LEN: UInt16      = 12   // the SET payload

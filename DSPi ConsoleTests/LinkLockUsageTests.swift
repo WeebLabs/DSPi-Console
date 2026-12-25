@@ -189,8 +189,12 @@ final class LinkLockUsageTests: XCTestCase {
         /// The state-changing commands in the order they arrived.
         private var log: [String] = []
         private let occupied: UInt8
+        /// Automations may start by themselves.
+        private var armed: UInt8
 
-        init(active: UInt8, occupied: UInt8 = 0) { self.active = active; self.occupied = occupied }
+        init(active: UInt8, occupied: UInt8 = 0, armed: Bool = false) {
+            self.active = active; self.occupied = occupied; self.armed = armed ? 1 : 0
+        }
 
         var writes: [String] { lock.lock(); defer { lock.unlock() }; return log }
         /// Active preset, input, volumes and mute in use.
@@ -229,6 +233,9 @@ final class LinkLockUsageTests: XCTestCase {
             case VC.ROUTE.USER_MUTE.id:
                 if set { muted = req.payload.first ?? 0; log.append(muted == 1 ? "mute" : "unmute") }
                 reply = Data([muted])
+            case VC.CS.AUTO_ARM.id:
+                if set { armed = req.payload.first == 0 ? 0 : 1; log.append(armed == 1 ? "arm" : "disarm") }
+                reply = Data([armed])
             default: break
             }
             return LinkCmdResponse(tag: req.tag, status: .ok, payload: set ? Data() : reply)
@@ -249,6 +256,17 @@ final class LinkLockUsageTests: XCTestCase {
         settle(0.1)
         XCTAssertEqual(rig.vm.activePresetSlot, 1)
         XCTAssertNil(holder(rig))
+    }
+
+    /// "When Mute goes on, switch the amplifier off" must not run because a
+    /// copy or a backup mutes the outputs.
+    func testAutomationsArePausedAroundTheMute() {
+        let rig = makeRig()
+        let device = PresetDevice(active: 1, armed: true)
+        _ = instrument(rig, code: VC.STORE.PRESET_SAVE, answer: device.answer)
+        XCTAssertEqual(offMain { rig.vm.copyPreset(from: 1, to: 4) }, PRESET_OK)
+        XCTAssertEqual(device.writes,
+                       ["save 4", "disarm", "mute", "load 1", "volume", "master", "input", "unmute", "arm"])
     }
 
     func testBackupPutsTheInputAndVolumesBackBeforeTheDeviceSaves() {
