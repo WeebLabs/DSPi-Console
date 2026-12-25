@@ -16,6 +16,9 @@ struct ControlsConfig: Equatable {
 }
 
 extension DSPViewModel {
+    /// The pages the firmware fills in when a display is attached and none is active.
+    private static let seededDisplayPages = 4
+
     /// The controls as the device holds them.  Main thread.
     var controlsConfig: ControlsConfig {
         ControlsConfig(bindings: csBindings, names: csNames, irCommands: csIrCommands,
@@ -61,6 +64,10 @@ extension DSPViewModel {
                 write("Control surface slot \(slot + 1)") { setCsBinding(slot: slot, binding: b) }
             }
         }
+        // A display attached to a device without any pages gets the firmware's own
+        // first pages and settings, which `live` does not show.
+        let seeded = !live.displayPages.contains(where: \.isActive)
+            && target.bindings.enumerated().contains { slot, b in Int(b.type) == CS_TYPE_DISPLAY && differs(b, held, slot) }
         writeBindings(containers: true)
         restoreCsAutomations(macros: target.macros, triggers: target.triggers,
                              over: live.macros, live.triggers, isCurrent: isCurrent, check: check, skip: skip)
@@ -71,10 +78,11 @@ extension DSPViewModel {
         for (sub, cmd) in target.irCommands.enumerated() where differs(cmd, live.irCommands, sub) {
             write("IR remote command \(sub + 1)") { setCsIrCommand(sub: sub, command: cmd) }
         }
-        if let cfg = target.displayConfig, cfg != live.displayConfig {
+        if let cfg = target.displayConfig, seeded || cfg != live.displayConfig {
             write("Display settings") { setCsDisplayCfg(cfg) }
         }
-        for (i, page) in target.displayPages.enumerated() where differs(page, live.displayPages, i) {
+        for (i, page) in target.displayPages.enumerated()
+        where (seeded && i < Self.seededDisplayPages) || differs(page, live.displayPages, i) {
             write("Display page \(i + 1)") { setCsDisplayPage(i, page: page) }
         }
         guard isCurrent() else { return }
