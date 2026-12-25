@@ -300,6 +300,19 @@ final class ChannelLinksTests: XCTestCase {
         XCTAssertFalse(vm.holdLinkedChange(offset: UInt16(BULK_MASTER_VOLUME_OFFSET), size: 4, payload: bytes(0)))
     }
 
+    /// Moving output 1 moves output 2, and setting output 2 right after makes that step old.
+    func testOurLaterWriteOutlastsAPartnersOlderStep() {
+        let (vm, _) = makeVM()
+        let gain = UInt16(BULK_OUTPUTS_OFFSET + 12 + 4)
+        vm.setOutputGain(output: 1, db: -5)
+        XCTAssertTrue(vm.holdLinkedChange(offset: gain, size: 4, payload: bytes(-6.5)))
+        vm.dropHeldLinkChanges(offset: gain + 12, size: 4)
+        XCTAssertEqual(vm.heldLinkChanges.count, 1, "another output's write leaves it alone")
+        vm.dropHeldLinkChanges(offset: gain, size: 4)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(vm.outputGainDB[1], -5)
+    }
+
     /// A slider held still is still a drag, however long ago it last sent a value.
     func testHoldingASliderStillKeepsTheDrag() {
         let (vm, _) = makeVM()

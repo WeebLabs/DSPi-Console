@@ -412,6 +412,14 @@ extension DSPViewModel {
         return true
     }
 
+    /// The device took our own write of these bytes after the partner changes held so
+    /// far.  They are older, so showing them later would undo what the user just set.
+    func dropHeldLinkChanges(offset: UInt16, size: UInt16) {
+        guard !heldLinkChanges.isEmpty else { return }
+        let start = Int(offset), end = start + Int(size)
+        heldLinkChanges = heldLinkChanges.filter { $0.key < start || $0.key + Int($0.value.size) > end }
+    }
+
     private func scheduleHeldLinkChanges() {
         guard !linkFlushScheduled else { return }
         linkFlushScheduled = true

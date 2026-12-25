@@ -2539,7 +2539,11 @@ class DSPViewModel: ObservableObject {
         // must apply like a knob turn or the OS volume slider (PARAM_SRC_UAC1).
         // Origin 0 is unattributed and never ours.
         AppState.shared.interruptMonitor.onParamChanged = { [weak self] offset, size, source, origin, payload in
-            guard let self = self, !self.transport.isOwnWrite(origin: origin) else { return }
+            guard let self = self else { return }
+            guard !self.transport.isOwnWrite(origin: origin) else {
+                self.dropHeldLinkChanges(offset: offset, size: size)
+                return
+            }
             if source == PARAM_SRC_AUTOMATION { self.noteAutomaticChange(offset: Int(offset)) }
             if source == PARAM_SRC_INTERNAL, self.holdLinkedChange(offset: offset, size: size, payload: payload) { return }
             self.applyNotifiedParamChange(offset: offset, size: size, payload: payload)
