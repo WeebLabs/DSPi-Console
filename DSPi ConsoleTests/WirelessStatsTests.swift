@@ -41,6 +41,17 @@ final class WirelessStatsTests: XCTestCase {
         XCTAssertNil(BluetoothStreamStats.fromData(audio: Data(b.prefix(100)), aac: nil))
     }
 
+    func testBluetoothAptxIsNotShownAsSbc() throws {
+        var b = [UInt8](repeating: 0, count: 256)
+        b[0] = 0x28
+        for (codec, name) in [(UInt8(2), "aptX HD"), (3, "aptX")] {
+            var a = [UInt8](repeating: 0, count: 48)
+            a[1] = codec
+            let s = try XCTUnwrap(BluetoothStreamStats.fromData(audio: Data(b), aac: Data(a)))
+            XCTAssertEqual(s.codecString, name)
+        }
+    }
+
     func testAirPlayDecodesSessionStreamAndWifi() throws {
         var st = [UInt8](repeating: 0, count: 156)
         st[1] = 4; st[4] = 192; st[5] = 168; st[6] = 1; st[7] = 20

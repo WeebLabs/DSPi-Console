@@ -17,7 +17,7 @@ struct BluetoothStreamStats: Equatable {
     var connected = false
     var streaming = false
     var codec = "-"
-    /// AAC payload rate of the last second, or nil for SBC.
+    /// AAC payload rate of the last second, or nil for another codec.
     var aacKbps: Double? = nil
     var sbcBitpool: Int? = nil
     /// The phone's link signal; nil when the radio has no reading.
@@ -58,6 +58,8 @@ struct BluetoothStreamStats: Equatable {
         if a.count >= 12, a[1] == 1 {
             s.codec = "AAC"
             s.aacKbps = Double(le32(a, 8)) / 1000
+        } else if a.count >= 12, a[1] == 2 || a[1] == 3 {
+            s.codec = a[1] == 2 ? "aptX HD" : "aptX"
         } else if s.streaming || b[18] != 0 {
             // SBC frame header byte 2 is the bitpool of the newest frame.
             s.codec = "SBC"
