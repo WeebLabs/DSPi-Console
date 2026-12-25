@@ -87,6 +87,20 @@ enum PinIOOp: Equatable {
     case adatInPin(UInt8)
     case adatInClockMode(UInt8)
     case adatInEnable(Bool)
+
+    /// The function whose own pins never stand in the way of this op.
+    var pinOwner: (function: PinFunction, index: Int)? {
+        switch self {
+        case .slotType(let i, _), .outputPin(let i, _), .outputPinR(let i, _): return (.output, i)
+        case .bckPin(let role, _): return (.i2sClock, role)
+        case .mckEnable, .mckPin: return (.mck, 0)
+        case .spdifPin(let i, _): return (.spdifRx, i)
+        case .i2sRxPin(let i, _): return (.i2sRx, i)
+        case .adatPin, .adatEnable: return (.adatTx, 0)
+        case .adatInPin, .adatInEnable: return (.adatRx, 0)
+        default: return nil
+        }
+    }
 }
 
 /// What the routine needs from a device.  Statuses are `PIN_CONFIG_*` bytes,

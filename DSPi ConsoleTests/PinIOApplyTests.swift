@@ -249,6 +249,19 @@ private final class FakePinDevice: PinIODevice {
 
 final class PinIOApplyTests: XCTestCase {
 
+    /// A refusal names who holds the pins, never the function being changed itself.
+    func testARefusedOpKnowsItsOwnPins() {
+        XCTAssertEqual(PinIOOp.slotType(1, OUTPUT_TYPE_PWM).pinOwner?.function, .output)
+        XCTAssertEqual(PinIOOp.slotType(1, OUTPUT_TYPE_PWM).pinOwner?.index, 1)
+        XCTAssertEqual(PinIOOp.bckPin(role: 1, 26).pinOwner?.index, 1)
+        XCTAssertEqual(PinIOOp.adatInEnable(true).pinOwner?.function, .adatRx)
+        XCTAssertNil(PinIOOp.outputsEnable(true).pinOwner)
+        // A slot's data pin and its PWM pair are one owner.
+        let pair = PinClaim(gpio: 6, functionID: PinFunction.pwmOut.rawValue, index: 1, active: true, role: 0, csType: 0)
+        XCTAssertTrue(pair.isOwned(by: .output, index: 1))
+        XCTAssertFalse(pair.isOwned(by: .output, index: 0))
+    }
+
     /// A quiet RP2350: four S/PDIF slots on 6-9 with the default right pins, clocks idle.
     private func base() -> PinIOConfig {
         PinIOConfig(slotTypes: [0, 0, 0, 0], outputPins: [6, 7, 8, 9], outputPinsR: [7, 6, 9, 8],

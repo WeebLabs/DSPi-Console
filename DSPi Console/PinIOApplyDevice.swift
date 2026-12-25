@@ -86,7 +86,8 @@ final class ViewModelPinIODevice: PinIODevice {
     }
 
     func conflictText(_ op: PinIOOp, pins: [UInt8]) -> String? {
-        vm.describePinConflict(pins: pins)
+        let mover = op.pinOwner
+        return vm.describePinConflict(for: mover?.function, index: mover?.index ?? 0, pins: pins)
     }
 }
 
