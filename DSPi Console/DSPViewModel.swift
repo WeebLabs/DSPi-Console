@@ -2540,7 +2540,10 @@ class DSPViewModel: ObservableObject {
         // Origin 0 is unattributed and never ours.
         AppState.shared.interruptMonitor.onParamChanged = { [weak self] offset, size, source, origin, payload in
             guard let self = self else { return }
-            guard !self.transport.isOwnWrite(origin: origin) else {
+            // Channel names are taken whoever set them: after our own switch of
+            // source or output type the firmware renames the channels that had
+            // a default name, and attributes that to us.
+            guard !self.transport.isOwnWrite(origin: origin) || self.isChannelName(offset: offset) else {
                 self.dropHeldLinkChanges(offset: offset, size: size)
                 return
             }

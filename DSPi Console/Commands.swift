@@ -4283,6 +4283,12 @@ extension DSPViewModel {
         }
     }
 
+    /// Whether a bulk offset falls in the stored channel names.
+    func isChannelName(offset: UInt16) -> Bool {
+        let off = Int(offset)
+        return off >= BULK_CHANNEL_NAMES_OFFSET && off < BULK_CHANNEL_NAMES_OFFSET + WIRE_MAX_CHANNELS * 32
+    }
+
     // MARK: - Notification → State Mirroring
 
     /// Apply a v2 PARAM_CHANGED notification (already filtered to non-HOST
