@@ -1146,6 +1146,20 @@ extension WirelessSettingsSnapshotTests {
         XCTAssertEqual(radio.ctrlBits, 0x02)
     }
 
+    /// The Bluetooth link starts from this record, so a new token has to update it.
+    func testANewTokenForBluetoothOnlyUpdatesTheBluetoothRecord() {
+        joinedRadio()
+        radio.ctrlBits = 0x02
+        radio.deviceToken = true   // another Mac's
+        let m = model()
+        let posted = expectation(forNotification: .bleDeviceRecordsChanged, object: nil)
+        m.regenerateToken(); finish(m)
+        wait(for: [posted], timeout: 1)
+        XCTAssertEqual(radio.ctrlBits, 0x02, "Wi-Fi control stays off")
+        XCTAssertEqual(m.snapshot?.tokenState, .setOnThisMac)
+        XCTAssertEqual(bleRecords.record(forSerial: serial)?.controlOn, true)
+    }
+
     func testBluetoothControlNeedsUSB() {
         let m = model(usb: false)
         m.enableBluetoothControl()

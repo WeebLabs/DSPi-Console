@@ -477,7 +477,9 @@ final class WiFiAdoption: ObservableObject {
             let ctrl = try readCtrlConfig()
             if ctrl.bleStored, ctrl.bits & RadioReplies.udpBit == 0 {
                 try provisionTokenOnly(serial: try readSnapshot().serial)
-                return .ready(try readSnapshot())
+                let snap = try readSnapshot()
+                noteBluetooth(snap)   // the Bluetooth link may have been waiting for a token
+                return .ready(snap)
             }
             return try provision(port: ctrl.storedPort, allowReplace: true)
         }

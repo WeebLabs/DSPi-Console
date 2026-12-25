@@ -281,8 +281,8 @@ final class PinIOApply {
         case .adatEnable: return cur.adatPin.map { [$0] } ?? []
         case .adatInEnable: return cur.adatInPin.map { [$0] } ?? []
         case .slotType, .clockMode, .clockPinMode: return clock
-        case .i2sChannels(let n):
-            return cur.i2sRxPins.map { Array($0.prefix(n / 2)) } ?? []
+        case .i2sChannels(let n):   // the pairs already running hold their own pins
+            return cur.i2sRxPins.map { Array($0.prefix(n / 2).dropFirst((cur.i2sChannels ?? 2) / 2)) } ?? []
         default: return []
         }
     }

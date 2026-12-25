@@ -772,7 +772,8 @@ struct WirelessSettingsView: View {
         } control: {
             Button(state == .notSet ? "Set Up" : "Regenerate") {
                 lastAction = .control
-                if state == .notSet { adoption.enableControl() } else { confirmingRegenerate = true }
+                // Nothing to replace yet, so no question; Wi-Fi control stays as it is.
+                if state == .notSet { adoption.regenerateToken() } else { confirmingRegenerate = true }
             }
             .disabled(locked || snap == nil)
         }

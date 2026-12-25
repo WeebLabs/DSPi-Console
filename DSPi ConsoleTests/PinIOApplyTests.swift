@@ -244,7 +244,8 @@ private final class FakePinDevice: PinIODevice {
         return s
     }
 
-    func conflictText(_ op: PinIOOp, pins: [UInt8]) -> String? { "held" }
+    private(set) var conflictPins: [UInt8] = []
+    func conflictText(_ op: PinIOOp, pins: [UInt8]) -> String? { conflictPins = pins; return "held" }
 }
 
 final class PinIOApplyTests: XCTestCase {
@@ -567,6 +568,20 @@ final class PinIOApplyTests: XCTestCase {
         let r = apply(dev, tgt)
         XCTAssertEqual(dev.c.spdifCount, 1)
         XCTAssertTrue(r.problems.contains { $0.hasPrefix("S/PDIF input count rejected") })
+    }
+
+    /// A refused I2S channel raise asks about the new pairs only, not the ones already running.
+    func testI2SChannelRaiseReportsOnlyTheNewPairs() {
+        var cur = base()
+        cur.i2sEnabled = true
+        cur.i2sRxPins = [1, 7, 3, 4]               // pair 2 on Output 2's pin
+        let dev = FakePinDevice(cur)
+        var tgt = cur
+        tgt.i2sChannels = 4
+        let r = apply(dev, tgt)
+        XCTAssertEqual(dev.c.i2sChannels, 2)
+        XCTAssertTrue(r.problems.contains { $0.hasPrefix("I2S input channels rejected") }, "\(r.problems)")
+        XCTAssertEqual(dev.conflictPins, [7])
     }
 
     /// While the block is off its count and pins are plain stores; the switch

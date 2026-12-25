@@ -244,7 +244,8 @@ final class WiFiAdoptionTests: XCTestCase {
     }
 
     private func makeModel(usb: Bool = true) -> WiFiAdoption {
-        let m = WiFiAdoption(transport: fake, isLocalUSB: { usb }, tokens: tokens, records: records, timing: fast)
+        let m = WiFiAdoption(transport: fake, isLocalUSB: { usb }, tokens: tokens, records: records,
+                             bleRecords: BLEDeviceRecords(defaults: defaults), timing: fast)
         m.$state.sink { [weak self] in self?.states.append($0) }.store(in: &bag)
         return m
     }
