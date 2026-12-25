@@ -601,7 +601,7 @@ extension DSPViewModel {
         guard let d = transport.getData(VC.OUTPUT.DAC_MUTE_CONFIG, length: 16),
               let cfg = DacHwMuteConfig.fromData(d) else { return }
         DispatchQueue.main.async {
-            self.dacHwMuteConfig = cfg
+            self.dacHwMuteConfig = self.dacHwMuteConfig.updated(from: cfg)
             self.dacHwMuteSupported = true
         }
     }
@@ -3896,7 +3896,7 @@ extension DSPViewModel {
             self.userVolumeDB = bulkUserVolume
             self.lgSoundSyncEnabled = bulkLgEnabled
             self.lgSoundSyncSupported = true
-            self.dacHwMuteConfig = bulkDacHwMute
+            self.dacHwMuteConfig = self.dacHwMuteConfig.updated(from: bulkDacHwMute)
             self.dacHwMuteSupported = true
 
             // ADAT bulk output is RP2350-only (the engine is compiled out on

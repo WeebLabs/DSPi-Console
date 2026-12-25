@@ -46,6 +46,22 @@ struct DacHwMuteConfig: Equatable {
     var holdMs: UInt16 = 0
     var releaseMs: UInt16 = 0
 
+    /// What the firmware starts with (dac_mute_defaults).
+    static let factory = DacHwMuteConfig(enabled: false, activeLow: true, pin: 11, holdMs: 5, releaseMs: 0)
+
+    /// This config brought up to date with one the device reported.  A mute
+    /// that is off reads back as all zeros, whatever pin and timings the
+    /// device stores for it, so what is known of them stays: otherwise
+    /// switching it on again would claim GPIO 0.
+    func updated(from reported: DacHwMuteConfig) -> DacHwMuteConfig {
+        guard reported == DacHwMuteConfig(enabled: false, activeLow: false, pin: 0, holdMs: 0, releaseMs: 0) else {
+            return reported
+        }
+        var kept = self
+        kept.enabled = false
+        return kept
+    }
+
     /// Serialize to the 16-byte wire layout.  Reserved bytes are zero-filled.
     func toData() -> Data {
         var d = Data(count: 16)
@@ -1750,7 +1766,7 @@ class DSPViewModel: ObservableObject {
     // attribute, persisted in the firmware's directory sector (not per
     // preset).  `dacHwMuteSupported` flips true when the firmware responds
     // to OUTPUT.DAC_MUTE_CONFIG (V10+ wire format).
-    @Published var dacHwMuteConfig: DacHwMuteConfig = DacHwMuteConfig()
+    @Published var dacHwMuteConfig: DacHwMuteConfig = .factory
     @Published var dacHwMuteSupported: Bool = false
 
     // Output latency - the ring fill target, chosen from the device's own option
@@ -2781,6 +2797,9 @@ class DSPViewModel: ObservableObject {
                         // and stream badge until its own reads land.
                         self?.bitstreamStatus = SpdifBitstreamStatus()
                         self?.decodeConfigSupported = false
+                        // Kept over a readback while the mute is off, so it
+                        // must not carry over to another board.
+                        self?.dacHwMuteConfig = .factory
                     }
                 }
                 // Pin answers describe one connection; the next starts empty.
