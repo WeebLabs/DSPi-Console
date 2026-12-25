@@ -525,6 +525,20 @@ final class BLELinkTests: XCTestCase {
         ])
     }
 
+    // MARK: Token
+
+    func testANewTokenReplacesTheBluetoothPathEvenWhileItIsLive() {
+        let (ble, _, made) = knownBLE()
+        XCTAssertTrue(spin { ble.path(forSerial: Self.serial) != nil })
+        let old = ble.path(forSerial: Self.serial) as? FakeWiFiPath
+        old?.livenessSubject.send(.online)
+        let before = made.all.count
+        NotificationCenter.default.post(name: .wifiTokenChanged, object: Self.serial)
+        XCTAssertEqual(made.all.count, before + 1)
+        XCTAssertFalse(ble.path(forSerial: Self.serial) === old)
+        XCTAssertEqual(old?.stops, 1)
+    }
+
     // MARK: Order
 
     func testLinkOrderIsWiFiThenBluetooth() {

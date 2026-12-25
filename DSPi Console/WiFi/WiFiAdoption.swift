@@ -633,7 +633,8 @@ final class WiFiAdoption: ObservableObject {
         return .ready(after)
     }
 
-    /// A fresh token, keychain first, without touching the enable bits.
+    /// A fresh token, without touching the enable bits.  Keychain first: a token
+    /// on the device that no keychain holds locks everyone out.
     private func provisionTokenOnly(serial: String) throws {
         let saved = tokens.saveState(forSerial: serial)
         let token = tokens.makeToken()
@@ -643,6 +644,10 @@ final class WiFiAdoption: ObservableObject {
         } catch {
             tokens.restore(saved)
             throw error
+        }
+        // The device has accepted it, so the links must follow even if the wait fails.
+        defer {
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .wifiTokenChanged, object: serial) }
         }
         try waitForWrite()
     }
@@ -665,19 +670,7 @@ final class WiFiAdoption: ObservableObject {
         if snap.tokenState == .setByAnotherMac && !allowReplace {
             return .needsTokenReplaceConfirmation
         }
-        let saved = tokens.saveState(forSerial: snap.serial)
-        // Keychain first: a token on the device that no keychain holds locks everyone out.
-        let token = tokens.makeToken()
-        guard tokens.store(token, forSerial: snap.serial) else {
-            throw WiFiAdoptionError.keychainUnavailable
-        }
-        do {
-            try writeRetryingBusy(VC.RADIO.CTRL_TOKEN, data: token)
-        } catch {
-            tokens.restore(saved)
-            throw error
-        }
-        try waitForWrite()
+        try provisionTokenOnly(serial: snap.serial)
         // Bluetooth and open mode bits are kept: a new token does not change who may connect.
         let before = try readCtrlConfig()
         try writeRetryingBusy(VC.RADIO.CTRL_CONFIG,
@@ -872,4 +865,6 @@ final class WiFiAdoption: ObservableObject {
 extension Notification.Name {
     /// BLEDeviceRecords changed: a unit's BLE control was read or switched.
     static let bleDeviceRecordsChanged = Notification.Name("DSPiBLEDeviceRecordsChanged")
+    /// A device took a new control token; `object` is its serial.  Posted on main.
+    static let wifiTokenChanged = Notification.Name("DSPiWiFiTokenChanged")
 }

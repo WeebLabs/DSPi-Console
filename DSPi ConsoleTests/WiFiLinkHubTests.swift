@@ -480,6 +480,35 @@ final class WiFiLinkHubTests: XCTestCase {
         XCTAssertFalse(rig.links.reachable.contains { $0.serial == Self.otherSerial })
     }
 
+    func testANewTokenReplacesThePathEvenWhileItIsLive() {
+        var stored = [Self.serial: Self.token, Self.otherSerial: Self.token]
+        let suite = "wifi-link-hub-\(UUID().uuidString)"
+        suites.append(suite)
+        let records = WiFiDeviceRecords(defaults: UserDefaults(suiteName: suite)!)
+        for serial in [Self.serial, Self.otherSerial] {
+            records.save(WiFiDeviceRecord(serial: serial, mac: "02:00:00:00:00:01", port: WiFiTuning.defaultPort,
+                                          lastHost: "127.0.0.1", adoptedAt: Date()))
+        }
+        var used: [String: Data] = [:]
+        let links = WiFiLinkCoordinator(records: records, hasToken: { stored[$0] != nil }, token: { stored[$0] },
+                                        makePath: { serial, _, _, token in
+                                            used[serial] = token
+                                            return FakeWiFiPath(serial: serial)
+                                        })
+        links.recordsChanged()
+        let old = links.path(forSerial: Self.serial) as? FakeWiFiPath
+        let other = links.path(forSerial: Self.otherSerial)
+        old?.livenessSubject.send(.online)
+
+        let fresh = Data(repeating: 0x5A, count: WiFiWire.tokenLength)
+        stored[Self.serial] = fresh
+        NotificationCenter.default.post(name: .wifiTokenChanged, object: Self.serial)
+        XCTAssertEqual(used[Self.serial], fresh)
+        XCTAssertFalse(links.path(forSerial: Self.serial) === old)
+        XCTAssertEqual(old?.stops, 1)
+        XCTAssertTrue(links.path(forSerial: Self.otherSerial) === other, "another device's path is left alone")
+    }
+
     func testForgettingAnAttachedDeviceDropsIt() {
         let rig = makeRig(attachUSB: false)
         pickOverWiFi(rig)

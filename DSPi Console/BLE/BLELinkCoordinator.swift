@@ -50,6 +50,7 @@ final class BLELinkCoordinator {
     private let radioSubject = CurrentValueSubject<BLERadioState, Never>(.unknown)
     private let reachableSubject = CurrentValueSubject<[WiFiReachableDevice], Never>([])
     private let removedSubject = PassthroughSubject<String, Never>()
+    private var tokenWatch: AnyCancellable?
     private let sightedSubject = PassthroughSubject<Set<String>, Never>()
 
     init(records: BLEDeviceRecords, hasToken: @escaping (String) -> Bool, token: @escaping (String) -> Data?,
@@ -62,6 +63,9 @@ final class BLELinkCoordinator {
         self.makePath = makePath
         self.identifier = identifier
         self.now = now
+        tokenWatch = NotificationCenter.default.publisher(for: .wifiTokenChanged)
+            .compactMap { $0.object as? String }
+            .sink { [weak self] in self?.tokenChanged(serial: $0) }
     }
 
     /// Production wiring: real CoreBluetooth, the Wi-Fi token store and this install's identity.
@@ -129,6 +133,13 @@ final class BLELinkCoordinator {
 
     /// Re-read the records and tokens, after an adoption, a forget or a USB read.
     func recordsChanged() { reconcile() }
+
+    /// A path keeps the token it was made with, so it is replaced, live or not:
+    /// the device drops its controller when the token changes.
+    private func tokenChanged(serial: String) {
+        drop(serial)
+        reconcile()
+    }
 
     // MARK: Scanning
 

@@ -551,6 +551,23 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([1, 0, 0x50, 0xC3]))
     }
 
+    /// The Wi-Fi and Bluetooth links hold the old token until they are told.
+    func testEveryAcceptedTokenIsAnnounced() {
+        var announced: [String] = []
+        NotificationCenter.default.publisher(for: .wifiTokenChanged)
+            .sink { announced.append($0.object as? String ?? "?") }.store(in: &bag)
+        let m = makeModel()
+        m.enableControl(); finish(m)
+        m.regenerateToken(); finish(m)
+        XCTAssertEqual(announced, [serial, serial])
+        fake.ctrlBits = RadioReplies.bleBit
+        m.regenerateToken(); finish(m)
+        XCTAssertEqual(announced.count, 3, "with only Bluetooth control on too")
+        fake.setScript[VC.RADIO.CTRL_TOKEN.id] = [.vcState]
+        m.regenerateToken(); finish(m)
+        XCTAssertEqual(announced.count, 3, "a refused token changes nothing")
+    }
+
     func testANewTokenWithOnlyBluetoothControlLeavesWiFiControlOff() {
         fake.ctrlBits = RadioReplies.bleBit
         let m = makeModel()

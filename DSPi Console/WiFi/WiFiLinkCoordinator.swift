@@ -62,6 +62,7 @@ final class WiFiLinkCoordinator {
 
     private let reachableSubject = CurrentValueSubject<[WiFiReachableDevice], Never>([])
     private let removedSubject = PassthroughSubject<String, Never>()
+    private var tokenWatch: AnyCancellable?
     private let answeredSubject = PassthroughSubject<Set<String>, Never>()
 
     init(records: WiFiDeviceRecords, hasToken: @escaping (String) -> Bool,
@@ -72,6 +73,9 @@ final class WiFiLinkCoordinator {
         self.token = token
         self.clientID = clientID
         self.makePath = makePath
+        tokenWatch = NotificationCenter.default.publisher(for: .wifiTokenChanged)
+            .compactMap { $0.object as? String }
+            .sink { [weak self] in self?.tokenChanged(serial: $0) }
     }
 
     /// Production wiring: tokens from the keychain, real UDP links with this install's identity.
@@ -132,6 +136,13 @@ final class WiFiLinkCoordinator {
 
     /// Re-read the adoption records and tokens, after an adoption or a forget.
     func recordsChanged() { reconcile() }
+
+    /// A path keeps the token it was made with, so it is replaced, live or not:
+    /// the device drops its controller when the token changes.
+    private func tokenChanged(serial: String) {
+        drop(serial)
+        reconcile()
+    }
 
     // MARK: - Private
 
