@@ -338,6 +338,29 @@ struct WirelessSettingsTab: View {
                              onAdoptionChanged: { AppState.shared.wifiAdoptionChanged() })
             .onChange(of: vm.selectedDevice) { _, _ in reload() }
             .onAppear { reload() }
+            .task(id: isConnecting) { await followConnecting() }
+    }
+
+    /// The device is on its way onto its network, or waits for an address there.
+    private var isConnecting: Bool {
+        guard let s = adoption.snapshot, s.wifiEnabled, s.ssid != nil else { return false }
+        switch s.wifiState {
+        case .joining, .waitRadio: return true
+        case .joined: return s.ipAddress == nil
+        default: return false
+        }
+    }
+
+    /// The device does not announce how that goes on, so it is read again for a while.
+    private func followConnecting() async {
+        guard isConnecting else { return }
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            // Only over an earlier reading: a question or an action's result stays.
+            guard case .ready = adoption.state else { continue }
+            adoption.refresh()
+        }
     }
 
     private var readOnlyReason: String? {
