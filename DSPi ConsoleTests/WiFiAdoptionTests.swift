@@ -550,6 +550,17 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_CONFIG).last?.data, Data([1, 0, 0x50, 0xC3]))
     }
 
+    func testANewTokenWithOnlyBluetoothControlLeavesWiFiControlOff() {
+        fake.ctrlBits = RadioReplies.bleBit
+        let m = makeModel()
+        m.regenerateToken(); finish(m)
+        guard case .ready = m.state else { return XCTFail("\(m.state)") }
+        XCTAssertEqual(fake.ctrlBits, RadioReplies.bleBit)
+        XCTAssertTrue(fake.sets(of: VC.RADIO.CTRL_CONFIG).isEmpty)
+        XCTAssertNotNil(tokens.token(forSerial: serial))
+        XCTAssertEqual(fake.sets(of: VC.RADIO.CTRL_TOKEN).last?.data, tokens.token(forSerial: serial))
+    }
+
     func testRefreshUpdatesTheRecordedMAC() {
         records.save(WiFiDeviceRecord(serial: serial, mac: "02:00:00:00:00:02", port: WiFiTuning.defaultPort,
                                       lastHost: nil, adoptedAt: Date()))

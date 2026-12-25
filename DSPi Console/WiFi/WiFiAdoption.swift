@@ -470,10 +470,15 @@ final class WiFiAdoption: ObservableObject {
         state = .failed(.tokenUnknownHere)
     }
 
-    /// A new token on the stored port; any other holder loses access.
+    /// A new token on the stored port; any other holder loses access.  With only
+    /// Bluetooth control on, Wi-Fi control stays off.
     func regenerateToken() {
         run(.enablingControl) { [self] in
             let ctrl = try readCtrlConfig()
+            if ctrl.bleStored, ctrl.bits & RadioReplies.udpBit == 0 {
+                try provisionTokenOnly(serial: try readSnapshot().serial)
+                return .ready(try readSnapshot())
+            }
             return try provision(port: ctrl.storedPort, allowReplace: true)
         }
     }
