@@ -74,6 +74,19 @@ struct CrossfeedView: View {
 
     private var isCustom: Bool { crossfeed.preset == 3 }
 
+    /// What the device uses: the preset's own values, or the custom ones, which
+    /// it keeps while a preset is chosen.
+    private var shownFreq: Float { isCustom ? crossfeed.freq : crossfeedPresets[min(max(crossfeed.preset, 0), 2)].freq }
+    private var shownFeed: Float { isCustom ? crossfeed.feed : crossfeedPresets[min(max(crossfeed.preset, 0), 2)].feed }
+
+    /// Editing one value of a preset makes it Custom, starting from what is shown.
+    private func startCustom() {
+        guard !isCustom else { return }
+        vm.setCrossfeedFreq(shownFreq)
+        vm.setCrossfeedFeed(shownFeed)
+        vm.setCrossfeedPreset(3)
+    }
+
     /// Number of stereo output pairs (output slots): 2 on RP2040, 4 on RP2350.
     /// Pair p covers outputs 2p / 2p+1.
     private var pairCount: Int { vm.numOutputSlots }
@@ -173,7 +186,7 @@ struct CrossfeedView: View {
                 // graph alone rather than the whole window.
                 LiveGraphHost(flexibleHeight: true) {
                     CrossfeedGraphPane(
-                        base: .init(freq: crossfeed.freq, feed: crossfeed.feed),
+                        base: .init(freq: shownFreq, feed: shownFeed),
                         isEnabled: vm.crossfeedEnabled, live: graphLive)
                     .padding(8)
                 }
@@ -238,7 +251,7 @@ struct CrossfeedView: View {
             ParameterRow(
                 title: "Cutoff Frequency",
                 unit: "Hz",
-                value: crossfeed.freq,
+                value: shownFreq,
                 range: 500...2000,
                 scrollStep: 0.1,
                 maxDecimals: 1,
@@ -250,8 +263,8 @@ struct CrossfeedView: View {
                     graphLive.set(.freq, c)
                 },
                 set: { val in
+                    startCustom()
                     vm.setCrossfeedFreq(min(max(val, 500), 2000))
-                    if !isCustom { vm.setCrossfeedPreset(3) }
                 }
             )
 
@@ -261,7 +274,7 @@ struct CrossfeedView: View {
             ParameterRow(
                 title: "Feed Level",
                 unit: "dB",
-                value: crossfeed.feed,
+                value: shownFeed,
                 range: 0...15,
                 scrollStep: 0.1,
                 maxDecimals: 1,
@@ -273,8 +286,8 @@ struct CrossfeedView: View {
                     graphLive.set(.feed, c)
                 },
                 set: { val in
+                    startCustom()
                     vm.setCrossfeedFeed(min(max(val, 0), 15))
-                    if !isCustom { vm.setCrossfeedPreset(3) }
                 }
             )
         }

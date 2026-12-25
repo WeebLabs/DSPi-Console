@@ -787,22 +787,13 @@ extension DSPViewModel {
         transport.send(VC.FX.CROSSFEED_ENABLE, data: data)
     }
 
-    private static let presetValues: [(freq: Float, feed: Float)] = [
-        (700, 4.5),   // Default
-        (700, 6.0),   // Chu Moy
-        (650, 9.5),   // Jan Meier
-    ]
-
+    /// A preset has its own cutoff and level on the device, which keeps the
+    /// custom ones (`crossfeed.freq`, `crossfeed.feed`) for when Custom is chosen.
     func setCrossfeedPreset(_ preset: Int) {
         self.crossfeed.preset = preset
         var val = UInt8(preset)
         let data = Data(bytes: &val, count: 1)
         transport.send(VC.FX.CROSSFEED_PRESET, data: data)
-        // Apply known preset values locally so the graph updates immediately
-        if preset < DSPViewModel.presetValues.count {
-            self.crossfeed.freq = DSPViewModel.presetValues[preset].freq
-            self.crossfeed.feed = DSPViewModel.presetValues[preset].feed
-        }
     }
 
     func setCrossfeedFreq(_ freq: Float) {
