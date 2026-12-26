@@ -412,11 +412,17 @@ final class WiFiAdoption: ObservableObject {
             // Read at once: the reply reuses the control buffer the passphrase
             // went through, and its join count tells the new join from the old.
             let baseline = try readWiFiStatus()
-            try waitForWrite()
-            post(.joining(.connecting))
-            try waitForJoin(after: baseline)
-            post(.joining(.waitingForAddress))
-            try waitForAddress()
+            do {
+                try waitForWrite()
+                post(.joining(.connecting))
+                try waitForJoin(after: baseline)
+                post(.joining(.waitingForAddress))
+                try waitForAddress()
+            } catch {
+                // The device has stored the network all the same.
+                if let snap = try? readSnapshot() { publish(snap) }
+                throw error
+            }
             publish(try readSnapshot())
             return .joined
         }

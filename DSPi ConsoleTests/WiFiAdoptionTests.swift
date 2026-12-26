@@ -405,6 +405,16 @@ final class WiFiAdoptionTests: XCTestCase {
         XCTAssertEqual(m.state, .failed(.networkNotFound))
     }
 
+    func testFailedJoinShowsTheStoredNetwork() {
+        fake.outcome = .retries(reason: 1)
+        let m = makeModel()
+        m.refresh(); finish(m)
+        XCTAssertNotEqual(m.snapshot?.ssid, "ExampleNet")
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.networkNotFound))
+        XCTAssertEqual(m.snapshot?.ssid, "ExampleNet")
+    }
+
     func testOtherJoinFailure() {
         fake.outcome = .fails(reason: 8)
         let m = makeModel()
