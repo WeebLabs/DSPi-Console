@@ -1,5 +1,43 @@
 [
   {
+    "version": "1.1.7",
+    "headline": "AirPlay, tone controls, linked channels and automations",
+    "items": [
+      "Back up your presets before you install the firmware, with File > Back Up Device. On an RP2350 board, the update can erase one stored preset.",
+      "On a Pico 2 W board, play to the DSPi over Wi-Fi with AirPlay or VBAN. Switch them on under Settings > Inputs > Wi-Fi Inputs.",
+      "Auto Switch changes to AirPlay or VBAN when it starts playing.",
+      "Bluetooth audio on a Pico 2 W board now supports AAC, aptX and aptX HD.",
+      "Console can control a Pico W or Pico 2 W board over Bluetooth. Turn on Enable Bluetooth Control under Settings > Wireless.",
+      "New Tone Controls under Tools (Shift-Command-E) have Bass, Treble and Tilt. They cut and never boost, so they cannot cause clipping.",
+      "Tone Controls also have Quad 33 and Quad 34 modes.",
+      "Link channels to share EQ, crossover, gain, mute and delay. The link control is above the graph on each channel page.",
+      "Hold Option while you drag a slider to move one linked channel alone.",
+      "Macros are now automations. Triggers can start them by themselves, and conditions decide whether they run.",
+      "Device settings now save themselves. The foot of the Settings window shows what is saved, with Save Now and Undo.",
+      "Preset Options choose what a preset brings back besides its sound: input, volumes and wiring.",
+      "Undo Save and Undo Clear put back what the last save or clear replaced.",
+      "Back Up Device saves every preset and the device settings to one file. Restore Device from Backup puts them back.",
+      "Erase Device resets presets, device settings or wireless settings.",
+      "Commit Parameters is now Save Preset, and Factory Reset is now Reset Sound.",
+      "Choose how many outputs run under Settings > Outputs. On RP2350 boards, one switch turns all main outputs off.",
+      "Controls, remote buttons and display pages now choose their channels directly. Existing groups are converted.",
+      "Displays can show Wi-Fi status and details of the wireless stream. Display pages can have their own label.",
+      "Output limiters, decoding settings and LG Sound Sync now belong to the device. Loading a preset no longer changes them.",
+      "Loudness can compensate the bass only. It also follows the ISO 226 curves more closely, so it sounds different at low volume.",
+      "Output delay now stops at 42 ms on RP2350 and 21 ms on RP2040, the most the board can hold.",
+      "With no board attached, Console connects by itself to a Wi-Fi board that it knows.",
+      "Unplugging USB now disconnects the board. If it still has power, Console connects again over Wi-Fi or Bluetooth.",
+      "Joining a Wi-Fi network again no longer times out, and \"network not found\" no longer appears too early.",
+      "A Wi-Fi network without a password can be joined after one with a password.",
+      "Console stays connected over Wi-Fi after you replace the access token.",
+      "Clicking in and out of a number field no longer changes the setting.",
+      "Preset and channel names with accents no longer go blank after you reconnect.",
+      "Default channel names update when you change the source or an output type.",
+      "Crossfeed keeps your custom cutoff and level when you try a preset.",
+      "The external mute keeps its pin and timings when it is switched off."
+    ]
+  },
+  {
     "version": "1.1.7-beta3",
     "headline": "Wi-Fi control, Bluetooth audio and PWM outputs",
     "items": [

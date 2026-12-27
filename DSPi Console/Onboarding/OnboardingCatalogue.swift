@@ -280,7 +280,7 @@ enum OnboardingCatalogue {
         jit("tone", "Tone Controls",
             "Bass, treble and one tilt across the whole range, for adjusting the balance by ear. Turning a control up cuts everything else instead of boosting, so the sound gets quieter and can never clip. Raise the volume afterwards if you want the loudness back.",
             { $0.firmwareSupportsTone },
-            introducedIn: FirmwareVersion(1, 1, 7, 4)),
+            introducedIn: FirmwareVersion(1, 1, 7)),
         jit("leveller", "Volume Leveller",
             "Evens out material that swings between quiet and loud - late-night listening, mixed playlists, films with whispered dialogue and loud effects. It watches the level and applies gentle gain, rather than squashing the peaks."),
         jit("psybass", "Psychoacoustic Bass",
