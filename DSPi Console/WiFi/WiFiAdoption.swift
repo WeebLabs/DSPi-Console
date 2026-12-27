@@ -145,6 +145,9 @@ enum RadioReplies {
     static let bleBit: UInt8 = BLEControl.ctrlConfigBit
     static let openBit: UInt8 = 0x04
 
+    /// RADIO.WIFI_ENABLE payload.
+    static func wifiEnablePayload(_ on: Bool) -> Data { Data([on ? 1 : 0]) }
+
     static let statusLength: UInt16 = 32
     static let serialLength: UInt16 = 16
     static let wifiStatusLength: UInt16 = 40
@@ -173,9 +176,13 @@ enum RadioReplies {
     }
 
     static func ssid(_ d: Data) -> String? {
+        ssidBytes(d).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func ssidBytes(_ d: Data) -> [UInt8]? {
         let b = [UInt8](d)
         guard let n = b.first, n > 0, b.count >= 1 + Int(min(n, 32)) else { return nil }
-        return String(decoding: b[1..<(1 + Int(min(n, 32)))], as: UTF8.self)
+        return Array(b[1..<(1 + Int(min(n, 32)))])
     }
 
     /// The address in use (NET_STATUS flag 2), dotted.
@@ -389,8 +396,29 @@ final class WiFiAdoption: ObservableObject {
         }
     }
 
+    /// Read again while the device is still connecting.  After an action's
+    /// result only the snapshot changes, except that a failed join the device
+    /// has since completed becomes `.joined`.
+    func followConnecting() {
+        guard Thread.isMainThread, !isWorking else { return }
+        if case .ready = state { refresh(); return }
+        queue.async { [self] in
+            guard let snap = try? readSnapshot() else { return }
+            DispatchQueue.main.async {
+                guard !self.isWorking else { return }
+                self.snapshot = snap
+                guard case .failed(let error) = self.state, snap.wifiState == .joined, snap.ipAddress != nil else { return }
+                switch error {
+                case .networkNotFound, .wrongPassphrase, .noAddress, .joinFailed: self.state = .joined
+                default: break
+                }
+            }
+        }
+    }
+
     /// The passphrase goes to the device and is dropped; Console never keeps it.
-    /// An empty one is only valid with `.auto` (open network) or `.open`.
+    /// An empty one is only valid with `.open` or `.auto`: the stored network
+    /// keeps its key, any other is joined as open.
     func join(ssid: String, passphrase: String, security: WiFiSecurity = .auto) {
         let ssidBytes = Array(ssid.utf8)
         var key = security == .open ? [] : Array(passphrase.utf8)
@@ -399,6 +427,13 @@ final class WiFiAdoption: ObservableObject {
             defer { Self.wipe(&key) }
             if let validation { throw validation }
             try ensureRadio()
+            // The device keeps its stored key when none is sent, and `.auto` would
+            // then try the old network's key on the new one.
+            var security = security
+            if key.isEmpty, security == .auto,
+               RadioReplies.ssidBytes(try read(VC.RADIO.WIFI_SSID, RadioReplies.ssidLength)) != ssidBytes {
+                security = .open
+            }
             try write(VC.RADIO.WIFI_SSID, data: Data(ssidBytes))
             if !key.isEmpty {
                 try write(VC.RADIO.WIFI_PASSPHRASE, value: 0, data: Data(key.prefix(32)))
@@ -696,13 +731,21 @@ final class WiFiAdoption: ObservableObject {
     }
 
     private func waitForJoin(after baseline: RadioReplies.WiFiStatus) throws {
+        var firstAttempt = baseline.attempts
+        if try commitChangedNothing(since: baseline) {
+            if baseline.state == .joined { return }
+            try restartJoin()
+            firstAttempt = 0
+        }
         let deadline = Date().addingTimeInterval(timing.joinTimeout)
         while true {
             let w = try readWiFiStatus()
+            // A new join counts its attempts from zero.
+            if w.attempts < firstAttempt { firstAttempt = 0 }
             if w.state == .joined && w.joins != baseline.joins { return }
             if w.state == .failed { throw Self.failure(for: w.reason) }
             if w.reason == .notFound,
-               w.attempts &- baseline.attempts >= UInt16(clamping: timing.notFoundAttempts) {
+               w.attempts - firstAttempt >= UInt16(clamping: timing.notFoundAttempts) {
                 throw WiFiAdoptionError.networkNotFound
             }
             if Date() >= deadline {
@@ -714,6 +757,29 @@ final class WiFiAdoption: ObservableObject {
             }
             Thread.sleep(forTimeInterval: timing.joinPoll)
         }
+    }
+
+    /// The firmware starts a new join only when the stored settings changed, so the
+    /// same network and key leave JOINED or FAILED as it was.  Read a few times:
+    /// the write shows as finished just before a new join starts.
+    private func commitChangedNothing(since baseline: RadioReplies.WiFiStatus) throws -> Bool {
+        guard baseline.state == .joined || baseline.state == .failed else { return false }
+        for i in 0..<3 {
+            if i > 0 { Thread.sleep(forTimeInterval: timing.joinPoll) }
+            let w = try readWiFiStatus()
+            guard w.state == baseline.state, w.joins == baseline.joins, w.attempts == baseline.attempts else { return false }
+        }
+        return true
+    }
+
+    /// Wi-Fi off and on again, which makes the firmware leave FAILED and try the stored network.
+    private func restartJoin() throws {
+        try writeRetryingBusy(VC.RADIO.WIFI_ENABLE, data: RadioReplies.wifiEnablePayload(false))
+        // Both writes queued at once would merge into no change.  Whatever the wait says, Wi-Fi goes back on.
+        let off = Result { try waitForWrite() }
+        try writeRetryingBusy(VC.RADIO.WIFI_ENABLE, data: RadioReplies.wifiEnablePayload(true))
+        try off.get()
+        try waitForWrite()
     }
 
     private func waitForAddress() throws {

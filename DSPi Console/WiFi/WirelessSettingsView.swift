@@ -357,9 +357,7 @@ struct WirelessSettingsTab: View {
         for _ in 0..<15 {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
-            // Only over an earlier reading: a question or an action's result stays.
-            guard case .ready = adoption.state else { continue }
-            adoption.refresh()
+            adoption.followConnecting()
         }
     }
 

@@ -47,12 +47,18 @@ private final class FakeRadioDevice: DeviceTransport {
     var unplugAfterSets: Int?
     private var unplugged = false
 
-    private var staged: [UInt8] = []
-    private var ssid: [UInt8] = []
+    /// The stored network.  A stage starts from it, so a key that is not sent is kept.
+    private struct Network: Equatable { var ssid: [UInt8] = [], key: [UInt8] = [], security: UInt8 = 0 }
+    private var staged: Network?
+    private var network = Network()
+    private var ssid: [UInt8] { network.ssid }
     private var state: UInt8 = 0, reason: UInt8 = 0
     private var joins: UInt16 = 0, attempts: UInt16 = 0
-    private var committed = false
-    private var joinPollsLeft = 0
+    /// The firmware starts a new join, counting from zero, only when a write changed the settings.
+    private var restartOnLanding = false
+    /// Status reads one join attempt lasts.
+    var attemptReads = 1
+    private var attemptReadsLeft = 0
     private var pendingReads = 0
     private var netPolls = 0
     private var _sets: [SetRecord] = []
@@ -61,6 +67,10 @@ private final class FakeRadioDevice: DeviceTransport {
     var sets: [SetRecord] { lock.lock(); defer { lock.unlock() }; return _sets }
     var reads: Int { lock.lock(); defer { lock.unlock() }; return _reads }
     func sets(of command: VendorCommand) -> [SetRecord] { sets.filter { $0.command == command.id } }
+
+    var attemptCount: UInt16 { lock.lock(); defer { lock.unlock() }; return attempts }
+    var joinCount: UInt16 { lock.lock(); defer { lock.unlock() }; return joins }
+    var storedKey: Data { lock.lock(); defer { lock.unlock() }; return Data(network.key) }
 
     // MARK: DeviceTransport
 
@@ -155,26 +165,41 @@ private final class FakeRadioDevice: DeviceTransport {
             setScript[id] = script
             if status != .ok { lock.unlock(); completion(status); return }
         }
-        let status = apply(id, data)
+        let status = apply(id, value, data)
         if let n = unplugAfterSets { unplugAfterSets = n - 1 }
         lock.unlock()
         completion(status)
     }
 
     @discardableResult
-    private func apply(_ id: UInt16, _ data: Data) -> LinkStatus {
+    private func apply(_ id: UInt16, _ value: UInt16, _ data: Data) -> LinkStatus {
         let b = [UInt8](data)
         switch id {
-        case VC.RADIO.WIFI_SSID.id: staged = b
+        case VC.RADIO.WIFI_SSID.id:
+            if staged == nil { staged = network }
+            staged?.ssid = b
+        case VC.RADIO.WIFI_PASSPHRASE.id:
+            var stage = staged ?? network
+            stage.key = value == 0 ? b : stage.key + b
+            staged = stage
         case VC.RADIO.WIFI_COMMIT.id:
-            ssid = staged; committed = true; joinPollsLeft = 1; pendingReads = 2; netPolls = 0
+            guard var new = staged else { return .vcState }
+            staged = nil
+            if b[0] == 1 { new.key = [] }
+            new.security = b[0] == 0 ? (new.key.isEmpty ? 1 : 2) : b[0]
+            if new != network { restartOnLanding = true; netPolls = 0 }
+            network = new; pendingReads = 2
+        case VC.RADIO.WIFI_ENABLE.id:
+            let on = b[0] != 0
+            if on != wifiEnable { restartOnLanding = true }
+            wifiEnable = on; pendingReads = 2
         case VC.RADIO.WIFI_FORGET.id:
             // As wireless_wifi_forget: 0 network, 1 every radio setting, 2 pairings only.
             switch b.first {
             case 0:
-                ssid = []; committed = false; state = 0; reason = 0; pendingReads = 2
+                network = Network(); state = 0; reason = 0; pendingReads = 2
             case 1:
-                ssid = []; committed = false; state = 0; reason = 0
+                network = Network(); state = 0; reason = 0
                 wifiEnable = true
                 deviceToken = nil; ctrlBits = 0; storedPort = 0
                 btConfig = 0; bonds = 0; pendingReads = 2
@@ -193,15 +218,23 @@ private final class FakeRadioDevice: DeviceTransport {
     }
 
     private func stepJoin() {
-        guard committed else { return }
-        if joinPollsLeft > 0 { joinPollsLeft -= 1; state = 2; reason = 0; attempts &+= 1; return }
-        switch outcome {
-        case .joins:
-            if state != 3 { state = 3; reason = 0; joins &+= 1 }
-        case .fails(let r):
-            state = 5; reason = r
-        case .retries(let r):
-            state = 4; reason = r; attempts &+= 1
+        if restartOnLanding {
+            restartOnLanding = false
+            state = wifiEnable && !ssid.isEmpty ? 1 : 0; reason = 0; attempts = 0
+            return
+        }
+        switch state {
+        case 1, 4:   // a retry keeps the last reason
+            state = 2; attempts &+= 1; attemptReadsLeft = attemptReads
+        case 2:
+            attemptReadsLeft -= 1
+            guard attemptReadsLeft <= 0 else { return }
+            switch outcome {
+            case .joins: state = 3; reason = 0; joins &+= 1
+            case .fails(let r): state = 5; reason = r
+            case .retries(let r): state = 4; reason = r
+            }
+        default: break
         }
     }
 
@@ -413,6 +446,116 @@ final class WiFiAdoptionTests: XCTestCase {
         m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
         XCTAssertEqual(m.state, .failed(.networkNotFound))
         XCTAssertEqual(m.snapshot?.ssid, "ExampleNet")
+    }
+
+    /// Two misses then a join: the count left by an earlier failure must not end the new one early.
+    func testNotFoundCountsTheNewJoinsAttempts() {
+        fake.outcome = .retries(reason: 1)
+        let m = makeModel()
+        m.join(ssid: "WrongNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.networkNotFound))
+        for _ in 0..<6 { m.refresh(); finish(m) }   // the device keeps trying meanwhile
+        XCTAssertGreaterThan(fake.attemptCount, 3)
+
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.networkNotFound))
+        XCTAssertGreaterThanOrEqual(fake.attemptCount, 3)
+    }
+
+    func testJoiningTheConnectedNetworkAgainSucceeds() {
+        let m = makeModel()
+        let pass = newPassphrase()
+        m.join(ssid: "ExampleNet", passphrase: pass); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        m.join(ssid: "ExampleNet", passphrase: pass); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertEqual(fake.joinCount, 1, "The device had no reason to join again")
+        XCTAssertTrue(fake.sets(of: VC.RADIO.WIFI_ENABLE).isEmpty)
+    }
+
+    func testSameNetworkAfterAFailureIsTriedAgain() {
+        fake.outcome = .fails(reason: 2)
+        let m = makeModel()
+        let pass = newPassphrase()
+        m.join(ssid: "ExampleNet", passphrase: pass); finish(m)
+        XCTAssertEqual(m.state, .failed(.wrongPassphrase))
+        fake.outcome = .joins(addressAfterPolls: 1)
+        m.join(ssid: "ExampleNet", passphrase: pass); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_ENABLE).map(\.data), [Data([0]), Data([1])])
+        XCTAssertEqual(m.snapshot?.wifiEnabled, true)
+    }
+
+    func testANewNetworkNeedsNoWiFiRestart() {
+        fake.outcome = .fails(reason: 2)
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        fake.outcome = .joins(addressAfterPolls: 1)
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertTrue(fake.sets(of: VC.RADIO.WIFI_ENABLE).isEmpty)
+    }
+
+    /// The failure is seen as the next attempt starts, so the row reads "Connecting" until it is read again.
+    func testFollowingAFailedJoinKeepsTheErrorAndUpdatesTheRow() {
+        fake.outcome = .retries(reason: 1)
+        fake.attemptReads = 4
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.networkNotFound))
+        XCTAssertEqual(m.snapshot?.wifiState, .joining)
+        follow(m) { m.snapshot?.wifiState == .retryWait }
+        XCTAssertEqual(m.snapshot?.wifiState, .retryWait)
+        XCTAssertEqual(m.state, .failed(.networkNotFound))
+    }
+
+    func testFollowingAFailedJoinThatThenConnects() {
+        fake.outcome = .retries(reason: 1)
+        fake.attemptReads = 4
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertEqual(m.state, .failed(.networkNotFound))
+        fake.outcome = .joins(addressAfterPolls: 1)
+        follow(m) { m.state == .joined }
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertEqual(m.snapshot?.ipAddress, "192.0.2.10")
+    }
+
+    func testFollowingLeavesAQuestionOpen() {
+        fake.deviceToken = Data(repeating: 1, count: 8)
+        let m = makeModel()
+        m.enableControl(); finish(m)
+        XCTAssertEqual(m.state, .needsTokenReplaceConfirmation)
+        let reads = fake.reads
+        follow(m) { self.fake.reads > reads }
+        XCTAssertEqual(m.state, .needsTokenReplaceConfirmation)
+    }
+
+    private func follow(_ m: WiFiAdoption, until done: () -> Bool) {
+        for _ in 0..<20 where !done() {
+            m.followConnecting()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+    }
+
+    func testBlankPasswordOnAnotherNetworkJoinsItAsOpen() {
+        let m = makeModel()
+        m.join(ssid: "ExampleNet", passphrase: newPassphrase()); finish(m)
+        XCTAssertFalse(fake.storedKey.isEmpty)
+        m.join(ssid: "OpenNet", passphrase: ""); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_COMMIT).last?.data, Data([1]))
+        XCTAssertTrue(fake.storedKey.isEmpty, "The old network's key was kept for the new one")
+    }
+
+    func testBlankPasswordOnTheStoredNetworkKeepsItsKey() {
+        let m = makeModel()
+        let pass = newPassphrase()
+        m.join(ssid: "ExampleNet", passphrase: pass); finish(m)
+        m.join(ssid: "ExampleNet", passphrase: ""); finish(m)
+        XCTAssertEqual(m.state, .joined)
+        XCTAssertEqual(fake.sets(of: VC.RADIO.WIFI_COMMIT).last?.data, Data([0]))
+        XCTAssertEqual(fake.storedKey, Data(pass.utf8))
     }
 
     func testOtherJoinFailure() {
