@@ -25,12 +25,16 @@ add_library(dspi_rc STATIC
     src/poles.cpp
     src/optimizer.cpp
     src/parallel.cpp
+    src/polezero.cpp
     src/capi.cpp
 )
 
 target_include_directories(dspi_rc PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
+
+find_package(Threads REQUIRED)
+target_link_libraries(dspi_rc PUBLIC Threads::Threads)
 
 if(MSVC)
     target_compile_options(dspi_rc PRIVATE /W4 /permissive-)
@@ -54,6 +58,7 @@ add_executable(dspi_rc_tests
     tests/test_poles.cpp
     tests/test_optimizer.cpp
     tests/test_parallel.cpp
+    tests/test_polezero.cpp
 )
 target_link_libraries(dspi_rc_tests PRIVATE dspi_rc)
 target_include_directories(dspi_rc_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -79,6 +84,14 @@ if(MSVC)
     target_compile_options(dspi_rc_cli PRIVATE /W4)
 else()
     target_compile_options(dspi_rc_cli PRIVATE -Wall -Wextra)
+endif()
+
+# Pole-zero designer against the shipping fit, on the corpus, simulated rooms and
+# measured impulse responses.
+add_executable(dspi_rc_lab tools/polezero_lab.cpp)
+target_link_libraries(dspi_rc_lab PRIVATE dspi_rc)
+if(NOT MSVC)
+    target_compile_options(dspi_rc_lab PRIVATE -Wall -Wextra)
 endif()
 
 add_test(NAME dspi_rc_corpus COMMAND dspi_rc_cli corpus)
