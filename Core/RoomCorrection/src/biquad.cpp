@@ -375,10 +375,17 @@ void magnitudeDbInto(const std::vector<RealizedSection>& sections,
     const std::size_t n = cache.size();
     out.assign(n, 0.0);
 
+    // Squared magnitude first, in a loop the compiler can vectorize, then the
+    // logarithm.  Same operations in the same order as doing both together, so
+    // the same bits.  A vanishing denominator is marked negative and skipped.
+    static thread_local std::vector<double> scratch;
+    scratch.resize(n);
+    double* const squared = scratch.data();
+
     for (const RealizedSection& s : sections) {
         switch (s.kind) {
             case RealizedSection::Kind::Bypass:
-                break;
+                continue;
 
             case RealizedSection::Kind::Biquad:
                 for (std::size_t i = 0; i < n; ++i) {
@@ -388,9 +395,8 @@ void magnitudeDbInto(const std::vector<RealizedSection>& sections,
                     const double dr = 1.0 + s.a1 * cache.cosW[i] + s.a2 * cache.cos2W[i];
                     const double di = -(s.a1 * cache.sinW[i] + s.a2 * cache.sin2W[i]);
                     const double den = dr * dr + di * di;
-                    if (den < 1e-60) continue;
                     const double magnitudeSquared = (nr * nr + ni * ni) / den;
-                    out[i] += 10.0 * std::log10(std::max(magnitudeSquared, 1e-60));
+                    squared[i] = den < 1e-60 ? -1.0 : magnitudeSquared;
                 }
                 break;
 
@@ -403,12 +409,11 @@ void magnitudeDbInto(const std::vector<RealizedSection>& sections,
                     const double nr = s.m2 * s.g * s.g;
                     const double ni = s.m1 * s.g * t;
                     const double den = dr * dr + di * di;
-                    if (den < 1e-60) continue;
                     const double qr = (nr * dr + ni * di) / den;
                     const double qi = (ni * dr - nr * di) / den;
                     const double hr = s.m0 + qr;
                     const double magnitudeSquared = hr * hr + qi * qi;
-                    out[i] += 10.0 * std::log10(std::max(magnitudeSquared, 1e-60));
+                    squared[i] = den < 1e-60 ? -1.0 : magnitudeSquared;
                 }
                 break;
 
@@ -420,14 +425,16 @@ void magnitudeDbInto(const std::vector<RealizedSection>& sections,
                     const double nr = s.m1 * s.g;
                     const double ni = s.m2 * t;
                     const double den = dr * dr + di * di;
-                    if (den < 1e-60) continue;
                     const double qr = (nr * dr + ni * di) / den;
                     const double qi = (ni * dr - nr * di) / den;
                     const double hr = s.m0 + qr;
                     const double magnitudeSquared = hr * hr + qi * qi;
-                    out[i] += 10.0 * std::log10(std::max(magnitudeSquared, 1e-60));
+                    squared[i] = den < 1e-60 ? -1.0 : magnitudeSquared;
                 }
                 break;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (squared[i] >= 0.0) out[i] += 10.0 * std::log10(std::max(squared[i], 1e-60));
         }
     }
 }

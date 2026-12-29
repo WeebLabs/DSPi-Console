@@ -21,39 +21,101 @@ std::size_t householderSolve(std::vector<double>& m,   // rows*cols, row-major, 
                              std::vector<double>& x) {
     x.assign(cols, 0.0);
     if (rows == 0 || cols == 0) return 0;
-
-    std::vector<double> v(rows, 0.0);
     std::vector<double> pivots(cols, 0.0);
+
+    // Rounds exactly as the textbook column-by-column loops do: every sum runs
+    // over its rows in order.  The designers' searches can turn a last-bit
+    // difference into another answer, so keep it that way.  What differs is that
+    // rows are taken one at a time across all columns, which runs along memory
+    // and vectorizes, and that the scalar sums ride along in the same loops.
+    std::vector<double> v(rows, 0.0), dots(cols, 0.0);
+    std::vector<std::size_t> active;   // rows the reflection touches
+    active.reserve(rows);
+    double* const dot = dots.data();
+
+    // Squared norm of the coming column, gathered as the last one is applied.
+    double normSquared = 0.0;
+    for (std::size_t r = 0; r < rows; ++r) normSquared += m[r * cols] * m[r * cols];
 
     for (std::size_t k = 0; k < cols && k < rows; ++k) {
         // Householder vector for column k below the diagonal.
-        double norm = 0.0;
-        for (std::size_t r = k; r < rows; ++r) {
-            const double a = m[r * cols + k];
-            norm += a * a;
-        }
-        norm = std::sqrt(norm);
-        if (norm == 0.0) { pivots[k] = 0.0; continue; }
+        const double norm = std::sqrt(normSquared);
+        const std::size_t next = k + 1;
+        const auto gatherNext = [&] {
+            normSquared = 0.0;
+            for (std::size_t r = next; next < cols && r < rows; ++r) {
+                normSquared += m[r * cols + next] * m[r * cols + next];
+            }
+        };
+        if (norm == 0.0) { pivots[k] = 0.0; gatherNext(); continue; }
 
         const double alpha = (m[k * cols + k] > 0.0) ? -norm : norm;
-        for (std::size_t r = k; r < rows; ++r) v[r] = m[r * cols + k];
-        v[k] -= alpha;
-
-        double vNorm2 = 0.0;
-        for (std::size_t r = k; r < rows; ++r) vNorm2 += v[r] * v[r];
-        if (vNorm2 <= 0.0) { pivots[k] = std::fabs(alpha); m[k * cols + k] = alpha; continue; }
+        // Rows where v is zero change nothing: the ridge rows, mostly.
+        active.clear();
+        for (std::size_t r = k; r < rows; ++r) {
+            v[r] = m[r * cols + k];
+            if (r == k) v[r] -= alpha;
+            if (v[r] != 0.0) active.push_back(r);
+        }
 
         // Apply H = I - 2vv'/v'v to the remaining columns and to y.
-        for (std::size_t c = k; c < cols; ++c) {
-            double dot = 0.0;
-            for (std::size_t r = k; r < rows; ++r) dot += v[r] * m[r * cols + c];
-            const double scale = 2.0 * dot / vNorm2;
-            for (std::size_t r = k; r < rows; ++r) m[r * cols + c] -= scale * v[r];
+        double vNorm2 = 0.0, dotY = 0.0;
+        std::fill(dots.begin(), dots.end(), 0.0);
+        std::size_t i = 0;
+        for (; i + 4 <= active.size(); i += 4) {
+            const std::size_t r0 = active[i], r1 = active[i + 1];
+            const std::size_t r2 = active[i + 2], r3 = active[i + 3];
+            const double v0 = v[r0], v1 = v[r1], v2 = v[r2], v3 = v[r3];
+            const double *m0 = &m[r0 * cols], *m1 = &m[r1 * cols];
+            const double *m2 = &m[r2 * cols], *m3 = &m[r3 * cols];
+            vNorm2 += v0 * v0;
+            vNorm2 += v1 * v1;
+            vNorm2 += v2 * v2;
+            vNorm2 += v3 * v3;
+            // Products apart from the sum, so no compiler fuses the two and
+            // rounds once instead of twice.
+            const double y0 = v0 * y[r0], y1 = v1 * y[r1];
+            const double y2 = v2 * y[r2], y3 = v3 * y[r3];
+            dotY += y0;
+            dotY += y1;
+            dotY += y2;
+            dotY += y3;
+            for (std::size_t c = k; c < cols; ++c) {
+                double d = dot[c];
+                d += v0 * m0[c];
+                d += v1 * m1[c];
+                d += v2 * m2[c];
+                d += v3 * m3[c];
+                dot[c] = d;
+            }
         }
-        double dotY = 0.0;
-        for (std::size_t r = k; r < rows; ++r) dotY += v[r] * y[r];
+        for (; i < active.size(); ++i) {
+            const std::size_t r = active[i];
+            const double* row = &m[r * cols];
+            vNorm2 += v[r] * v[r];
+            const double yr = v[r] * y[r];
+            dotY += yr;
+            for (std::size_t c = k; c < cols; ++c) dot[c] += v[r] * row[c];
+        }
+        if (vNorm2 <= 0.0) {
+            pivots[k] = std::fabs(alpha);
+            m[k * cols + k] = alpha;
+            gatherNext();
+            continue;
+        }
+
+        for (std::size_t c = k; c < cols; ++c) dot[c] = 2.0 * dot[c] / vNorm2;
         const double scaleY = 2.0 * dotY / vNorm2;
-        for (std::size_t r = k; r < rows; ++r) y[r] -= scaleY * v[r];
+        normSquared = 0.0;
+        for (std::size_t r = k; r < rows; ++r) {
+            double* row = &m[r * cols];
+            const double vr = v[r];
+            if (vr != 0.0) {
+                for (std::size_t c = k; c < cols; ++c) row[c] -= dot[c] * vr;
+                y[r] -= scaleY * vr;
+            }
+            if (r > k && next < cols) normSquared += row[next] * row[next];
+        }
 
         pivots[k] = std::fabs(m[k * cols + k]);
     }

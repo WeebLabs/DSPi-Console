@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <thread>
 
 namespace dspi_rc {
@@ -131,6 +132,7 @@ public:
                             problem.highCurtainHz});
         highHz_ = std::max(highHz_, lowHz_ * 1.01);
         poleZeroHighHz_ = std::min(highHz_, 0.98 * fs * FirmwareLimits::linkwitzNyquistFraction);
+        if (usable()) prepareCandidates();
     }
 
     bool usable() const { return totalWeight_ > 0.0 && maskSum_ > 0.0; }
@@ -619,37 +621,60 @@ private:
     bool addSection() {
         const std::vector<double> current = response(sections_);
         const Model m = model(current, sections_);
-        const double transition = problem_->statistics.transitionHz;
 
         double best = 0.0;
         Section winner;
-        for (std::size_t i = 0; i < n_; i += 2) {
-            const double f = problem_->grid.hz[i];
-            if (f < lowHz_ || f > highHz_ || mask_[i] <= 0.01) continue;
-            for (double q : {0.6, 1.2, 2.5, 5.0, 9.0}) {
-                if (q > cutQLimit(f, transition, *config_)) continue;
-                consider(m, current, FilterType::Peaking, f, q, best, winner);
-            }
-        }
-        if (config_->allowShelves) {
-            for (double f = std::max(lowHz_, 40.0); f < highHz_; f *= 1.6) {
-                consider(m, current, FilterType::LowShelf, f, 0.7, best, winner);
-                consider(m, current, FilterType::HighShelf, f, 0.7, best, winner);
-            }
+        for (const Candidate& candidate : *candidates_) {
+            consider(m, current, candidate, best, winner);
         }
         if (best <= 1e-9) return false;
         sections_.push_back(asPoleZero(winner));
         return true;
     }
 
-    void consider(const Model& m, const std::vector<double>& current, FilterType type, double f,
-                  double q, double& best, Section& winner) const {
-        Section s;
-        s.type = type;
-        s.x[0] = std::log(f);
-        s.x[1] = std::log(q);
-        s.x[2] = -3.0;
-        const std::vector<double> shape = sectionDb(s);
+    // Somewhere a new section could go, and its response at -3 dB.
+    struct Candidate {
+        Section section;
+        double q = 0.0;
+        std::vector<double> shape;
+    };
+
+    // The same few thousand are tried at every placement in every draft, so
+    // their responses are worked out once and shared by all copies.
+    void prepareCandidates() {
+        auto list = std::make_shared<std::vector<Candidate>>();
+        const auto add = [&](FilterType type, double f, double q) {
+            Candidate c;
+            c.section.type = type;
+            c.section.x[0] = std::log(f);
+            c.section.x[1] = std::log(q);
+            c.section.x[2] = -3.0;
+            c.q = q;
+            c.shape = sectionDb(c.section);
+            list->push_back(std::move(c));
+        };
+        const double transition = problem_->statistics.transitionHz;
+        for (std::size_t i = 0; i < n_; i += 2) {
+            const double f = problem_->grid.hz[i];
+            if (f < lowHz_ || f > highHz_ || mask_[i] <= 0.01) continue;
+            for (double q : {0.6, 1.2, 2.5, 5.0, 9.0}) {
+                if (q <= cutQLimit(f, transition, *config_)) add(FilterType::Peaking, f, q);
+            }
+        }
+        if (config_->allowShelves) {
+            for (double f = std::max(lowHz_, 40.0); f < highHz_; f *= 1.6) {
+                add(FilterType::LowShelf, f, 0.7);
+                add(FilterType::HighShelf, f, 0.7);
+            }
+        }
+        candidates_ = std::move(list);
+    }
+
+    void consider(const Model& m, const std::vector<double>& current, const Candidate& candidate,
+                  double& best, Section& winner) const {
+        const FilterType type = candidate.section.type;
+        const double q = candidate.q;
+        const std::vector<double>& shape = candidate.shape;
 
         // Best gain with the level free: project the constant out of both.
         double sw = 0.0, sx = 0.0, sr = 0.0, sxx = 0.0, sxr = 0.0;
@@ -687,7 +712,7 @@ private:
         const double reduction = -(xr * gain + 0.5 * xx * gain * gain);
         if (reduction <= best) return;
         best = reduction;
-        winner = s;
+        winner = candidate.section;
         winner.x[2] = gain;
     }
 
@@ -765,6 +790,7 @@ private:
     std::size_t n_;
     FrequencyGrid extended_;
     ResponseCache cache_;
+    std::shared_ptr<const std::vector<Candidate>> candidates_;
     std::vector<double> ceiling_;
     std::vector<double> mask_;
     std::vector<double> average_, existing_;
@@ -944,25 +970,28 @@ FitResult designPoleZero(const FitProblem& problem, const FitConfig& config,
 
     const Designer blank(smoothed, config, poleZeroConfig);
     if (!blank.usable()) { result.message = "no correctable band"; return result; }
-    std::vector<Start> starts[2];
-    for (const Start& start : kStarts) starts[start.viaBells ? 0 : 1].push_back(start);
-    const auto draft = [&](const std::vector<Start>& from) {
-        std::vector<Designer> drafts(from.size(), blank);
-        inParallel(from.size(), poleZeroConfig.threads,
-                   [&](std::size_t i) { drafts[i].run(from[i]); });
-        return drafts;
-    };
+    // All starts together, to keep every core busy.
+    std::vector<Start> starts;
+    for (const Start& start : kStarts) {
+        if (start.viaBells || poleZeroConfig.allowPoleZero) starts.push_back(start);
+    }
+    std::vector<Designer> fitted(starts.size(), blank);
+    inParallel(starts.size(), poleZeroConfig.threads,
+               [&](std::size_t i) { fitted[i].run(starts[i]); });
+    std::vector<Designer> drafts, direct;
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        (starts[i].viaBells ? drafts : direct).push_back(std::move(fitted[i]));
+    }
 
     // Bells and shelves first.  Freeing their zeros gives half the pole-zero
     // drafts, and the best of them stays in the running as it is, which is why
     // the design can never lose to a peaking bank.
-    std::vector<Designer> drafts = draft(starts[0]);
     crossbreed(drafts, poleZeroConfig);
     if (poleZeroConfig.allowPoleZero) {
         const Designer bells = drafts.front();
         inParallel(drafts.size(), poleZeroConfig.threads,
                    [&](std::size_t i) { drafts[i].freeZeros(); });
-        for (Designer& d : draft(starts[1])) drafts.push_back(std::move(d));
+        for (Designer& d : direct) drafts.push_back(std::move(d));
         crossbreed(drafts, poleZeroConfig);
         if (bells.objective() < drafts.front().objective()) drafts.insert(drafts.begin(), bells);
     }
