@@ -58,6 +58,18 @@ struct PoleZeroConfig {
     // inside the cascade.
     double maxPairSplitOctaves = 1.0;
 
+    // Most any frequency between the curtains may be raised above the average
+    // level of the correction, in dB.  `FitConfig::boostLimitDb` binds bells
+    // only, and the ceiling is absolute, so neither stops a design that turns the
+    // channel down and then lifts one deep dip most of the way back.  Infinity
+    // turns it off.
+    double maxLiftDb = 12.0;
+
+    // Measurements are smoothed to 1/N octave before fitting, so bands are not
+    // spent on detail that changes with the microphone.  Metrics are still taken
+    // against the unsmoothed curves.  0 turns it off.
+    double smoothingFraction = 12.0;
+
     // Weight on correction above the boost ceiling, relative to response error.
     double ceilingWeight = 4.0;
     // What a decibel of average in-band attenuation costs, as a fraction of the

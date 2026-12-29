@@ -18,9 +18,9 @@ using namespace dspi_rc;
 namespace {
 
 FitProblem makeProblem(const std::vector<std::vector<double>>& curves, double maxBoostDb = 0.0,
-                       double lowHz = 20.0, double highHz = 20000.0) {
+                       double lowHz = 20.0, double highHz = 20000.0, int pointsPerOctave = 24) {
     FitProblem p;
-    p.grid = FrequencyGrid::logSpaced(20.0, 20000.0, 24);
+    p.grid = FrequencyGrid::logSpaced(20.0, 20000.0, pointsPerOctave);
     for (std::size_t i = 0; i < curves.size(); ++i) {
         PositionMeasurement m;
         m.magnitudesDb = curves[i];
@@ -61,8 +61,12 @@ TEST_CASE(polezero_beats_the_shipping_fit_on_correctable_error) {
     for (const corpus::Scenario& s : scenarios()) {
         if (s.name != "shared_room_modes" && s.name != "single_position_rolloff") continue;
         const FitProblem p = makeProblem(s.positions);
+        // The shipping fit has no lift limit and spends 18 dB flattening the
+        // roll-off, so the limit is off here to compare like with like.
+        PoleZeroConfig pz;
+        pz.maxLiftDb = 1000.0;
         const double shipping = fitCorrection(p).metrics.reliableWorstPositionRmseDb;
-        const double poleZero = designPoleZero(p).metrics.reliableWorstPositionRmseDb;
+        const double poleZero = designPoleZero(p, {}, pz).metrics.reliableWorstPositionRmseDb;
         CHECK(poleZero < 0.5 * shipping);
     }
 }
@@ -174,6 +178,86 @@ TEST_CASE(polezero_avoids_making_peaks) {
     };
     CHECK(peakMade(careless) > 1.0);
     CHECK(peakMade(careful) < 0.75 * peakMade(careless));
+}
+
+// Most the correction raises any bin above its own average level.
+double liftOf(const FitProblem& p, const FitResult& r) {
+    double sum = 0.0, total = 0.0, most = -1e300;
+    for (std::size_t i = 0; i < r.correctionDb.size(); ++i) {
+        sum += p.mask.weight[i] * r.correctionDb[i];
+        total += p.mask.weight[i];
+        const double f = p.grid.hz[i];
+        if (f >= p.lowCurtainHz && f <= p.highCurtainHz) most = std::max(most, r.correctionDb[i]);
+    }
+    return most - sum / total;
+}
+
+TEST_CASE(polezero_keeps_the_lift_limit) {
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(20.0, 20000.0, 24);
+    std::vector<double> curve(grid.size());
+    for (std::size_t i = 0; i < curve.size(); ++i) {
+        const double d = std::log2(grid.hz[i] / 90.0) / 0.4;
+        curve[i] = -20.0 * std::exp(-0.5 * d * d);
+    }
+    const FitProblem p = makeProblem({curve}, 6.0);
+    FitConfig config;
+    config.boostLimitDb = 6.0;
+    PoleZeroConfig pz;
+    pz.sections = 4;
+    pz.maxLiftDb = 1000.0;
+    CHECK(liftOf(p, designPoleZero(p, config, pz)) > 13.0);
+    for (double limit : {12.0, 6.0}) {
+        pz.maxLiftDb = limit;
+        const double lift = liftOf(p, designPoleZero(p, config, pz));
+        CHECK(lift <= limit + 1e-3);
+        // Used in full where it is needed, not backed away from.
+        CHECK(lift > limit - 0.5);
+    }
+    CHECK(PoleZeroConfig{}.maxLiftDb == 12.0);
+}
+
+// A channel turned down inside its band returns to unity beyond it.
+TEST_CASE(polezero_lift_limit_stops_at_the_curtains) {
+    std::vector<double> curve;
+    for (double f : FrequencyGrid::logSpaced(20.0, 20000.0, 24).hz) {
+        curve.push_back(-20.0 * std::log10(1.0 + std::pow(f / 120.0, 4.0)));
+    }
+    const FitProblem p = makeProblem({curve}, 0.0, 20.0, 120.0);
+    PoleZeroConfig pz;
+    pz.sections = 4;
+    const FitResult r = designPoleZero(p, {}, pz);
+    CHECK(liftOf(p, r) <= 12.0 + 1e-3);
+}
+
+TEST_CASE(polezero_smooths_what_it_fits_but_not_what_it_reports) {
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(20.0, 20000.0, 96);
+    std::vector<double> plain(grid.size()), rough(grid.size());
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+        const double d = std::log2(grid.hz[i] / 120.0) / 0.2;
+        plain[i] = 8.0 * std::exp(-0.5 * d * d);
+        rough[i] = plain[i] + (i % 2 ? 2.0 : -2.0);
+    }
+    const FitProblem a = makeProblem({plain}, 0.0, 20.0, 20000.0, 96);
+    // Same target and mask, so only the ripple differs.
+    FitProblem b = a;
+    b.positions[0].magnitudesDb = rough;
+    PoleZeroConfig pz;
+    pz.sections = 2;
+    const FitResult clean = designPoleZero(a, {}, pz), noisy = designPoleZero(b, {}, pz);
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        CHECK_NEAR(noisy.correctionDb[i], clean.correctionDb[i], 0.2);
+    }
+    CHECK(noisy.metrics.reliableWorstPositionRmseDb > 1.8);
+    CHECK_NEAR(noisy.predictedDb[0][300], rough[300] + noisy.correctionDb[300], 1e-9);
+}
+
+TEST_CASE(polezero_rejects_bad_limits) {
+    const FitProblem p = makeProblem(scenarios()[2].positions);
+    PoleZeroConfig lift, smoothing;
+    lift.maxLiftDb = 0.0;
+    smoothing.smoothingFraction = -1.0;
+    CHECK(designPoleZero(p, {}, lift).filters.empty());
+    CHECK(designPoleZero(p, {}, smoothing).filters.empty());
 }
 
 TEST_CASE(polezero_rejects_a_malformed_problem) {

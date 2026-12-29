@@ -353,6 +353,8 @@ int main(int argc, char** argv) {
         else if (a == "--steps" && i + 1 < argc) pz.finalSteps = std::atoi(argv[++i]);
         else if (a == "--overshoot" && i + 1 < argc) config.overshootWeight = std::atof(argv[++i]);
         else if (a == "--created" && i + 1 < argc) pz.createdPeakWeight = std::atof(argv[++i]);
+        else if (a == "--lift" && i + 1 < argc) pz.maxLiftDb = std::atof(argv[++i]);
+        else if (a == "--smooth" && i + 1 < argc) pz.smoothingFraction = std::atof(argv[++i]);
         else if (a == "--cut-q" && i + 1 < argc) {
             config.maxCutQBelowTransition = config.maxCutQAtTop = std::atof(argv[++i]);
         }

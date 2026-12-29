@@ -1,5 +1,6 @@
 #include "dspi_rc/polezero.hpp"
 
+#include "dspi_rc/analysis.hpp"
 #include "dspi_rc/biquad.hpp"
 #include "dspi_rc/lstsq.hpp"
 
@@ -15,6 +16,10 @@ namespace {
 double clampd(double v, double lo, double hi) { return std::max(lo, std::min(hi, v)); }
 
 constexpr int kMaxParams = 4;
+
+// Stiff enough that a design overruns the lift limit by hundredths of a dB,
+// which `Designer::bank` then takes off exactly.
+constexpr double kLiftWeight = 40.0;
 
 // One section, in the coordinates the solver steps in.  Frequencies and Qs are
 // natural logs so a step means the same thing across the band.
@@ -172,9 +177,21 @@ public:
         converged_ = refine(pz_->finalSteps);
     }
 
+    // The recipes, within the lift limit exactly.
     FilterBank bank() const {
+        FilterBank out = recipes(sections_);
+        if (largestLift(out) <= pz_->maxLiftDb) return out;
+        double keep = 0.0, drop = 1.0;
+        for (int i = 0; i < 24; ++i) {
+            const double t = 0.5 * (keep + drop);
+            (largestLift(recipes(scaled(t))) <= pz_->maxLiftDb ? keep : drop) = t;
+        }
+        return recipes(scaled(keep));
+    }
+
+    FilterBank recipes(const std::vector<Section>& sections) const {
         FilterBank out;
-        for (const Section& s : sections_) {
+        for (const Section& s : sections) {
             FilterParams p = clampToFirmware(toParams(s), problem_->sampleRateHz);
             // Qp reaches the device as a 16-bit count of 1/512.
             if (p.type == FilterType::LinkwitzTransform) {
@@ -185,6 +202,18 @@ public:
             if (largest >= 0.1) out.push_back(p);
         }
         return out;
+    }
+
+    double largestLift(const FilterBank& bank) const {
+        std::vector<double> response;
+        magnitudeDbInto(realizeBank(bank, problem_->sampleRateHz, problem_->platform), cache_,
+                        response);
+        const double level = meanLevel(response);
+        double most = 0.0;
+        for (std::size_t i = 0; i < n_; ++i) {
+            if (inBand(i)) most = std::max(most, response[i] - level);
+        }
+        return most;
     }
 
     // Trim against the extended grid.  `requiredTrimDb` sees only the
@@ -219,6 +248,30 @@ private:
             refine(pz_->stepsPerSection);
         }
         prune();
+    }
+
+    // The same shape at a fraction of its size: gains shrink and zeros move
+    // toward their poles.
+    std::vector<Section> scaled(double t) const {
+        std::vector<Section> out = sections_;
+        for (Section& s : out) {
+            if (s.type == FilterType::LinkwitzTransform) {
+                s.x[0] = s.x[2] + t * (s.x[0] - s.x[2]);
+                s.x[1] = s.x[3] + t * (s.x[1] - s.x[3]);
+            } else {
+                s.x[2] *= t;
+            }
+        }
+        return out;
+    }
+
+    // Bins the lift limit applies to: everything between the curtains, including
+    // where the speaker has given up and the mask is zero.  Past them the
+    // correction returns to unity however far down the band sits, and on a
+    // crossed-over subwoofer that is not lift.
+    bool inBand(std::size_t i) const {
+        const double f = problem_->grid.hz[i];
+        return f >= problem_->lowCurtainHz && f <= problem_->highCurtainHz;
     }
 
     void prune() {
@@ -404,6 +457,11 @@ private:
             const double v = response[i] - ceiling_[i];
             if (v > 0.0) m.value += 0.5 * ceilingScale * v * v;
         }
+        const double level = meanLevel(response), liftScale = kLiftWeight / static_cast<double>(n_);
+        for (std::size_t i = 0; i < n_; ++i) {
+            const double v = response[i] - level - pz_->maxLiftDb;
+            if (v > 0.0 && inBand(i)) m.value += 0.5 * liftScale * v * v;
+        }
         for (const Section& s : sections) m.value += 0.5 * pz_->effortWeight * effort(s);
         return m;
     }
@@ -444,7 +502,14 @@ private:
             for (std::size_t i = 0; i < bins; ++i) {
                 if (current[i] > ceiling_[i]) over.push_back(i);
             }
-            const std::size_t levelAt = n_ + over.size();
+            // Likewise the lift limit.
+            const double level = meanLevel(current);
+            std::vector<std::size_t> lifted;
+            for (std::size_t i = 0; i < n_; ++i) {
+                if (inBand(i) && current[i] - level > pz_->maxLiftDb) lifted.push_back(i);
+            }
+            const std::size_t liftAt = n_ + over.size();
+            const std::size_t levelAt = liftAt + lifted.size();
             const std::size_t rows = levelAt + 1 + 2 * sections_.size();
             DenseMatrix a(rows, columns);
             std::vector<double> b(rows, 0.0), w(rows, 0.0), lower(columns), upper(columns);
@@ -468,6 +533,9 @@ private:
                     }
                     for (std::size_t i = 0; i < over.size(); ++i) {
                         a.at(n_ + i, c) = (up[over[i]] - down[over[i]]) / (2.0 * h);
+                    }
+                    for (std::size_t i = 0; i < lifted.size(); ++i) {
+                        a.at(liftAt + i, c) = a.at(lifted[i], c) - levelRow[c];
                     }
                     const double reach = isGain ? 3.0 : (j % 2 == 0 ? 0.12 : 0.35);
                     lower[c] = -reach;
@@ -502,8 +570,12 @@ private:
                 b[n_ + i] = ceiling_[over[i]] - current[over[i]];
                 w[n_ + i] = ceilingScale;
             }
+            for (std::size_t i = 0; i < lifted.size(); ++i) {
+                b[liftAt + i] = pz_->maxLiftDb - (current[lifted[i]] - level);
+                w[liftAt + i] = kLiftWeight / static_cast<double>(n_);
+            }
             for (std::size_t j = 0; j < columns; ++j) a.at(levelAt, j) = levelRow[j];
-            const double loss = std::max(0.0, -meanLevel(current));
+            const double loss = std::max(0.0, -level);
             b[levelAt] = loss;
             w[levelAt] = pz_->levelWeight * m.error / std::max(1.0, loss);
 
@@ -602,6 +674,14 @@ private:
             for (std::size_t i = 0; i < current.size(); ++i) {
                 const double x = shape[i] / -3.0;
                 if (x > 0.05) gain = std::min(gain, std::max(0.0, ceiling_[i] - current[i]) / x);
+            }
+            // And room under the lift limit, which rises as the average does.
+            const double level = meanLevel(current), shapeLevel = meanLevel(shape) / -3.0;
+            for (std::size_t i = 0; i < n_; ++i) {
+                const double x = shape[i] / -3.0 - shapeLevel;
+                if (x > 0.05 && inBand(i)) {
+                    gain = std::min(gain, std::max(0.0, pz_->maxLiftDb - current[i] + level) / x);
+                }
             }
         }
         const double reduction = -(xr * gain + 0.5 * xx * gain * gain);
@@ -849,7 +929,20 @@ FitResult designPoleZero(const FitProblem& problem, const FitConfig& config,
         return result;
     }
 
-    const Designer blank(problem, config, poleZeroConfig);
+    if (!(poleZeroConfig.maxLiftDb > 0.0) || !(poleZeroConfig.smoothingFraction >= 0.0)) {
+        result.message = "lift limit must be positive and smoothing not negative";
+        return result;
+    }
+
+    FitProblem smoothed = problem;
+    if (poleZeroConfig.smoothingFraction > 0.0) {
+        for (PositionMeasurement& p : smoothed.positions) {
+            p.magnitudesDb = smoothFractionalOctave(problem.grid, p.magnitudesDb,
+                                                    poleZeroConfig.smoothingFraction);
+        }
+    }
+
+    const Designer blank(smoothed, config, poleZeroConfig);
     if (!blank.usable()) { result.message = "no correctable band"; return result; }
     std::vector<Start> starts[2];
     for (const Start& start : kStarts) starts[start.viaBells ? 0 : 1].push_back(start);
