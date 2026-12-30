@@ -18,6 +18,8 @@ final class MeasurementSession: ObservableObject {
         case idle
         case preparingDevice
         case readyToMeasure
+        /// Playing a short sweep to find one speaker's level.
+        case checkingLevel(speaker: Int)
         /// Measuring one speaker at one position.
         case capturing(position: Int, speaker: Int)
         case analyzing(position: Int, speaker: Int)
@@ -28,7 +30,8 @@ final class MeasurementSession: ObservableObject {
 
         var isBusy: Bool {
             switch self {
-            case .preparingDevice, .capturing, .analyzing, .restoringDevice: return true
+            case .preparingDevice, .checkingLevel, .capturing, .analyzing, .restoringDevice:
+                return true
             case .idle, .readyToMeasure, .positionReview, .failed: return false
             }
         }
@@ -42,8 +45,11 @@ final class MeasurementSession: ObservableObject {
         let quality: CaptureQuality
         let verdict: QualityVerdict
         let latencySeconds: Double
-        /// Nothing below this was played, so nothing below it was measured.
+        /// Nothing below this was played, or noise hid it, so nothing below it
+        /// was measured.
         var sweptFromHz: Double = 0
+        /// How it was played in the end, after any automatic retry.
+        var setting: SweepSetting?
     }
 
     /// All speakers measured at one microphone position.
@@ -142,7 +148,7 @@ final class MeasurementSession: ObservableObject {
         /// drive inputs, so this is always an input index whichever mode is
         /// running.
         let playbackChannel: Int
-        let sweep: RoomCorrectionCore.SweepSpec
+        var sweep: RoomCorrectionCore.SweepSpec
         let role: RoomCorrectionCore.SpeakerRole
         /// The temporary configuration this sweep needs. Output mode only.
         let forcedPath: ForcedPath?
@@ -150,6 +156,22 @@ final class MeasurementSession: ObservableObject {
         /// grid. Taken off the measurement, so sweeps made at different gain
         /// settings, or through a crossover, stay comparable.
         let compensationDb: [Double]
+        /// Bass the user already knows the room noise covers. Not worth
+        /// repeating a sweep for.
+        var knownNoisyBelowHz: Double = 0
+        /// Lowest frequency this channel plays, where the level check found it.
+        var playsFromHz: Double = 0
+
+        var setting: SweepSetting {
+            SweepSetting(levelDbfs: sweep.peakLevelDbfs, seconds: sweep.durationSeconds)
+        }
+
+        func playing(_ setting: SweepSetting) -> SpeakerPlan {
+            var plan = self
+            plan.sweep.peakLevelDbfs = setting.levelDbfs
+            plan.sweep.durationSeconds = setting.seconds
+            return plan
+        }
 
         init(speakerIndex: Int,
              playbackChannel: Int,
@@ -199,25 +221,17 @@ final class MeasurementSession: ObservableObject {
         guard prepared else { throw SessionError.notPrepared }
         guard !plans.isEmpty else { throw SessionError.noSpeakers }
 
-        cancelled = false
         let positionIndex = positions.count
         var measurements: [SpeakerMeasurement] = []
         speakersRemaining = plans.count
 
         for plan in plans {
             if cancelled { throw SessionError.cancelled }
-            state = .capturing(position: positionIndex, speaker: plan.speakerIndex)
-
-            let recording = try await recordSweep(plan: plan,
+            measurements.append(try await measure(plan, position: positionIndex,
                                                   microphone: microphone,
                                                   microphoneChannel: microphoneChannel,
-                                                  playbackDevice: playbackDevice)
-            if cancelled { throw SessionError.cancelled }
-
-            state = .analyzing(position: positionIndex, speaker: plan.speakerIndex)
-            measurements.append(analyze(recording: recording,
-                                        plan: plan,
-                                        calibration: calibration))
+                                                  playbackDevice: playbackDevice,
+                                                  calibration: calibration))
             speakersRemaining = max(0, speakersRemaining - 1)
         }
 
@@ -241,15 +255,12 @@ final class MeasurementSession: ObservableObject {
         guard prepared else { throw SessionError.notPrepared }
         guard positions.indices.contains(positionIndex) else { return }
 
-        state = .capturing(position: positionIndex, speaker: plan.speakerIndex)
-        let recording = try await recordSweep(plan: plan,
-                                              microphone: microphone,
-                                              microphoneChannel: microphoneChannel,
-                                              playbackDevice: playbackDevice)
         if cancelled { throw SessionError.cancelled }
-
-        state = .analyzing(position: positionIndex, speaker: plan.speakerIndex)
-        let measurement = analyze(recording: recording, plan: plan, calibration: calibration)
+        let measurement = try await measure(plan, position: positionIndex,
+                                            microphone: microphone,
+                                            microphoneChannel: microphoneChannel,
+                                            playbackDevice: playbackDevice,
+                                            calibration: calibration)
 
         if let existing = positions[positionIndex].measurements
             .firstIndex(where: { $0.speakerIndex == plan.speakerIndex }) {
@@ -258,6 +269,30 @@ final class MeasurementSession: ObservableObject {
             positions[positionIndex].measurements.append(measurement)
         }
         state = .positionReview(position: positionIndex)
+    }
+
+    /// Play one sweep to see how it comes out, without keeping it.
+    func trial(_ plan: SpeakerPlan,
+               microphone: AudioDeviceInfo,
+               microphoneChannel: Int,
+               playbackDevice: AudioDeviceInfo) async throws -> CaptureQuality {
+        guard prepared else { throw SessionError.notPrepared }
+        if cancelled { throw SessionError.cancelled }
+        state = .checkingLevel(speaker: plan.speakerIndex)
+        let recording = try await recordSweep(plan: plan,
+                                              microphone: microphone,
+                                              microphoneChannel: microphoneChannel,
+                                              playbackDevice: playbackDevice)
+        if cancelled { throw SessionError.cancelled }
+        return analyze(recording: recording, plan: plan, calibration: nil).quality
+    }
+
+    /// Forget an earlier request to stop, before starting something new.
+    ///
+    /// Only the start of a run may do this. Clearing it any later would lose a
+    /// Stop pressed while the device was being prepared.
+    func clearCancellation() {
+        cancelled = false
     }
 
     // MARK: - Position management
@@ -319,6 +354,44 @@ final class MeasurementSession: ObservableObject {
     }
 
     // MARK: - Internals
+
+    /// Measure one speaker, repeating a sweep that came out badly for a reason
+    /// that another go, or another level, can cure.
+    ///
+    /// The microphone has not moved, so the best attempt is as good as a first
+    /// one. Only what is still wrong afterwards is the user's concern.
+    private func measure(_ plan: SpeakerPlan,
+                         position: Int,
+                         microphone: AudioDeviceInfo,
+                         microphoneChannel: Int,
+                         playbackDevice: AudioDeviceInfo,
+                         calibration: RoomCorrectionCore.Calibration?) async throws
+        -> SpeakerMeasurement {
+        var plan = plan
+        var best: SpeakerMeasurement?
+        for attempt in 1...Self.attempts {
+            state = .capturing(position: position, speaker: plan.speakerIndex)
+            let recording = try await recordSweep(plan: plan,
+                                                  microphone: microphone,
+                                                  microphoneChannel: microphoneChannel,
+                                                  playbackDevice: playbackDevice)
+            if cancelled { throw SessionError.cancelled }
+
+            state = .analyzing(position: position, speaker: plan.speakerIndex)
+            let measurement = analyze(recording: recording, plan: plan, calibration: calibration)
+            if best.map({ measurement.isBetter(than: $0) }) ?? true { best = measurement }
+
+            let isAsExpected = measurement.verdict.isUsable
+                && measurement.lostBelowHz <= plan.knownNoisyBelowHz * 1.2
+            guard attempt < Self.attempts, !isAsExpected,
+                  let next = LevelPlanner.retry(after: measurement.quality,
+                                                played: plan.setting) else { break }
+            plan = plan.playing(next)
+        }
+        return best!
+    }
+
+    private static let attempts = 3
 
     private func recordSweep(plan: SpeakerPlan,
                              microphone: AudioDeviceInfo,
@@ -387,25 +460,37 @@ final class MeasurementSession: ObservableObject {
     private func analyze(recording: [Float],
                          plan: SpeakerPlan,
                          calibration: RoomCorrectionCore.Calibration?) -> SpeakerMeasurement {
-        let quality = MeasurementQualityAnalyzer.analyze(
+        var quality = MeasurementQualityAnalyzer.analyze(
             recording: recording,
             sweep: plan.sweep,
             captureSampleRate: capture.sampleRate,
             captureDropouts: capture.overloadCount,
             playbackUnderruns: playback.underrunCount,
             calibration: calibration)
+        // Deconvolving a capture already known to be invalid wastes the user's
+        // time and produces a curve that would be misleading if plotted.
+        var analysis: RoomCorrectionCore.CaptureAnalysis?
+        if MeasurementQualityAnalyzer.verdict(for: quality).isUsable {
+            analysis = try? RoomCorrectionCore.analyze(recording: recording, sweep: plan.sweep,
+                                                       grid: grid)
+        }
+        var noiseEndsHz = 0.0
+        if let analysis {
+            let margin = NoiseMargin(
+                responseDb: analysis.magnitudesDb, noiseDb: analysis.noiseDb,
+                frequencies: grid.frequencies,
+                sweptHz: plan.sweep.startHz...max(plan.sweep.startHz, plan.sweep.endHz),
+                isSubwoofer: plan.role == .subwoofer)
+            quality.noiseMargin = margin.above(plan.playsFromHz)
+            // Noise below the speaker's range is no fault of the measurement, but
+            // it must not be read as the speaker playing there either.
+            noiseEndsHz = margin.reliableFromHz() ?? 0
+        }
         let verdict = MeasurementQualityAnalyzer.verdict(for: quality)
 
         var magnitudes: [Double] = []
-        var latency = 0.0
-        // Deconvolving a capture already known to be invalid wastes the user's
-        // time and produces a curve that would be misleading if plotted.
-        if verdict.isUsable,
-           let analysis = try? RoomCorrectionCore.analyze(recording: recording,
-                                                          sweep: plan.sweep,
-                                                          grid: grid) {
+        if verdict.isUsable, let analysis {
             magnitudes = analysis.magnitudesDb
-            latency = analysis.latencySeconds
             if let calibration {
                 try? calibration.apply(to: &magnitudes, frequencies: grid.frequencies)
             }
@@ -414,12 +499,23 @@ final class MeasurementSession: ObservableObject {
             }
         }
 
-        return SpeakerMeasurement(speakerIndex: plan.speakerIndex,
-                                  magnitudesDb: magnitudes,
-                                  quality: quality,
-                                  verdict: verdict,
-                                  latencySeconds: latency,
-                                  sweptFromHz: plan.sweep.startHz)
+        return SpeakerMeasurement(
+            speakerIndex: plan.speakerIndex,
+            magnitudesDb: magnitudes,
+            quality: quality,
+            verdict: verdict,
+            latencySeconds: verdict.isUsable ? analysis?.latencySeconds ?? 0 : 0,
+            sweptFromHz: max(plan.sweep.startHz, noiseEndsHz),
+            setting: plan.setting)
+    }
+}
+
+private extension MeasurementSession.SpeakerMeasurement {
+    var lostBelowHz: Double { quality.noiseMargin?.reliableFromHz() ?? 0 }
+
+    func isBetter(than other: Self) -> Bool {
+        if verdict.isUsable != other.verdict.isUsable { return verdict.isUsable }
+        return lostBelowHz < other.lostBelowHz
     }
 }
 

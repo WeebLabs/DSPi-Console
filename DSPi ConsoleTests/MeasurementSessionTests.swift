@@ -13,9 +13,9 @@ final class MeasurementSessionTests: XCTestCase {
 
     // MARK: - Fakes
 
-    /// Returns a synthetic capture whose level and length are controllable, so
-    /// a test can produce a clean measurement, a clipped one, or a truncated
-    /// one on demand.
+    /// Hands back what was played, at a level and length the test controls, so
+    /// it can produce a clean measurement, a clipped one, a noisy one or a
+    /// truncated one on demand.
     private final class FakeCapture: AudioCaptureBackend {
         var isRunning = false
         var sampleRate: Double = 48000
@@ -24,6 +24,11 @@ final class MeasurementSessionTests: XCTestCase {
         var signalAmplitude: Float = 0.3
         var noiseAmplitude: Float = 0.0005
         var truncateTo = 1.0
+        /// How many captures from the first come out short, or in extra noise.
+        var truncatedCaptures = Int.max
+        var noisyCaptures = 0
+        private var captures = 0
+        var played: [Float] = []
         var startError: Error?
         var startCount = 0
         var stopCount = 0
@@ -41,26 +46,17 @@ final class MeasurementSessionTests: XCTestCase {
 
         func stop() -> [Float] {
             stopCount += 1
-            guard isRunning, let sweep else { isRunning = false; return [] }
+            guard isRunning, let sweep, !played.isEmpty else { isRunning = false; return [] }
             isRunning = false
 
-            let total = Int((sweep.preRollSeconds + sweep.durationSeconds
-                             + sweep.postRollSeconds) * sampleRate)
-            let preRoll = Int(sweep.preRollSeconds * sampleRate)
-            let sweepEnd = preRoll + Int(sweep.durationSeconds * sampleRate)
-
-            var samples = [Float](repeating: 0, count: total)
-            for index in 0..<total {
-                let noise = Float.random(in: -noiseAmplitude...noiseAmplitude)
-                if index >= preRoll && index < sweepEnd {
-                    let phase = 2.0 * Double.pi * 1000.0 * Double(index) / sampleRate
-                    samples[index] = signalAmplitude * Float(sin(phase)) + noise
-                } else {
-                    samples[index] = noise
-                }
+            defer { captures += 1 }
+            let level = signalAmplitude / Float(pow(10, sweep.peakLevelDbfs / 20))
+            let noise = captures < noisyCaptures ? 20 * noiseAmplitude : noiseAmplitude
+            var samples = played.map {
+                max(-1, min(1, $0 * level + Float.random(in: -noise...noise)))
             }
-            if truncateTo < 1.0 {
-                samples = Array(samples.prefix(Int(Double(total) * truncateTo)))
+            if captures < truncatedCaptures {
+                samples = Array(samples.prefix(Int(Double(samples.count) * truncateTo)))
             }
             return samples
         }
@@ -69,6 +65,7 @@ final class MeasurementSessionTests: XCTestCase {
     }
 
     private final class FakePlayback: AudioPlaybackBackend {
+        weak var capture: FakeCapture?
         var isRunning = false
         var underrunCount = 0
         var playError: Error?
@@ -86,6 +83,7 @@ final class MeasurementSessionTests: XCTestCase {
             playCount += 1
             lastChannel = channelIndex
             lastSampleCount = samples.count
+            capture?.played = samples
             isRunning = true
             let failure = failWith
             DispatchQueue.main.async {
@@ -161,6 +159,7 @@ final class MeasurementSessionTests: XCTestCase {
     override func setUp() async throws {
         capture = FakeCapture()
         playback = FakePlayback()
+        playback.capture = capture
         preparation = FakePreparation()
         session = MeasurementSession(capture: capture,
                                      playback: playback,
@@ -264,7 +263,7 @@ final class MeasurementSessionTests: XCTestCase {
         // moved, so everything else in it is still valid and the user should be
         // able to retry just the one.
         try await session.begin()
-        capture.signalAmplitude = 1.0
+        capture.signalAmplitude = 8
         let position = try await measureOnePosition()
 
         XCTAssertFalse(position.isComplete)
@@ -324,6 +323,51 @@ final class MeasurementSessionTests: XCTestCase {
         }
     }
 
+    // MARK: - Putting it right without asking
+
+    func testATruncatedSweepIsPlayedAgain() async throws {
+        try await session.begin()
+        capture.truncateTo = 0.5
+        capture.truncatedCaptures = 1
+        let position = try await measureOnePosition()
+        XCTAssertTrue(position.isComplete)
+        XCTAssertEqual(playback.playCount, 2)
+    }
+
+    func testAPassingNoiseIsWaitedOut() async throws {
+        try await session.begin()
+        capture.noiseAmplitude = 0.05
+        capture.noisyCaptures = 1
+        let position = try await measureOnePosition()
+        XCTAssertTrue(position.isComplete)
+        XCTAssertEqual(playback.playCount, 2)
+    }
+
+    func testAClippedSweepIsPlayedAgainMoreQuietly() async throws {
+        try await session.begin()
+        capture.signalAmplitude = 1.5
+        let position = try await measureOnePosition()
+        XCTAssertTrue(position.isComplete)
+        XCTAssertEqual(playback.playCount, 2)
+        let before = try plan(speaker: 0, channel: 0).setting.levelDbfs
+        XCTAssertEqual(try XCTUnwrap(position.measurements[0].setting).levelDbfs, before - 6,
+                       accuracy: 0.01)
+    }
+
+    func testRetriesComeToAnEnd() async throws {
+        try await session.begin()
+        capture.signalAmplitude = 8
+        let position = try await measureOnePosition()
+        XCTAssertFalse(position.isComplete)
+        XCTAssertEqual(playback.playCount, 3)
+    }
+
+    func testAGoodSweepIsPlayedOnce() async throws {
+        try await session.begin()
+        _ = try await measureOnePosition()
+        XCTAssertEqual(playback.playCount, 1)
+    }
+
     // MARK: - Cancellation and restoration
 
     func testCancellationStopsAudioImmediately() async throws {
@@ -331,6 +375,20 @@ final class MeasurementSessionTests: XCTestCase {
         session.cancel()
         XCTAssertGreaterThan(playback.stopCount, 0)
         XCTAssertGreaterThan(capture.stopCount, 0)
+    }
+
+    func testAStopDuringPreparationIsNotForgotten() async throws {
+        try await session.begin()
+        session.cancel()
+        do {
+            try await measureOnePosition()
+            XCTFail("nothing may play after Stop")
+        } catch MeasurementSession.SessionError.cancelled {}
+        XCTAssertEqual(playback.playCount, 0)
+
+        session.clearCancellation()
+        try await measureOnePosition()
+        XCTAssertEqual(session.positions.count, 1)
     }
 
     func testEndingRestoresTheDevice() async throws {
@@ -350,7 +408,7 @@ final class MeasurementSessionTests: XCTestCase {
         // The device must go back whatever happened, or the user is left with
         // a flattened EQ and no idea why.
         try await session.begin()
-        capture.signalAmplitude = 1.0
+        capture.signalAmplitude = 8
         _ = try? await measureOnePosition()
         await session.end()
         XCTAssertEqual(preparation.restoreCount, 1)
@@ -360,7 +418,7 @@ final class MeasurementSessionTests: XCTestCase {
 
     func testRetryReplacesOneSpeakerAndKeepsTheRest() async throws {
         try await session.begin()
-        capture.signalAmplitude = 1.0
+        capture.signalAmplitude = 8
         _ = try await session.measurePosition(name: "Main", weight: 2.0,
                                               plans: [try plan(speaker: 0, channel: 0),
                                                       try plan(speaker: 1, channel: 1)],
@@ -409,7 +467,7 @@ final class MeasurementSessionTests: XCTestCase {
         _ = try await measureOnePosition(name: "One", weight: 2.0)
         _ = try await measureOnePosition(name: "Two", weight: 1.0)
 
-        capture.signalAmplitude = 1.0   // this one will fail
+        capture.signalAmplitude = 8   // this one will fail
         _ = try await measureOnePosition(name: "Three", weight: 1.0)
 
         let all = try session.makeFit(forSpeaker: 0, sampleRateHz: 48000, platform: .rp2350)

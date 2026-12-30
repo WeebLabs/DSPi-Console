@@ -135,7 +135,8 @@ In output mode the level check runs **inside the forced measurement
 configuration**, not against the user's normal routing.
 
 A level validated on a different path does not describe what will play. This is
-also why trim is left alone rather than zeroed: trim at 0 dB is unity, so
+also why every channel starts from a quiet test sweep of its own, and why trim is
+left alone rather than zeroed: trim at 0 dB is unity, so
 "zeroing" a tweeter trimmed to -15 dB hands back 15 dB, and any gain change made
 after the level check invalidates it.
 

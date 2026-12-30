@@ -170,10 +170,16 @@ ImpulseResponse deconvolve(const std::vector<double>& recording, const SweepSpec
     // the global maximum of the whole convolution: a strongly distorting
     // system can put a harmonic peak above the linear one.  Search from the
     // point where the linear response can first appear.
+    //
+    // Nor can it land after the recording ends, or part of the sweep was never
+    // recorded.  Out there only noise is left to find, and a peak in that looks
+    // like a clean response with silence after it.
     const std::size_t linearFloor = inverse.size() > 0 ? inverse.size() - 1 : 0;
     std::size_t peak = linearFloor;
     double best = -1.0;
-    for (std::size_t i = linearFloor; i < ir.samples.size(); ++i) {
+    const std::size_t last =
+        recording.size() > linearFloor ? recording.size() : ir.samples.size();
+    for (std::size_t i = linearFloor; i < last; ++i) {
         const double magnitude = std::fabs(ir.samples[i]);
         if (magnitude > best) {
             best = magnitude;

@@ -110,7 +110,10 @@ dspi_rc_status dspi_rc_render_sweep(const dspi_rc_sweep_spec* spec,
  *
  * `transition_hz` selects the frequency-dependent window transition; pass 0 to
  * use a default.  `out_latency_seconds` receives total loop latency, which
- * magnitude correction does not need but distance diagnostics do. */
+ * magnitude correction does not need but distance diagnostics do.
+ *
+ * `out_noise_db`, if not null, receives `grid_points` values: how much of each
+ * magnitude is noise, on the same scale. */
 dspi_rc_status dspi_rc_analyze_capture(const dspi_rc_sweep_spec* spec,
                                        const float* recording,
                                        size_t recording_samples,
@@ -119,6 +122,7 @@ dspi_rc_status dspi_rc_analyze_capture(const dspi_rc_sweep_spec* spec,
                                        int points_per_octave,
                                        double transition_hz,
                                        double* out_magnitudes_db,
+                                       double* out_noise_db,
                                        size_t capacity,
                                        double* out_latency_seconds);
 

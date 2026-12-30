@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "dspi_rc/sweep.hpp"
 #include "dspi_rc/types.hpp"
 
 namespace dspi_rc {
@@ -26,11 +27,21 @@ struct WindowingConfig {
     // discards real speaker behaviour along with the reflections.
     double cycles = 15.0;
 
-    // Below this frequency the window opens toward the full measurement, so
-    // modal decay and room gain are represented as the listener actually
-    // experiences them at steady state.  Set from the estimated transition
-    // frequency rather than a fixed number.
+    // Below this frequency the window opens to `decaySeconds`, so modal decay
+    // and room gain are represented as the listener actually experiences them
+    // at steady state.  Set from the estimated transition frequency rather
+    // than a fixed number.
     double transitionHz = 200.0;
+
+    // How long after the peak a room is still answering.  Everything later is
+    // noise, and at low frequencies there is far more of it than of the room:
+    // keeping a whole eight-second sweep's worth cost about 10 dB.
+    double decaySeconds = 1.5;
+
+    // Furthest the window may reach ahead of the peak.  A sweep's distortion
+    // products land there, the second harmonic nearest, and are not part of
+    // the linear response.
+    double maximumPreSeconds = 0.3;
 
     // Never shorter than this, whatever the cycle rule implies.
     double minimumWindowSeconds = 0.0015;
@@ -48,6 +59,23 @@ std::vector<double> frequencyDependentWindowedResponse(const std::vector<double>
                                                        std::size_t peakIndex,
                                                        const FrequencyGrid& grid,
                                                        const WindowingConfig& config);
+
+// How much of that response is noise, in dB on the same scale.
+//
+// Measured in the recording itself, from what is left once the room has gone
+// quiet, so it is the noise of this sweep rather than of some earlier moment.
+// It already includes everything the deconvolution gains, which a comparison
+// of raw recorded levels does not: a sweep can sit below the noise and still
+// measure accurately.
+//
+// The ratio to the response is what decides accuracy.  At 20 dB the noise moves
+// a point by about 0.6 dB, at 10 dB by about 2 dB.  Where the recording ends too
+// soon after the sweep to tell, it is reported as 600 dB.
+std::vector<double> windowedResponseNoise(const ImpulseResponse& ir,
+                                          const SweepSpec& sweep,
+                                          std::size_t recordingSamples,
+                                          const FrequencyGrid& grid,
+                                          const WindowingConfig& config);
 
 // ---------------------------------------------------------------------------
 // Smoothing

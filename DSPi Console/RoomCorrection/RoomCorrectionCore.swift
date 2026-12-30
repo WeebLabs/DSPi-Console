@@ -165,6 +165,8 @@ extension RoomCorrectionCore {
 
     struct CaptureAnalysis {
         let magnitudesDb: [Double]
+        /// How much of each magnitude is noise, on the same scale.
+        let noiseDb: [Double]
         /// Total loop latency: USB, device buffering, acoustic flight time and
         /// capture buffering combined.  Magnitude correction does not need it;
         /// per-channel distance and delay diagnostics do.
@@ -180,18 +182,24 @@ extension RoomCorrectionCore {
         guard count > 0 else { throw CoreError.failed("invalid analysis grid") }
 
         var magnitudes = [Double](repeating: 0, count: count)
+        var noise = [Double](repeating: 0, count: count)
         var latency: Double = 0
         var spec = sweep.spec
 
         let status = recording.withUnsafeBufferPointer { input in
             magnitudes.withUnsafeMutableBufferPointer { output in
-                dspi_rc_analyze_capture(&spec, input.baseAddress, recording.count,
-                                        grid.minHz, grid.maxHz, Int32(grid.pointsPerOctave),
-                                        transitionHz, output.baseAddress, count, &latency)
+                noise.withUnsafeMutableBufferPointer { noise in
+                    dspi_rc_analyze_capture(&spec, input.baseAddress, recording.count,
+                                            grid.minHz, grid.maxHz,
+                                            Int32(grid.pointsPerOctave), transitionHz,
+                                            output.baseAddress, noise.baseAddress, count,
+                                            &latency)
+                }
             }
         }
         try check(status, "could not analyze the capture")
-        return CaptureAnalysis(magnitudesDb: magnitudes, latencySeconds: latency)
+        return CaptureAnalysis(magnitudesDb: magnitudes, noiseDb: noise,
+                               latencySeconds: latency)
     }
 }
 

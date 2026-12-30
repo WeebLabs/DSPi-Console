@@ -105,7 +105,7 @@ enum RoomCorrectionStep: Int, CaseIterable, Identifiable {
     var caption: String {
         switch self {
         case .setup: return "Microphone, channels, plan"
-        case .levelCheck: return "Noise floor and level"
+        case .levelCheck: return "Set automatically"
         case .measurements: return "Capture positions"
         case .crossover: return "Where bass is handed over"
         case .target: return "Design the house curve"
@@ -152,7 +152,9 @@ final class RoomCorrectionModel: ObservableObject {
 
     // Plan
     @Published var plannedPositions: Int = 5
-    @Published var sweepSeconds: Double = 8
+    /// Length of a sweep where the room is quiet enough. The level check makes it
+    /// longer where it is not.
+    var sweepSeconds: Double = 8
 
     /// Destination gains as they were when the measurement was taken.
     ///
@@ -208,8 +210,7 @@ final class RoomCorrectionModel: ObservableObject {
          run: MeasurementRun? = nil) {
         self.vm = vm
         self.deviceCatalog = catalog
-        self.levelCheck = levelCheck ?? LevelCheckController(capture: HALCaptureBackend(),
-                                                             playback: HALPlaybackBackend())
+        self.levelCheck = levelCheck ?? LevelCheckController()
         self.run = run ?? MeasurementRun(session: MeasurementSession(
             capture: HALCaptureBackend(),
             playback: HALPlaybackBackend(),
@@ -231,6 +232,7 @@ final class RoomCorrectionModel: ObservableObject {
         driverOutputs = []
         targetRoles = [:]
         crossoverChoice = nil
+        levelCheck.reset()
     }
 
     func targetsChanged() {
@@ -616,12 +618,28 @@ final class RoomCorrectionModel: ObservableObject {
         vm.sampleRateHz > 0 ? Double(vm.sampleRateHz) : 48000
     }
 
-    /// A sweep at the level the level check settled on.
-    func sweep(role: RoomCorrectionCore.SpeakerRole) throws -> RoomCorrectionCore.SweepSpec {
+    /// A sweep at the level and length the level check settled on.
+    func sweep(for speaker: Int,
+               role: RoomCorrectionCore.SpeakerRole) throws -> RoomCorrectionCore.SweepSpec {
+        let setting = levelCheck.setting(for: speaker) ?? SweepSetting(seconds: sweepSeconds)
         var sweep = try RoomCorrectionCore.SweepSpec(sampleRateHz: sampleRateHz, role: role)
-        sweep.durationSeconds = sweepSeconds
-        sweep.peakLevelDbfs = levelCheck.playbackLevelDbfs
+        sweep.durationSeconds = setting.seconds
+        sweep.peakLevelDbfs = setting.levelDbfs
         return sweep
+    }
+
+    /// What the level check could not settle by itself, for the user to act on.
+    func levelProblems(blockingOnly: Bool = false) -> [String] {
+        selectedTargets.sorted().compactMap { speaker in
+            guard let problem = levelCheck.findings[speaker]?.problem,
+                  problem.blocksMeasuring || !blockingOnly else { return nil }
+            return problem.explanation(targetName(speaker))
+        }
+    }
+
+    private func knownNoisyBelowHz(_ speaker: Int) -> Double {
+        guard case .noisy(let hz, _) = levelCheck.findings[speaker]?.problem else { return 0 }
+        return hz
     }
 
     /// Where a sweep starts once the high-pass it would play through is off.
@@ -643,14 +661,15 @@ final class RoomCorrectionModel: ObservableObject {
 
         return try selectedTargets.sorted().map { index in
             let role = targetRoles[index] ?? .fullRange
-            var sweep = try sweep(role: role)
+            var sweep = try sweep(for: index, role: role)
+            var plan: MeasurementSession.SpeakerPlan
 
             switch mode {
             case .inputChannels:
                 // The channel is measured exactly as it plays, crossovers and
                 // all, so there is nothing to force.
                 let gain = Double(livePreamp(index))
-                return MeasurementSession.SpeakerPlan(
+                plan = MeasurementSession.SpeakerPlan(
                     speakerIndex: index,
                     playbackChannel: index,
                     sweep: sweep,
@@ -664,7 +683,7 @@ final class RoomCorrectionModel: ObservableObject {
                 let crossover = bypassed.contains(index)
                     ? frequencies.map { _ in 0 }
                     : CrossoverPlan.responseDb(liveCrossover(index), frequencies: frequencies)
-                return MeasurementSession.SpeakerPlan(
+                plan = MeasurementSession.SpeakerPlan(
                     speakerIndex: index,
                     playbackChannel: path.driveInput,
                     sweep: sweep,
@@ -672,6 +691,9 @@ final class RoomCorrectionModel: ObservableObject {
                     forcedPath: path,
                     compensationDb: crossover.map { $0 + gain })
             }
+            plan.knownNoisyBelowHz = knownNoisyBelowHz(index)
+            plan.playsFromHz = levelCheck.findings[index]?.playsFromHz ?? 0
+            return plan
         }
     }
 
@@ -758,10 +780,12 @@ final class RoomCorrectionModel: ObservableObject {
     /// proposition from a five-position stereo session, and the user should be
     /// told which one they have chosen.
     var estimatedMinutes: Double {
-        let sweeps = Double(selectedTargets.count * plannedPositions)
-        let perSweep = sweepSeconds + 2.5          // gap, analysis, settling
+        // Each with its gap, analysis and settling.
+        let perPosition = selectedTargets.reduce(0.0) {
+            $0 + (levelCheck.setting(for: $1)?.seconds ?? sweepSeconds) + 2.5
+        }
         let perPositionMove = 25.0
-        let seconds = sweeps * perSweep + Double(plannedPositions) * perPositionMove
+        let seconds = Double(plannedPositions) * (perPosition + perPositionMove)
         return seconds / 60.0
     }
 }
@@ -1266,19 +1290,7 @@ struct RoomCorrectionSetupView: View {
                 .frame(width: 200)
                 Spacer()
             }
-            HStack {
-                Text("Sweep length")
-                    .frame(width: 130, alignment: .leading)
-                Slider(value: $model.sweepSeconds, in: 3...16, step: 1)
-                    .frame(width: 200)
-                Text("\(Int(model.sweepSeconds)) s")
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(width: 40, alignment: .leading)
-                Spacer()
-            }
-            note("You can stop after any completed position. A longer sweep improves "
-                 + "low-frequency signal to noise; a shorter one makes a large plan "
-                 + "practical.")
+            note("You can stop after any completed position.")
         }
     }
 

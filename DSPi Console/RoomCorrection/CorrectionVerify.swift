@@ -228,7 +228,7 @@ final class CorrectionVerifier: ObservableObject {
     private func verificationPlan(for speaker: Int,
                                   model: RoomCorrectionModel) throws -> MeasurementSession.SpeakerPlan {
         let role = model.targetRoles[speaker] ?? .fullRange
-        let sweep = try model.sweep(role: role)
+        let sweep = try model.sweep(for: speaker, role: role)
 
         switch model.mode {
         case .inputChannels:

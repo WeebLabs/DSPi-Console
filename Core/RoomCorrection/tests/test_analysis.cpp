@@ -5,6 +5,7 @@
 // moving null is recognised as unreliable, that a shared mode is not, and
 // that averaging does not let one deep cancellation dominate.
 #include <cmath>
+#include <random>
 #include <vector>
 
 #include "dspi_rc/analysis.hpp"
@@ -617,4 +618,133 @@ TEST_CASE(band_level_refuses_a_band_with_no_bins) {
                              200.0, 4000.0, &level) != DSPI_RC_OK);
     CHECK(dspi_rc_band_level(nullptr, grid.size(), 20.0, 20000.0, 24,
                              200.0, 4000.0, &level) != DSPI_RC_OK);
+}
+
+namespace {
+
+// A sweep through a perfect system, in white noise or below-band rumble.
+std::vector<double> noisySweep(const SweepSpec& spec, double noiseRms, bool rumble,
+                               unsigned seed) {
+    std::vector<double> samples = generatePlaybackBuffer(spec);
+    std::mt19937 engine(seed);
+    std::normal_distribution<double> normal(0.0, noiseRms);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const double t = static_cast<double>(i) / spec.sampleRateHz;
+        samples[i] += rumble ? noiseRms * (std::sin(19.5 * t) + std::sin(33.0 * t + 1.0))
+                             : normal(engine);
+    }
+    return samples;
+}
+
+SweepSpec shortSweep(double seconds, double amplitude) {
+    SweepSpec spec;
+    spec.sampleRateHz = 48000.0;
+    spec.startHz = 10.0;
+    spec.endHz = 21600.0;
+    spec.durationSeconds = seconds;
+    spec.amplitude = amplitude;
+    return spec;
+}
+
+struct Measured { std::vector<double> response, noise; };
+
+Measured measure(const SweepSpec& spec, const std::vector<double>& recording,
+                 const FrequencyGrid& grid) {
+    const ImpulseResponse ir = deconvolve(recording, spec);
+    return {frequencyDependentWindowedResponse(ir.samples, 48000.0, ir.peakIndex, grid, {}),
+            windowedResponseNoise(ir, spec, recording.size(), grid, {})};
+}
+
+double meanNoise(const Measured& m) {
+    double sum = 0.0;
+    for (double value : m.noise) sum += value;
+    return sum / static_cast<double>(m.noise.size());
+}
+
+}  // namespace
+
+TEST_CASE(noise_estimate_predicts_the_error_it_causes) {
+    // The whole level check rests on this: at a given distance from the noise,
+    // the response is wrong by a known amount.
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(30.0, 10000.0, 12);
+    const SweepSpec spec = shortSweep(3.0, 0.02);
+    double squared = 0.0, predicted = 0.0;
+    int count = 0;
+    for (unsigned seed = 1; seed <= 3; ++seed) {
+        const Measured m = measure(spec, noisySweep(spec, 0.02, false, seed), grid);
+        for (std::size_t i = 0; i < grid.size(); ++i) {
+            // Low enough for the noise to be a small error rather than all of it.
+            if (m.noise[i] > -12.0) continue;
+            squared += m.response[i] * m.response[i];
+            predicted += 0.5 * std::pow(8.686, 2.0) * std::pow(10.0, m.noise[i] / 10.0);
+            ++count;
+        }
+    }
+    CHECK(count > 60);
+    const double ratio = std::sqrt(squared / predicted);
+    CHECK(ratio > 0.7);
+    CHECK(ratio < 1.4);
+}
+
+TEST_CASE(noise_estimate_ignores_rumble_below_the_sweep) {
+    // Louder than the sweep, and of no consequence whatever.
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(30.0, 10000.0, 12);
+    const SweepSpec spec = shortSweep(3.0, 0.02);
+    const std::vector<double> clean = generatePlaybackBuffer(spec);
+    const std::vector<double> recording = noisySweep(spec, 0.02, true, 1);
+    double signal = 0.0, rumble = 0.0;
+    for (std::size_t i = 0; i < clean.size(); ++i) {
+        signal += clean[i] * clean[i];
+        rumble += (recording[i] - clean[i]) * (recording[i] - clean[i]);
+    }
+    CHECK(rumble > signal);
+
+    const Measured m = measure(spec, recording, grid);
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        CHECK(m.noise[i] < -15.0);
+        CHECK_NEAR(m.response[i], 0.0, 2.5);
+    }
+}
+
+TEST_CASE(noise_falls_with_a_louder_or_a_longer_sweep) {
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(30.0, 10000.0, 12);
+    const auto noise = [&](double seconds, double amplitude) {
+        const SweepSpec spec = shortSweep(seconds, amplitude);
+        return meanNoise(measure(spec, noisySweep(spec, 0.005, false, 5), grid));
+    };
+    const double base = noise(3.0, 0.02);
+    CHECK_NEAR(base - noise(3.0, 0.08), 12.04, 1.0);
+    CHECK_NEAR(base - noise(12.0, 0.02), 6.02, 1.5);
+}
+
+TEST_CASE(a_perfect_recording_has_next_to_no_noise) {
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(20.0, 16000.0, 12);
+    const SweepSpec spec = shortSweep(3.0, 0.1);
+    for (double value : measure(spec, generatePlaybackBuffer(spec), grid).noise) {
+        CHECK(value < -30.0);
+    }
+}
+
+TEST_CASE(noise_alone_does_not_pass_for_a_response) {
+    // A muted amplifier.  The peak search always finds something, and what it
+    // finds must not stand clear of the noise over any useful range.
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(20.0, 16000.0, 12);
+    const SweepSpec spec = shortSweep(3.0, 0.02);
+    const std::vector<double> sweep = generatePlaybackBuffer(spec);
+    for (unsigned seed = 1; seed <= 6; ++seed) {
+        std::vector<double> recording = noisySweep(spec, 0.01, false, seed);
+        double low = 0.0;
+        for (std::size_t i = 0; i < recording.size(); ++i) {
+            // Half white, half rumble, as rooms are.
+            const double white = recording[i] - sweep[i];
+            low += 0.005 * (white - low);
+            recording[i] = 0.1 * white + 5.0 * low;
+        }
+        const Measured m = measure(spec, recording, grid);
+        int clear = 0;
+        for (std::size_t i = 0; i < grid.size(); ++i) {
+            if (m.response[i] - m.noise[i] > 10.0) ++clear;
+        }
+        CHECK(clear < 12);
+    }
 }

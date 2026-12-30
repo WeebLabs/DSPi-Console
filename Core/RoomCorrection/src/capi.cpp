@@ -176,7 +176,8 @@ dspi_rc_status dspi_rc_analyze_capture(const dspi_rc_sweep_spec* spec,
                                        const float* recording, size_t recording_samples,
                                        double min_hz, double max_hz, int points_per_octave,
                                        double transition_hz,
-                                       double* out_magnitudes_db, size_t capacity,
+                                       double* out_magnitudes_db,
+                                       double* out_noise_db, size_t capacity,
                                        double* out_latency_seconds) {
     if (!spec || !recording || !out_magnitudes_db) {
         return fail(DSPI_RC_INVALID_ARGUMENT, "null argument");
@@ -201,6 +202,10 @@ dspi_rc_status dspi_rc_analyze_capture(const dspi_rc_sweep_spec* spec,
     const std::vector<double> response = frequencyDependentWindowedResponse(
         ir.samples, native.sampleRateHz, ir.peakIndex, grid, windowing);
     copyOut(response, out_magnitudes_db, capacity);
+    if (out_noise_db) {
+        copyOut(windowedResponseNoise(ir, native, recording_samples, grid, windowing),
+                out_noise_db, capacity);
+    }
     if (out_latency_seconds) *out_latency_seconds = ir.latencySeconds;
     return DSPI_RC_OK;
 }

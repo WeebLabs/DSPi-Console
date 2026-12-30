@@ -96,6 +96,8 @@ final class MeasurementRun: ObservableObject {
         switch session.state {
         case .preparingDevice: return "Preparing the device."
         case .restoringDevice: return "Restoring your settings."
+        case .checkingLevel(let speaker):
+            return "Setting the level for \(targetName(speaker))."
         case .capturing(_, let speaker): return "Sweeping \(targetName(speaker))."
         case .analyzing(_, let speaker): return "Analysing \(targetName(speaker))."
         default: return "Working."
@@ -128,6 +130,49 @@ final class MeasurementRun: ObservableObject {
                          weight: weight) }
     }
 
+    /// Find a level for every selected channel, then hand the device back.
+    func checkLevels(model: RoomCorrectionModel) {
+        guard canCapture(model: model),
+              let microphone = model.microphone,
+              let playbackDevice = model.playbackDevice else { return }
+
+        Task {
+            isRunning = true
+            errorMessage = nil
+            session.clearCancellation()
+            defer { isRunning = false }
+            if let problem = model.levelCheck.chainProblem(
+                before: microphone, hasMeasurements: !positions.isEmpty) {
+                errorMessage = problem
+                return
+            }
+            do {
+                try await prepare(model: model)
+                try await findLevels(for: model.speakerPlans(), model: model,
+                                     microphone: microphone, playbackDevice: playbackDevice)
+            } catch MeasurementSession.SessionError.cancelled {
+                // Stopped on request, which needs no explaining.
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            await finish()
+            // Gains can still be changed before the first position is measured.
+            if positions.isEmpty { model.clearGainBaseline() }
+        }
+    }
+
+    private func findLevels(for plans: [MeasurementSession.SpeakerPlan],
+                            model: RoomCorrectionModel,
+                            microphone: AudioDeviceInfo,
+                            playbackDevice: AudioDeviceInfo) async throws {
+        try await model.levelCheck.check(plans, microphone: microphone,
+                                         usualSeconds: model.sweepSeconds) { plan in
+            try await self.session.trial(plan, microphone: microphone,
+                                         microphoneChannel: model.microphoneChannel,
+                                         playbackDevice: playbackDevice)
+        }
+    }
+
     private func run(model: RoomCorrectionModel,
                      microphone: AudioDeviceInfo,
                      playbackDevice: AudioDeviceInfo,
@@ -135,6 +180,7 @@ final class MeasurementRun: ObservableObject {
                      weight: Double) async {
         isRunning = true
         errorMessage = nil
+        session.clearCancellation()
         currentPositionName = name
         defer {
             isRunning = false
@@ -154,7 +200,7 @@ final class MeasurementRun: ObservableObject {
         }
 
         do {
-            let plans = try model.speakerPlans()
+            var plans = try model.speakerPlans()
             speakersInPosition = plans.count
             speakersDone = 0
 
@@ -163,17 +209,41 @@ final class MeasurementRun: ObservableObject {
             // the snapshot is what the user gets back at the end.
             try await prepare(model: model)
 
-            try await session.measurePosition(name: name,
-                                              weight: weight,
-                                              plans: plans,
-                                              microphone: microphone,
-                                              microphoneChannel: model.microphoneChannel,
-                                              playbackDevice: playbackDevice,
-                                              calibration: model.calibration)
+            // Whatever the level check has not covered, because it was skipped or
+            // a channel was added since, is covered now.
+            let unchecked = model.levelCheck.unchecked(plans.map(\.speakerIndex),
+                                                       microphone: microphone)
+            if !unchecked.isEmpty {
+                try await findLevels(for: plans.filter { unchecked.contains($0.speakerIndex) },
+                                     model: model, microphone: microphone,
+                                     playbackDevice: playbackDevice)
+                let problems = model.levelProblems(blockingOnly: true)
+                guard problems.isEmpty else {
+                    errorMessage = problems.joined(separator: "\n")
+                    return
+                }
+                plans = try model.speakerPlans()
+            }
+
+            let position = try await session.measurePosition(name: name,
+                                                             weight: weight,
+                                                             plans: plans,
+                                                             microphone: microphone,
+                                                             microphoneChannel: model.microphoneChannel,
+                                                             playbackDevice: playbackDevice,
+                                                             calibration: model.calibration)
             if let problem = model.levelCheck.chainProblem(after: microphone) {
                 session.removePosition(at: positions.count - 1)
                 errorMessage = problem
                 return
+            }
+            for measurement in position.measurements where measurement.verdict.isUsable {
+                if let setting = measurement.setting {
+                    model.levelCheck.adopt(
+                        setting,
+                        lostBelowHz: measurement.quality.noiseMargin?.reliableFromHz(),
+                        for: measurement.speakerIndex)
+                }
             }
             speakersDone = speakersInPosition
             nextPositionName = ""
@@ -229,6 +299,7 @@ final class MeasurementRun: ObservableObject {
         Task {
             isRunning = true
             errorMessage = nil
+            session.clearCancellation()
             defer { isRunning = false }
             do {
                 // The device is handed back whenever this step is left, so a

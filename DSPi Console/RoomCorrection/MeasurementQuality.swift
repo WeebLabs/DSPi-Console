@@ -14,17 +14,13 @@ struct CaptureQuality: Equatable {
     /// Number of samples at or beyond full scale.
     var clippedSampleCount: Int = 0
 
-    /// Level of the pre-roll silence, which is the room plus the input chain.
-    var noiseFloorDbfs: Double = -120
-    /// Level of the swept portion.
-    var signalDbfs: Double = -120
-    /// Broadband signal-to-noise, in dB.
-    var signalToNoiseDb: Double = 0
+    /// Nothing at all arrived: a muted or misrouted microphone, since even a
+    /// silent room produces some noise.
+    var isSilent: Bool = false
 
-    /// Signal-to-noise per octave band. Low-frequency SNR is usually the
-    /// binding constraint in a real room and is invisible in the broadband
-    /// figure, which is dominated by the midrange.
-    var bandSignalToNoiseDb: [(centreHz: Double, snrDb: Double)] = []
+    /// How far the response stands above the noise. Known only once the sweep
+    /// has been deconvolved.
+    var noiseMargin: NoiseMargin?
 
     /// Fraction of the expected capture that actually arrived. Short of 1 means
     /// the recording was truncated, and the tail of the impulse response with it.
@@ -43,19 +39,14 @@ struct CaptureQuality: Equatable {
     var calibrationCoversRange: Bool = true
     var hasCalibration: Bool = true
 
-    static func == (lhs: CaptureQuality, rhs: CaptureQuality) -> Bool {
-        lhs.peakDbfs == rhs.peakDbfs
-            && lhs.clippedSampleCount == rhs.clippedSampleCount
-            && lhs.noiseFloorDbfs == rhs.noiseFloorDbfs
-            && lhs.signalDbfs == rhs.signalDbfs
-            && lhs.signalToNoiseDb == rhs.signalToNoiseDb
-            && lhs.completeness == rhs.completeness
-            && lhs.captureDropouts == rhs.captureDropouts
-            && lhs.playbackUnderruns == rhs.playbackUnderruns
-            && lhs.deviceClipped == rhs.deviceClipped
-            && lhs.calibrationCoversRange == rhs.calibrationCoversRange
-            && lhs.hasCalibration == rhs.hasCalibration
+    /// Something other than the room or the level spoiled the recording, so
+    /// playing the same sweep again is the cure.
+    var wasInterrupted: Bool {
+        captureDropouts > 0 || playbackUnderruns > 0
+            || completeness < QualityThresholds.standard.minimumCompleteness
     }
+
+    var clipped: Bool { clippedSampleCount > 0 || deviceClipped }
 }
 
 /// What to do with a capture.
@@ -85,35 +76,124 @@ enum QualityVerdict: Equatable {
 
 /// Thresholds, gathered so they are stated once and can be tuned together.
 struct QualityThresholds {
-    /// Below this the measurement is rejected outright.
-    var minimumSnrDb: Double = 15
-    /// Below this it is usable but flagged.
-    var recommendedSnrDb: Double = 30
+    /// Response over noise, in dB, below which a frequency is not corrected.
+    /// Noise moves a point by about 2 dB here.
+    var minimumSnrDb: Double = 10
+    /// What the level check aims for: about 1 dB a point, and half that once
+    /// several positions are averaged.
+    var targetSnrDb: Double = 15
     /// Peak above this risks clipping even if no sample actually hit full scale.
     var peakWarningDbfs: Double = -3
     /// Any less of the expected capture than this and the tail is gone.
     var minimumCompleteness: Double = 0.98
 
-    /// For a signal judged on its broadband level, with no processing gain to
-    /// come: the level check's noise burst, where what is measured is what the
-    /// analysis gets.
     static let standard = QualityThresholds()
+}
 
-    /// For a swept sine.
-    ///
-    /// The figure recorded here is the *raw broadband* ratio, which is not the
-    /// signal to noise of the finished measurement. Deconvolution concentrates
-    /// the sweep's energy at each frequency into the impulse response while the
-    /// noise stays spread across the whole recording, so a sweep of several
-    /// seconds gains tens of decibels over the raw number. Holding a sweep to a
-    /// noise burst's threshold rejects measurements that deconvolve cleanly.
-    ///
-    /// The honest quantity would be the signal to noise of the deconvolved
-    /// response, which the core does not currently report. Until it does, these
-    /// thresholds are set where the raw figure stops being recoverable rather
-    /// than where it would need to be if there were no processing gain.
-    static let sweep = QualityThresholds(minimumSnrDb: 6,
-                                         recommendedSnrDb: 20)
+/// How far one speaker's response stands above the noise, over the range it
+/// plays.
+///
+/// Compared after deconvolution, frequency by frequency. A comparison of raw
+/// recorded levels says very little: rooms rumble far below anything being
+/// measured, and a sweep recovers from well under the noise.
+struct NoiseMargin: Equatable {
+    struct Point: Equatable {
+        let hz: Double
+        let snrDb: Double
+    }
+
+    /// A third of an octave each, over the range the speaker plays and wherever
+    /// noise hides whether it does. Empty if it was not heard at all.
+    private(set) var points: [Point]
+    let isSubwoofer: Bool
+
+    var isHeard: Bool { !points.isEmpty }
+    var worst: Point? { points.min { $0.snrDb < $1.snrDb } }
+
+    /// Clear of the noise by this much, a frequency is certainly the speaker.
+    static let clearDb = 6.0
+    /// How far below its own level a speaker still counts as playing. The same
+    /// 6 dB that decides how far down it is corrected.
+    private static let rollOffDb = 6.0
+
+    /// Lowest frequency from which everything up is accurate enough, or nil if
+    /// all of it is.
+    func reliableFromHz(minimumSnrDb: Double = QualityThresholds.standard.minimumSnrDb)
+        -> Double? {
+        guard let last = points.lastIndex(where: { $0.snrDb < minimumSnrDb }) else { return nil }
+        return last + 1 < points.count ? points[last + 1].hz : .infinity
+    }
+
+    /// Losing the deepest bass leaves a correction worth having. Losing more
+    /// than that does not.
+    var isUsable: Bool {
+        isHeard && (reliableFromHz() ?? 0) <= (isSubwoofer ? 40 : 200)
+    }
+
+    /// The same speaker and room with a louder or longer sweep.
+    func raised(by db: Double) -> NoiseMargin {
+        var raised = self
+        raised.points = points.map { Point(hz: $0.hz, snrDb: $0.snrDb + db) }
+        return raised
+    }
+
+    /// Judged only from here up, once it is known the speaker plays nothing
+    /// lower: noise there costs the correction nothing.
+    func above(_ hz: Double) -> NoiseMargin {
+        NoiseMargin(points: points.filter { $0.hz >= hz * 0.99 }, isSubwoofer: isSubwoofer)
+    }
+
+    init(points: [Point], isSubwoofer: Bool = false) {
+        self.points = points
+        self.isSubwoofer = isSubwoofer
+    }
+
+    init(responseDb: [Double], noiseDb: [Double], frequencies: [Double],
+         sweptHz: ClosedRange<Double>, isSubwoofer: Bool) {
+        self.isSubwoofer = isSubwoofer
+        points = []
+        guard frequencies.count > 1, responseDb.count == frequencies.count,
+              noiseDb.count == frequencies.count else { return }
+
+        // The ends of a sweep are faded, and above 16 kHz nothing depends on it.
+        let low = max(20, sweptHz.lowerBound * 1.15)
+        let high = min(16000, sweptHz.upperBound * 0.85)
+        let perOctave = 1 / log2(frequencies[1] / frequencies[0])
+        let reach = max(1, Int((perOctave / 6).rounded()))
+
+        // The noise is already an average over a third of an octave. The response
+        // includes it, so it comes off again.
+        let power = responseDb.map { pow(10, $0 / 10) }
+        struct Band { let hz, signal, noise: Double }
+        let bands: [Band] = frequencies.indices.compactMap { index in
+            guard frequencies[index] >= low, frequencies[index] <= high else { return nil }
+            let span = max(0, index - reach)...min(power.count - 1, index + reach)
+            let total = power[span].reduce(0, +) / Double(span.count)
+            let noise = pow(10, noiseDb[index] / 10)
+            return Band(hz: frequencies[index],
+                        signal: 10 * log10(max(total - noise, noise * 0.03, 1e-60)),
+                        noise: noiseDb[index])
+        }
+        func isClear(_ band: Band) -> Bool { band.signal - band.noise >= Self.clearDb }
+
+        // The strongest click in plain noise can look like a response over a
+        // narrow range, never over a whole octave.
+        let clear = bands.filter(isClear).map(\.signal)
+        guard let top = clear.max(), Double(clear.count) >= perOctave else { return }
+        let playing = clear.filter { $0 > top - 20 }.sorted()
+        let floor = playing[playing.count / 2] - Self.rollOffDb
+
+        func plays(_ band: Band) -> Bool { isClear(band) && band.signal >= floor }
+        func isHidden(_ band: Band) -> Bool {
+            !isClear(band) && band.noise + Self.clearDb >= floor
+        }
+        guard var first = bands.firstIndex(where: plays),
+              var last = bands.lastIndex(where: plays) else { return }
+        while first > 0, isHidden(bands[first - 1]) { first -= 1 }
+        while last < bands.count - 1, isHidden(bands[last + 1]) { last += 1 }
+        points = bands[first...last].filter { plays($0) || isHidden($0) }
+            .map { Point(hz: $0.hz, snrDb: $0.signal - $0.noise) }
+    }
 }
 
 // MARK: - Analysis
@@ -147,7 +227,10 @@ enum MeasurementQualityAnalyzer {
             quality.calibrationCoversRange = false
         }
 
-        guard !recording.isEmpty, captureSampleRate > 0 else { return quality }
+        guard !recording.isEmpty, captureSampleRate > 0 else {
+            quality.isSilent = true
+            return quality
+        }
 
         // Expected length is computed at the *capture* rate, not the playback
         // rate. The two devices are independent, and using the wrong one would
@@ -167,24 +250,8 @@ enum MeasurementQualityAnalyzer {
         }
         quality.peakDbfs = dbfs(Double(peak))
         quality.clippedSampleCount = clipped
-
-        let noiseEnd = min(recording.count, Int(sweep.preRollSeconds * captureSampleRate))
-        let noise = Array(recording[0..<max(0, noiseEnd)])
-        let signalStart = noiseEnd
-        let signalEnd = min(recording.count,
-                            signalStart + Int(sweep.durationSeconds * captureSampleRate))
-        let signal = signalStart < signalEnd ? Array(recording[signalStart..<signalEnd]) : []
-
-        quality.noiseFloorDbfs = dbfs(rms(noise))
-        quality.signalDbfs = dbfs(rms(signal))
-        quality.signalToNoiseDb = quality.signalDbfs - quality.noiseFloorDbfs
-
-        if !noise.isEmpty && !signal.isEmpty {
-            quality.bandSignalToNoiseDb = octaveBandSnr(signal: signal,
-                                                        noise: noise,
-                                                        sampleRate: captureSampleRate,
-                                                        range: analysisRange)
-        }
+        // Far below the self-noise of any microphone.
+        quality.isSilent = peak < 1e-6
 
         return quality
     }
@@ -194,10 +261,11 @@ enum MeasurementQualityAnalyzer {
     /// Failures are the conditions under which the measurement does not
     /// describe the room; warnings are conditions under which it does, but less
     /// well than it could.
-    /// Defaults to the sweep thresholds, because every caller here is judging a
-    /// sweep. The level check passes `.standard` explicitly for its noise burst.
     static func verdict(for quality: CaptureQuality,
-                        thresholds: QualityThresholds = .sweep) -> QualityVerdict {
+                        thresholds: QualityThresholds = .standard) -> QualityVerdict {
+        if quality.isSilent {
+            return .fail(["The microphone produced no audio. Check that it is not muted."])
+        }
         var failures: [String] = []
         var warnings: [String] = []
 
@@ -222,19 +290,18 @@ enum MeasurementQualityAnalyzer {
             failures.append("Only \(percent)% of the expected recording arrived, so the tail of "
                             + "the response is missing.")
         }
-        if quality.signalToNoiseDb < thresholds.minimumSnrDb {
-            failures.append(String(format: "The sweep was only %.0f dB above the noise floor, "
-                                   + "which is too little for the deconvolution to recover a "
-                                   + "clean response. Raise the level, raise the microphone "
-                                   + "gain, or quieten the room.", quality.signalToNoiseDb))
+        if let margin = quality.noiseMargin, !margin.isUsable {
+            failures.append(margin.isHeard
+                            ? "Room noise drowned out too much of this sweep. Turn the volume "
+                                + "up or quieten the room, then measure it again."
+                            : "The microphone did not hear this channel.")
         }
 
         if failures.isEmpty {
-            if quality.signalToNoiseDb < thresholds.recommendedSnrDb {
-                warnings.append(String(format: "The sweep was %.0f dB above the noise floor. "
-                                       + "%.0f dB or more gives the deepest bass more margin, "
-                                       + "though the sweep recovers a good deal below that.",
-                                       quality.signalToNoiseDb, thresholds.recommendedSnrDb))
+            if let from = quality.noiseMargin?.reliableFromHz(
+                minimumSnrDb: thresholds.minimumSnrDb) {
+                warnings.append(String(format: "Room noise hid the bass below %.0f Hz, so it "
+                                       + "will be left uncorrected.", from))
             }
             if quality.peakDbfs > thresholds.peakWarningDbfs {
                 warnings.append(String(format: "The input peaked at %.1f dBFS, close to clipping.",
@@ -248,16 +315,6 @@ enum MeasurementQualityAnalyzer {
                                 + "outside it the last known value is held rather than "
                                 + "extrapolated.")
             }
-            // Low-frequency SNR is usually the binding constraint and is
-            // invisible in the broadband figure, which the midrange dominates.
-            if let worst = quality.bandSignalToNoiseDb
-                .filter({ $0.centreHz <= 125 })
-                .min(by: { $0.snrDb < $1.snrDb }),
-               worst.snrDb < thresholds.recommendedSnrDb {
-                warnings.append(String(format: "Signal-to-noise at %.0f Hz is only %.0f dB, so "
-                                       + "the bass correction will be less reliable than the rest.",
-                                       worst.centreHz, worst.snrDb))
-            }
         }
 
         if !failures.isEmpty { return .fail(failures) }
@@ -267,141 +324,7 @@ enum MeasurementQualityAnalyzer {
 
     // MARK: - Signal helpers
 
-    static func rms(_ samples: [Float]) -> Double {
-        guard !samples.isEmpty else { return 0 }
-        var sum = 0.0
-        for sample in samples { sum += Double(sample) * Double(sample) }
-        return (sum / Double(samples.count)).squareRoot()
-    }
-
     static func dbfs(_ amplitude: Double) -> Double {
         amplitude <= 1e-12 ? -120 : 20 * log10(amplitude)
-    }
-
-    /// Per-octave signal-to-noise.
-    ///
-    /// Uses the app's existing verified biquad design rather than a new filter
-    /// implementation: a second-order high-pass and low-pass in cascade give a
-    /// serviceable octave band, and reusing `DSPMath` means this cannot drift
-    /// from the filter maths the rest of the app already trusts.
-    static func octaveBandSnr(signal: [Float],
-                              noise: [Float],
-                              sampleRate: Double,
-                              range: ClosedRange<Double>) -> [(centreHz: Double, snrDb: Double)] {
-        var results: [(centreHz: Double, snrDb: Double)] = []
-        var centre = 31.25
-        while centre <= range.upperBound && centre < sampleRate * 0.4 {
-            defer { centre *= 2 }
-            guard centre >= range.lowerBound else { continue }
-
-            let low = centre / sqrt(2.0)
-            let high = min(centre * sqrt(2.0), sampleRate * 0.45)
-            guard high > low else { continue }
-
-            let signalLevel = rms(bandpass(signal, lowHz: low, highHz: high, sampleRate: sampleRate))
-            let noiseLevel = rms(bandpass(noise, lowHz: low, highHz: high, sampleRate: sampleRate))
-            results.append((centre, dbfs(signalLevel) - dbfs(noiseLevel)))
-        }
-        return results
-    }
-
-    private static func bandpass(_ samples: [Float],
-                                 lowHz: Double,
-                                 highHz: Double,
-                                 sampleRate: Double) -> [Float] {
-        guard !samples.isEmpty else { return [] }
-        var highPass = FilterParams()
-        highPass.type = .highPass
-        highPass.freq = Float(lowHz)
-        highPass.q = 0.707
-
-        var lowPass = FilterParams()
-        lowPass.type = .lowPass
-        lowPass.freq = Float(highHz)
-        lowPass.q = 0.707
-
-        var output = apply(highPass, to: samples, sampleRate: sampleRate)
-        output = apply(lowPass, to: output, sampleRate: sampleRate)
-        return output
-    }
-
-    /// Transposed direct form II, matching the structure the device runs.
-    private static func apply(_ params: FilterParams,
-                              to samples: [Float],
-                              sampleRate: Double) -> [Float] {
-        let coefficients = DSPMath.calculateCoefficients(p: params, rate: sampleRate)
-        var z1 = 0.0
-        var z2 = 0.0
-        var output = [Float](repeating: 0, count: samples.count)
-        for index in 0..<samples.count {
-            let x = Double(samples[index])
-            let y = coefficients.b0 * x + z1
-            z1 = coefficients.b1 * x - coefficients.a1 * y + z2
-            z2 = coefficients.b2 * x - coefficients.a2 * y
-            output[index] = Float(y)
-        }
-        return output
-    }
-}
-
-// MARK: - Level check
-
-/// The pre-measurement level check.
-///
-/// Its job is to stop an invalid or unsafe session before it starts, which is
-/// cheaper for the user than discovering after nine positions that everything
-/// clipped.
-struct LevelCheckResult: Equatable {
-    var noiseFloorDbfs: Double
-    var peakDbfs: Double
-    var rmsDbfs: Double
-    var estimatedSnrDb: Double
-    var clipped: Bool
-
-    /// Headroom between the current peak and full scale.
-    var headroomDb: Double { -peakDbfs }
-}
-
-enum LevelCheck {
-    /// Measure the room's noise floor from a silent capture.
-    static func noiseFloor(from samples: [Float]) -> Double {
-        MeasurementQualityAnalyzer.dbfs(MeasurementQualityAnalyzer.rms(samples))
-    }
-
-    /// Assess a test-tone capture against a previously measured noise floor.
-    static func assess(toneSamples: [Float], noiseFloorDbfs: Double) -> LevelCheckResult {
-        var peak: Float = 0
-        var clipped = false
-        for sample in toneSamples {
-            let magnitude = abs(sample)
-            if magnitude > peak { peak = magnitude }
-            if magnitude >= 0.999 { clipped = true }
-        }
-        let rmsDbfs = MeasurementQualityAnalyzer.dbfs(MeasurementQualityAnalyzer.rms(toneSamples))
-        return LevelCheckResult(noiseFloorDbfs: noiseFloorDbfs,
-                                peakDbfs: MeasurementQualityAnalyzer.dbfs(Double(peak)),
-                                rmsDbfs: rmsDbfs,
-                                estimatedSnrDb: rmsDbfs - noiseFloorDbfs,
-                                clipped: clipped)
-    }
-
-    /// Suggest a playback level change.
-    ///
-    /// Returns a delta in dB rather than an absolute level, because the
-    /// relationship between playback level and captured level depends on the
-    /// amplifier, the speaker and the room, none of which we know.
-    static func suggestedLevelChangeDb(for result: LevelCheckResult,
-                                       thresholds: QualityThresholds = .standard) -> Double? {
-        if result.clipped { return -6 }
-        // Aim for a comfortable peak, but never suggest an increase that would
-        // clip: headroom is the binding constraint, not SNR.
-        if result.estimatedSnrDb < thresholds.recommendedSnrDb {
-            let wanted = thresholds.recommendedSnrDb - result.estimatedSnrDb
-            let available = max(0, result.headroomDb - 6)
-            let increase = min(wanted, available)
-            return increase >= 1 ? increase : nil
-        }
-        if result.peakDbfs > thresholds.peakWarningDbfs { return -3 }
-        return nil
     }
 }

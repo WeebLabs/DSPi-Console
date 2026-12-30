@@ -27,8 +27,9 @@ reason if it moves.
 
 ## 2. Order of the wizard
 
-1. **Setup, Level Check.** The level check measures the noise floor and sets
-   the sweep level. The sweeps play at the level it settled on.
+1. **Setup, Level Check.** The level check finds the level and length each
+   channel's sweep needs. They can differ between channels, because the
+   analysis divides both out.
 2. **Measurements**, with crossovers off. After the first position, a speaker
    or subwoofer more than 3 dB below the others is named, because the fix is
    its own volume control and turning that invalidates every sweep taken before

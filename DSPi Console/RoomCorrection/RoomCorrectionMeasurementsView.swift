@@ -293,15 +293,15 @@ struct RoomCorrectionMeasurementsView: View {
                     // Name what failed and why: "3 failed" on its own tells the
                     // user there is a problem without telling them anything
                     // they can act on.
-                    ForEach(position.failures) { failure in
+                    ForEach(position.measurements.filter(needsAttention)) { measurement in
                         HStack(spacing: 6) {
-                            Text(model.targetName(failure.speakerIndex))
+                            Text(model.targetName(measurement.speakerIndex))
                                 .font(.system(size: 10, weight: .medium))
                                 .frame(width: 110, alignment: .leading)
-                            Text(failure.verdict.messages.first ?? "Unusable capture.")
+                            Text(measurement.verdict.messages.first ?? "Unusable capture.")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
-                            Button("Retry") { run.retry(failure, in: index, model: model) }
+                            Button("Retry") { run.retry(measurement, in: index, model: model) }
                                 .controlSize(.small)
                                 .disabled(run.isRunning)
                             Spacer()
@@ -315,6 +315,11 @@ struct RoomCorrectionMeasurementsView: View {
                 .controlSize(.small)
                 .disabled(run.isRunning)
         }
+    }
+
+    /// Failed, or lost some of its bass to noise.
+    private func needsAttention(_ measurement: MeasurementSession.SpeakerMeasurement) -> Bool {
+        !measurement.verdict.isUsable || measurement.quality.noiseMargin?.reliableFromHz() != nil
     }
 
     // MARK: - Footer

@@ -190,18 +190,26 @@ Remember calibration-file selection per stable microphone UID. Do not copy the u
 
 ### 5.4 Level check
 
-Level Check prevents most invalid and unsafe sessions:
+The level check finds how loud and how long each channel's sweep has to be. It is automatic: the user is asked for something only when a physical change is needed.
 
-1. Capture two seconds of room noise.
-2. With an explicit **Play Level Check** action, play host-generated band-limited pink noise through one representative selected speaker, using the same playback path the sweeps will use.
-3. Start at a conservative playback level, default `-40 dBFS`, and let the user increase it up to the session sweep level.
-4. Default sweep peak level is `-20 dBFS`; expose a range of `-30…-12 dBFS` in the normal UI. An Advanced control may permit a wider range with a warning.
-5. Show microphone peak, RMS, estimated signal-to-noise ratio, and DSPi clip flags.
-6. Require no clipping and recommend at least 30 dB broadband SNR. Permit continuation below the recommendation with a warning, not below a hard validity floor of 15 dB.
+1. **Check Levels** plays a 3 s sweep through each selected channel, over the same path as the measurements, starting at `-36 dBFS` for every channel. If that is not enough it goes up by at most 12 dB at a time.
+2. Every sweep measures its own noise, per frequency, from the part of its deconvolved recording after the room has gone quiet. This figure is on the same scale as the response, so it includes what the sweep gains in analysis and ignores noise outside the measured band, such as infrasonic rumble. A broadband SNR does neither, and asks for far more level than accuracy needs.
+3. The goal is 15 dB in the worst third-octave the speaker plays, about 1 dB of error per point. 10 dB, about 2 dB of error, is the minimum.
+4. The quietest setting that reaches the goal is used. The order is: level up to `-20 dBFS`, then length up to 16 s, then level up to `-12 dBFS`. The microphone keeps 6 dB of headroom.
+5. A speaker is judged only where it plays, so the natural end of its range is not reported as noise.
 
-The app must not automatically raise master volume or output gain. It may tell the user to set their normal listening volume. Stop output immediately if the microphone input or DSPi reports clipping.
+The user is told only about what the app cannot put right:
 
-**The microphone is captured at unity gain, not at whatever the system input slider happens to be.** Every dBFS figure in this feature - the noise floor, headroom, SNR, and the per-channel levels the balance pass compares - is silently scaled by that slider, which the user may never have set deliberately and which other applications move on their own. A campaign calibrated at 40% is not the one calibrated at 100%, and nothing downstream can tell the difference. So on taking the noise floor the input volume is set to unity and held there.
+- **the microphone is silent**: it is muted or not connected;
+- **a channel is not heard**: its amplifier is off or turned down;
+- **a channel is too loud** even at the lowest level;
+- **room noise covers the bass**: how much more volume would fix it, when the microphone has room for that. The user may carry on, and that bass is left uncorrected.
+
+Measuring checks any channel that has not been checked. A measurement that comes out noisy, clipped or interrupted is repeated with a corrected setting, up to three attempts in all, and the best one is kept.
+
+The app must not raise master volume or output gain. It tells the user to set their normal listening volume.
+
+**The microphone is captured at unity gain, not at whatever the system input slider happens to be.** Every dBFS figure in this feature - headroom, noise, and the per-channel levels the balance pass compares - is silently scaled by that slider, which the user may never have set deliberately and which other applications move on their own. A campaign calibrated at 40% is not the one calibrated at 100%, and nothing downstream can tell the difference. So before the first test sweep the input volume is set to unity and held there.
 
 Unity means 0 dB, not the top of the control. A device with an input preamp puts positive gain at the top of its range and measuring into that spends headroom for nothing. Where the device publishes a decibel scale, the 0 dB position is used; where it publishes only an opaque `0…1` scalar, full scale is the only position that is certainly not attenuating. A muted input is unmuted. Three cases, all of which the screen must state:
 
@@ -221,28 +229,27 @@ Each position is a transaction:
 
 1. User places the mic and presses **Measure Position**.
 2. Capture begins before playback starts.
-3. Measure the room-noise floor.
-4. For each selected speaker, render one logarithmic sweep into that speaker's channel slot and play it once through the DSPi, with all other slots silent.
-5. Keep a silent pre-roll and post-roll around the sweep.
-6. Stop capture after the last response tail.
-7. Analyze every channel and show pass/warn/fail results.
-8. Accept the position only when every selected channel has a valid measurement; alternatively let the user retry just a failed channel.
+3. For each selected speaker, render one logarithmic sweep into that speaker's channel slot and play it once through the DSPi, with all other slots silent.
+4. Keep a silent pre-roll and post-roll around the sweep.
+5. Stop capture after the last response tail.
+6. Analyze every channel, noise included, and show pass/warn/fail results.
+7. Accept the position only when every selected channel has a valid measurement; alternatively let the user retry just a failed channel.
 
 Because playback is now a host responsibility, a stalled or glitching output stream is a measurement failure mode rather than a device concern. Underruns, dropped buffers, App Nap, and a mid-session format change must all be detected and must invalidate the affected sweep rather than quietly degrading it. Suppress App Nap for the duration of a session.
 
-Default sweep plan:
+Default sweep plan. In a noisy room the level check lengthens a channel's sweep, up to 16 s:
 
 | Role | Analysis range | Sweep range | Duration |
 |---|---:|---:|---:|
 | Full range | 20 Hz–20 kHz | 10 Hz–22 kHz | 8 s |
 | Bass limited | 20 Hz–20 kHz | 10 Hz–22 kHz | 8 s |
-| Subwoofer | 10 Hz–500 Hz | 5 Hz–1 kHz | 12 s |
+| Subwoofer | 10 Hz–500 Hz | 5 Hz–1 kHz | 8 s |
 
 The actual upper limit must remain below the Nyquist limit of the configured CoreAudio mode. Sweep ranges are advanced settings. Crossovers follow section 4.3. Sweeps are played once each; repeated sweeps at one position are separate captures and are never coherently averaged without explicit alignment.
 
 The sweep is authored at the device's configured rate so CoreAudio performs no rate conversion on the way out. Verify that before the first sweep and abort with a clear explanation if it cannot be satisfied, rather than measuring against a reference the device did not actually emit.
 
-**Session duration should be shown before the user commits to a plan.** Elapsed time scales as positions times channels times sweep length plus per-position mic movement. A five-position, two-channel session is a few minutes and unremarkable. A nine-output RP2350 system at twenty-one positions is roughly 189 sweeps and over half an hour of continuous work, which is a very different proposition and one the user should not discover partway through. Display the estimate on the Setup and Measurements screens, and let the plan and sweep duration be adjusted in response to it. This is also the argument for allowing shorter sweeps on large plans: the low-frequency signal-to-noise cost of a shorter sweep is often a better trade than a session the user abandons.
+**Session duration should be shown before the user commits to a plan.** Elapsed time scales as positions times channels times sweep length plus per-position mic movement. A five-position, two-channel session is a few minutes and unremarkable. A nine-output RP2350 system at twenty-one positions is roughly 189 sweeps and over half an hour of continuous work, which is a very different proposition and one the user should not discover partway through. Display the estimate on the Setup and Measurements screens, and let the plan be adjusted in response to it. Sweep length is not offered as a setting, because the level check already uses no more than the room needs.
 
 After the first accepted position, show both **Measure Next Position** and **Finish Measurements**. Finishing before the selected plan count is always allowed. With only one position, explain that correction will be optimized for a small listening area and will be less protected against local nulls.
 
@@ -254,7 +261,7 @@ Do not reduce validity to a single green check. Retain and display:
 
 - input peak and clipping count;
 - DSPi clip state during the sweep;
-- broadband and per-band SNR;
+- response over noise, per frequency;
 - detected sweep start/end and capture completeness;
 - estimated sample-rate mismatch/time stretch;
 - dropouts or discontinuities;
@@ -421,7 +428,7 @@ For each channel and position:
 
 **Frequency-dependent windowing (step 4).** Windowing and smoothing are not interchangeable and the pipeline needs both. A fixed gate applied across the whole band either truncates the modal decay that dominates the low frequencies or leaves the full reflection pattern in the high frequencies. Frequency-dependent windowing resolves this by making the effective window length a constant number of periods: long in absolute time at low frequencies, short at high frequencies. A window of roughly 6 to 15 cycles is the conventional range; start at the wider end, because an over-tight window discards real speaker behavior along with the reflections.
 
-Below the transition frequency (section 6.5) the window should approach the full measured response, so that room gain and modal behavior are represented as the listener actually experiences them at steady state. Above it, the window tightens toward the cycle-based rule.
+Below the transition frequency (section 6.5) the window should hold the whole modal decay, so that room gain and modal behavior are represented as the listener actually experiences them at steady state. It reaches 1.5 s after the peak and no further: later than that a recording holds only noise, which would cost level for nothing. Above it, the window tightens toward the cycle-based rule.
 
 Doing this before smoothing matters: windowing removes seat-specific reflection structure in the time domain, where it actually lives, whereas smoothing merely averages it away in the frequency domain and blurs genuine narrow speaker features at the same time. Applying windowing first means the subsequent smoothing has less work to do and destroys less real information.
 

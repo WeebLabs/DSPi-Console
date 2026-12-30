@@ -22,6 +22,9 @@ final class LevelMatchingWizardTests: XCTestCase {
         /// What the room adds at each microphone position.
         var modes: [Int: [[FilterParams]]] = [:]
         var position = 0
+        /// Rumble falling 12 dB an octave from 20 Hz, and what lies below that.
+        var rumble = 0.0
+        var infrasonic = 0.0
         /// The microphone, wrong in the bass and uncalibrated.
         var microphone: [FilterParams] = []
 
@@ -30,6 +33,8 @@ final class LevelMatchingWizardTests: XCTestCase {
         var overloadCount = 0
         private(set) var loudestPeak: Float = 0
         private(set) var heard: [Set<Int>] = []
+        /// Called while a sweep plays.
+        var onPlay: (() -> Void)?
         private var recording: [Float] = []
 
         init(vm: DSPViewModel) { self.vm = vm }
@@ -37,6 +42,12 @@ final class LevelMatchingWizardTests: XCTestCase {
         func start(device: AudioDeviceInfo, channelIndex: Int) throws { isRunning = true }
         func stop() -> [Float] { isRunning = false; return recording }
         func peakAndReset() -> Float { 0.1 }
+
+        /// Leave the level check out of what the sweeps are judged by.
+        func forget() {
+            heard = []
+            loudestPeak = 0
+        }
 
         /// Everything between a program input and the air for one output.
         func chain(input: Int, output: Int) -> (db: Double, bands: [FilterParams])? {
@@ -65,10 +76,17 @@ final class LevelMatchingWizardTests: XCTestCase {
                 for index in air.indices { air[index] += signal[index] }
             }
             heard.append(reached)
+            onPlay?()
             var state: UInt64 = 88172645463325252
+            state &+= UInt64(heard.count) &* 0x9E3779B97F4A7C15
+            var low = 0.0, lower = 0.0, phase = 0.0
             recording = air.map {
                 state ^= state << 13; state ^= state >> 7; state ^= state << 17
-                return Float($0 + Double(Int64(bitPattern: state)) / Double(Int64.max) * 1e-5)
+                let white = Double(Int64(bitPattern: state)) / Double(Int64.max)
+                low += 0.00262 * (white - low)
+                lower += 0.00262 * (low - lower)
+                phase += 2 * .pi * 4 / 48000
+                return Float($0 + white * 1e-5 + lower * 40 * rumble + sin(phase) * infrasonic)
             }
         }
 
@@ -236,7 +254,7 @@ final class LevelMatchingWizardTests: XCTestCase {
                                 outputChannels: 8, nominalSampleRate: 48000,
                                 supportedSampleRates: rates)]),
             levelCheck: LevelCheckController(
-                capture: room, playback: speakers, chainGuard: sentry,
+                chainGuard: sentry,
                 microphoneGain: MicrophoneGain(control: FixedGain())),
             run: MeasurementRun(session: MeasurementSession(
                 capture: room, playback: speakers, preparation: preparation)))
@@ -250,13 +268,25 @@ final class LevelMatchingWizardTests: XCTestCase {
 
     // MARK: - Steps
 
+    private func untilIdle() async throws {
+        let deadline = Date().addingTimeInterval(120)
+        repeat { try await Task.sleep(nanoseconds: 20_000_000) }
+        while model.run.isRunning && Date() < deadline
+        XCTAssertFalse(model.run.isRunning)
+    }
+
+    private func checkLevels() async throws {
+        model.run.checkLevels(model: model)
+        try await untilIdle()
+        XCTAssertNil(model.run.errorMessage)
+        room.forget()
+    }
+
     private func measure(positions: Int = 3, from first: Int = 0) async throws {
         for position in first..<positions {
             room.position = position
             model.run.capture(model: model)
-            let deadline = Date().addingTimeInterval(40)
-            repeat { try await Task.sleep(nanoseconds: 20_000_000) }
-            while model.run.isRunning && Date() < deadline
+            try await untilIdle()
             XCTAssertNil(model.run.errorMessage)
             XCTAssertEqual(model.run.usablePositionCount, position + 1)
         }
@@ -305,11 +335,14 @@ final class LevelMatchingWizardTests: XCTestCase {
         let gainsBefore = vm.outputGainDB
         let routingBefore = vm.matrixRouting
 
+        try await checkLevels()
+        XCTAssertEqual(vm.matrixRouting, routingBefore, "the check hands the device back")
+        XCTAssertTrue(model.levelProblems().isEmpty, "\(model.levelProblems())")
+        let levels = [0, 1, 8].compactMap { model.levelCheck.setting(for: $0)?.levelDbfs }
         try await measure()
         XCTAssertEqual(room.heard, Array(repeating: [[0], [1], [8]], count: 3).flatMap { $0 },
-                       "one speaker at a time")
-        XCTAssertEqual(20 * log10(Double(room.loudestPeak)),
-                       model.levelCheck.playbackLevelDbfs, accuracy: 0.2)
+                       "one speaker at a time, and none of them twice")
+        XCTAssertEqual(20 * log10(Double(room.loudestPeak)), levels.max() ?? 0, accuracy: 0.2)
         XCTAssertEqual(vm.matrixRouting, routingBefore)
         XCTAssertEqual(vm.outputGainDB, gainsBefore)
         XCTAssertEqual(CrossoverPlan.highPassHz(model.liveCrossover(0)), 100,
@@ -403,6 +436,7 @@ final class LevelMatchingWizardTests: XCTestCase {
         model.modeChanged()
         model.selectedTargets = [0, 1]
 
+        try await checkLevels()
         try await measure()
         XCTAssertEqual(room.heard, Array(repeating: [[0, 8], [1, 8]], count: 3).flatMap { $0 })
         model.calculate()
@@ -417,5 +451,65 @@ final class LevelMatchingWizardTests: XCTestCase {
         let verifier = try await verify(plans)
         XCTAssertTrue(verifier.levelAgreement?.passes ?? false,
                       verifier.levelAgreement?.summary ?? "")
+    }
+
+    func testANoisyRoomIsHandledWithoutAsking() async throws {
+        // A living room, with rumble below hearing that is louder than any of
+        // the sweeps. The old check wanted this at full volume or not at all.
+        room.rumble = 0.012
+        room.infrasonic = 0.1
+        room.gainDb = [0: -6, 1: -1, 8: 6]
+        model.mode = .outputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1, 8]
+        model.targetRoles[8] = .subwoofer
+
+        // Straight to the measurements: the level is found on the way.
+        try await measure()
+        print("wizard: noisy \(model.levelCheck.findings) loudest \(room.loudestPeak)")
+        XCTAssertTrue(model.levelProblems().isEmpty, "\(model.levelProblems())")
+        XCTAssertLessThanOrEqual(20 * log10(Double(room.loudestPeak)), -11.9)
+        XCTAssertTrue(model.run.positions.allSatisfy(\.isComplete))
+
+        model.calculate()
+        await apply(model.applyPlans(for: [0, 1, 8]))
+        let left = trueLevel(0, 0, 200...4000), right = trueLevel(1, 1, 200...4000)
+        let shared = 60.0...110.0
+        let mains = (trueLevel(0, 0, shared, crossover: false)
+                     + trueLevel(1, 1, shared, crossover: false)) / 2
+        let bass = trueLevel(0, 8, shared, crossover: false)
+        print("wizard: noisy L \(left) R \(right) mains \(mains) sub \(bass)")
+        XCTAssertEqual(left, right, accuracy: 0.3)
+        XCTAssertEqual(bass, mains, accuracy: 1.0)
+    }
+
+    func testStoppingTheLevelCheckHandsTheDeviceBack() async throws {
+        model.mode = .outputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1, 8]
+        let routing = vm.matrixRouting
+        room.onPlay = { [model] in model?.run.cancel() }
+        model.run.checkLevels(model: model)
+        try await untilIdle()
+        XCTAssertEqual(room.heard.count, 1, "nothing may play after Stop")
+        XCTAssertNil(model.run.errorMessage)
+        XCTAssertNil(model.levelCheck.checking)
+        XCTAssertEqual(vm.matrixRouting, routing)
+    }
+
+    func testADeadAmplifierStopsTheMeasurementAndSaysWhich() async throws {
+        room.gainDb[1] = nil
+        model.mode = .outputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1]
+        model.run.capture(model: model)
+        try await untilIdle()
+        XCTAssertTrue(model.run.positions.isEmpty)
+        XCTAssertTrue(model.run.errorMessage?.contains(model.targetName(1)) ?? false,
+                      model.run.errorMessage ?? "nothing said")
+
+        // Switched on, the same button carries on from there.
+        room.gainDb[1] = 5
+        try await measure(positions: 1)
     }
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 
 namespace dspi_rc {
 namespace {
@@ -84,6 +85,56 @@ double weightedMedianOf(std::vector<std::pair<double, double>> pairs) {
 // Windowing
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// The window one frequency is read through, as half-lengths either side of the
+// peak.  Shared, so the noise is estimated for exactly the window used.
+struct ResponseWindow {
+    std::size_t before = 0;
+    std::size_t after = 0;
+    double flat = 0.0;  // Fraction of `after` left untapered.
+
+    double weight(std::size_t index, std::size_t peakIndex) const {
+        const bool early = index < peakIndex;
+        const double normalized = early
+            ? static_cast<double>(peakIndex - index) / static_cast<double>(before)
+            : static_cast<double>(index - peakIndex) / static_cast<double>(after);
+        if (normalized >= 1.0) return 0.0;
+        const double level = early ? 0.0 : flat;
+        // Half-Hann, so truncation does not ring.  A rectangular cut would leak
+        // the discontinuity across the spectrum and look like response detail.
+        return normalized <= level
+            ? 1.0
+            : 0.5 * (1.0 + std::cos(kPi * (normalized - level) / (1.0 - level)));
+    }
+
+    // Sum of the squared weights: 3/8 of a half-Hann, all of the flat part.
+    double energy() const {
+        return 0.375 * static_cast<double>(before)
+             + (flat + 0.375 * (1.0 - flat)) * static_cast<double>(after);
+    }
+};
+
+ResponseWindow windowFor(double f, double sampleRateHz, const WindowingConfig& config) {
+    const auto toSamples = [&](double seconds) {
+        return static_cast<std::size_t>(std::llround(seconds * sampleRateHz));
+    };
+    // Below the transition the far side opens to the room's whole decay,
+    // because modal decay and room gain are what the listener experiences.
+    const bool modal = f <= config.transitionHz;
+    const double cycles = std::max(config.minimumWindowSeconds, config.cycles / f);
+
+    ResponseWindow window;
+    window.before = toSamples(std::min(cycles, config.maximumPreSeconds));
+    window.after = toSamples(modal ? config.decaySeconds : cycles);
+    // Kept level over most of a long decay, so the taper does not take the end
+    // off a mode.
+    window.flat = modal ? 2.0 / 3.0 : 0.0;
+    return window;
+}
+
+}  // namespace
+
 std::vector<double> frequencyDependentWindowedResponse(const std::vector<double>& impulse,
                                                        double sampleRateHz,
                                                        std::size_t peakIndex,
@@ -92,53 +143,108 @@ std::vector<double> frequencyDependentWindowedResponse(const std::vector<double>
     std::vector<double> out(grid.size(), 0.0);
     if (impulse.empty() || grid.empty() || sampleRateHz <= 0.0) return out;
 
-    // The window length varies continuously with frequency, but recomputing an
-    // FFT per grid point would be gratuitous.  Group the grid into a modest
-    // number of window lengths and evaluate each group's DFT directly at its
-    // own frequencies: the number of output points is small, so a direct
-    // evaluation beats an FFT per group.
+    // The window length varies continuously with frequency and the number of
+    // output points is small, so a direct evaluation beats an FFT per window.
     for (std::size_t i = 0; i < grid.size(); ++i) {
         const double f = grid.hz[i];
         if (f <= 0.0) continue;
+        const ResponseWindow window = windowFor(f, sampleRateHz, config);
+        if (window.before == 0 || window.after == 0) continue;
 
-        double windowSeconds;
-        if (f <= config.transitionHz) {
-            // Below the transition, open toward the whole measurement: modal
-            // decay and room gain are what the listener actually experiences.
-            windowSeconds = static_cast<double>(impulse.size()) / sampleRateHz;
-        } else {
-            windowSeconds = std::max(config.minimumWindowSeconds, config.cycles / f);
-        }
+        const std::size_t start = peakIndex > window.before ? peakIndex - window.before : 0;
+        const std::size_t end = std::min(impulse.size(), peakIndex + window.after);
 
-        const auto halfLength =
-            static_cast<std::size_t>(std::llround(windowSeconds * sampleRateHz));
-        if (halfLength == 0) continue;
-
-        const std::size_t start = peakIndex > halfLength ? peakIndex - halfLength : 0;
-        const std::size_t end = std::min(impulse.size(), peakIndex + halfLength);
-        if (end <= start) continue;
-        const std::size_t length = end - start;
-
-        // Half-Hann taper on each side of the peak, so truncation does not
-        // ring.  A rectangular cut would leak the discontinuity across the
-        // spectrum and look like real response detail.
         double realPart = 0.0;
         double imagPart = 0.0;
         const double omega = 2.0 * kPi * f / sampleRateHz;
-        for (std::size_t n = 0; n < length; ++n) {
-            const std::size_t index = start + n;
-            const double distance =
-                std::fabs(static_cast<double>(index) - static_cast<double>(peakIndex));
-            const double normalized = distance / static_cast<double>(halfLength);
-            if (normalized >= 1.0) continue;
-            const double taper = 0.5 * (1.0 + std::cos(kPi * normalized));
-            const double sample = impulse[index] * taper;
+        for (std::size_t index = start; index < end; ++index) {
+            const double sample = impulse[index] * window.weight(index, peakIndex);
             const double phase = omega * static_cast<double>(index);
             realPart += sample * std::cos(phase);
             imagPart -= sample * std::sin(phase);
         }
         const double magnitude = std::sqrt(realPart * realPart + imagPart * imagPart);
         out[i] = 20.0 * std::log10(std::max(magnitude, 1e-30));
+    }
+    return out;
+}
+
+std::vector<double> windowedResponseNoise(const ImpulseResponse& ir,
+                                          const SweepSpec& sweep,
+                                          std::size_t recordingSamples,
+                                          const FrequencyGrid& grid,
+                                          const WindowingConfig& config) {
+    // Where nothing was recorded to measure it by, assume the worst.
+    std::vector<double> out(grid.size(), 600.0);
+    const double fs = ir.sampleRateHz;
+    if (ir.samples.empty() || grid.empty() || fs <= 0.0) return out;
+
+    const double sweepSeconds = static_cast<double>(sweep.sweepSamples()) / fs;
+    const double sweptFrom =
+        (static_cast<double>(ir.peakIndex) + 1.0) / fs - sweepSeconds;
+    const double recordedSeconds = static_cast<double>(recordingSamples) / fs;
+    const double span = std::log(sweep.endHz / sweep.startHz);
+
+    // The result is averaged over a third of an octave, so a finer grid than
+    // this only repeats the work.
+    const double spacing = std::exp2(1.0 / 25.0);
+    double previous = 0.0;
+
+    std::vector<double> power(grid.size(), -1.0);
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        const double f = grid.hz[i];
+        if (f <= 0.0 || f < previous * spacing) continue;
+        previous = f;
+
+        // What lies `lag` after the peak at this frequency was recorded `lag`
+        // after the sweep passed it, so the recording's end bounds the lag.
+        const double position =
+            std::clamp(std::log(f / sweep.startHz) / span, 0.0, 1.0);
+        const double last = recordedSeconds - sweptFrom - position * sweepSeconds - 0.05;
+        double first = f <= config.transitionHz ? config.decaySeconds : 0.6;
+        first = std::min(first, std::max(0.3, last - 0.3));
+        if (last - first < 0.1) continue;
+
+        const double seconds = std::min(last - first, f <= config.transitionHz ? 1.0 : 0.3);
+        const auto length = static_cast<std::size_t>(seconds * fs);
+        const auto begin = ir.peakIndex + static_cast<std::size_t>(first * fs);
+        const auto end = std::min(ir.samples.size(),
+                                  ir.peakIndex + static_cast<std::size_t>(
+                                      std::min(last, first + 4.0) * fs));
+
+        const double omega = 2.0 * kPi * f / fs;
+        const std::complex<double> turn(std::cos(omega), -std::sin(omega));
+        const std::complex<double> hannTurn(std::cos(2.0 * kPi / static_cast<double>(length)),
+                                            std::sin(2.0 * kPi / static_cast<double>(length)));
+        double sum = 0.0;
+        int count = 0;
+        for (std::size_t from = begin; from + length <= end; from += length / 2) {
+            std::complex<double> phasor(1.0, 0.0), hann(1.0, 0.0), total(0.0, 0.0);
+            for (std::size_t n = 0; n < length; ++n) {
+                total += ir.samples[from + n] * 0.5 * (1.0 - hann.real()) * phasor;
+                phasor *= turn;
+                hann *= hannTurn;
+            }
+            sum += std::norm(total) / (0.375 * static_cast<double>(length));
+            ++count;
+        }
+        if (count > 0) {
+            power[i] = sum / count * windowFor(f, fs, config).energy();
+        }
+    }
+
+    // One estimate is as random as the noise itself, so average over a third of
+    // an octave.
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        double sum = 0.0;
+        int count = 0;
+        for (std::size_t k = 0; k < grid.size(); ++k) {
+            if (std::fabs(std::log2(grid.hz[k] / grid.hz[i])) > 1.0 / 6.0) continue;
+            if (power[k] < 0.0) continue;
+            sum += power[k];
+            ++count;
+        }
+        if (count > 0) out[i] = 10.0 * std::log10(std::max(sum / count, 1e-60));
     }
     return out;
 }

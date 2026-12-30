@@ -209,12 +209,14 @@ final class RoomCorrectionPlanTests: XCTestCase {
         XCTAssertEqual(plans[1].sweep.startHz, 20 / 1.41, accuracy: 0.01)
     }
 
-    func testTheSweepPlaysAtTheLevelTheUserChose() throws {
+    func testTheSweepPlaysAtTheLevelTheCheckFound() throws {
         // It used to play at the core's default whatever the level check said.
         let model = outputModel([0])
-        model.levelCheck.playbackLevelDbfs = -31
+        model.levelCheck.stub([0: .init(setting: SweepSetting(levelDbfs: -31, seconds: 11),
+                                        problem: nil)])
         let sweep = try XCTUnwrap(try model.speakerPlans().first?.sweep)
         XCTAssertEqual(sweep.peakLevelDbfs, -31, accuracy: 0.001)
+        XCTAssertEqual(sweep.durationSeconds, 11)
         let peak = try sweep.render().reduce(Float(0)) { max($0, abs($1)) }
         XCTAssertEqual(20 * log10(Double(peak)), -31, accuracy: 0.2)
     }

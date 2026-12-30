@@ -200,31 +200,21 @@ final class RoomCorrectionRenderTests: XCTestCase {
     }
 
     func testLevelCheckRendersThroughItsWholeSequence() throws {
-        // Each stage shows a different set of controls, and the interesting one
-        // is the last: readings, warnings and a suggestion all at once.
-        let states: [(String, (LevelCheckController) -> Void)] = [
-            ("fresh", { _ in }),
-            ("floor-measured", { controller in
-                controller.stubNoiseFloor(-68)
-            }),
-            ("level-good", { controller in
-                controller.stubNoiseFloor(-68)
-                controller.stubResult(LevelCheckResult(noiseFloorDbfs: -68, peakDbfs: -9,
-                                                       rmsDbfs: -24, estimatedSnrDb: 44,
-                                                       clipped: false))
-            }),
-            ("level-clipping", { controller in
-                controller.stubNoiseFloor(-42)
-                controller.stubResult(LevelCheckResult(noiseFloorDbfs: -42, peakDbfs: 0,
-                                                       rmsDbfs: -8, estimatedSnrDb: 34,
-                                                       clipped: true))
-            }),
+        typealias Finding = LevelCheckController.Finding
+        let good = Finding(setting: SweepSetting(levelDbfs: -27, seconds: 8), problem: nil)
+        let states: [(String, [Int: Finding], Int?)] = [
+            ("fresh", [:], nil),
+            ("running", [0: good], 1),
+            ("ready", [0: good, 1: good], nil),
+            ("noisy", [0: good, 1: Finding(
+                setting: SweepSetting(levelDbfs: -12, seconds: 16),
+                problem: .noisy(belowHz: 63, volumeDb: 4.2))], nil),
+            ("not-heard", [0: good, 1: Finding(
+                setting: SweepSetting(levelDbfs: -12, seconds: 8), problem: .notHeard)], nil),
         ]
-
-        for (name, configure) in states {
-            let controller = LevelCheckController(capture: SilentCapture(),
-                                                  playback: SilentPlayback())
-            configure(controller)
+        for (name, findings, checking) in states {
+            let controller = LevelCheckController()
+            controller.stub(findings, checking: checking)
             let model = RoomCorrectionModel(vm: Self.sharedModel.vm,
                                             catalog: Self.sharedModel.catalog,
                                             levelCheck: controller)
@@ -291,7 +281,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
     private func stubMeasurement(speaker: Int,
                                  usable: Bool) -> MeasurementSession.SpeakerMeasurement {
         var quality = CaptureQuality()
-        quality.signalToNoiseDb = usable ? 40 : 4
+        quality.peakDbfs = -12
         return MeasurementSession.SpeakerMeasurement(
             speakerIndex: speaker,
             magnitudesDb: usable ? [Double](repeating: 0, count: 8) : [],
