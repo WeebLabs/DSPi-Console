@@ -27,6 +27,16 @@ final class MeasurementRun: ObservableObject {
     /// rather than per position.
     private var started = false
 
+    /// True from before the device is prepared until it has been put back. The
+    /// device stays prepared between positions, so this outlasts `isRunning`.
+    @Published private(set) var holdsDevice = false
+
+    /// What is running, so that leaving can wait for it to stop.
+    private var running: Task<Void, Never>?
+
+    /// Called when what a correction would be calculated from has changed.
+    var measurementsChanged: () -> Void = {}
+
     /// The microphone everything captured so far was measured with.
     private var measuredWith: String?
 
@@ -80,8 +90,7 @@ final class MeasurementRun: ObservableObject {
                      + "are needed before a correction can tell a room mode from a "
                      + "measurement artefact."
             case 2:
-                return "Two positions. One more and the spatial average starts to mean "
-                     + "something."
+                return "Two positions. Measure at least one more before correcting."
             case 3...4:
                 return "Enough to correct with. More positions will make the result "
                      + "less sensitive to exactly where the microphone sat."
@@ -108,6 +117,8 @@ final class MeasurementRun: ObservableObject {
 
     func canCapture(model: RoomCorrectionModel) -> Bool {
         !isRunning
+            // Not while the device is still being put back from the last time.
+            && (started || !holdsDevice)
             && model.microphone != nil
             && model.playbackDevice != nil
             && !model.selectedTargets.isEmpty
@@ -123,11 +134,21 @@ final class MeasurementRun: ObservableObject {
         let positionName = name.isEmpty ? "Position \(positions.count + 1)" : name
         let weight = nextPositionWeight
 
-        Task { await run(model: model,
-                         microphone: microphone,
-                         playbackDevice: playbackDevice,
-                         name: positionName,
-                         weight: weight) }
+        start { await self.run(model: model,
+                               microphone: microphone,
+                               playbackDevice: playbackDevice,
+                               name: positionName,
+                               weight: weight) }
+    }
+
+    private func start(_ work: @escaping () async -> Void) {
+        isRunning = true
+        errorMessage = nil
+        session.clearCancellation()
+        running = Task {
+            await work()
+            isRunning = false
+        }
     }
 
     /// Find a level for every selected channel, then hand the device back.
@@ -136,11 +157,7 @@ final class MeasurementRun: ObservableObject {
               let microphone = model.microphone,
               let playbackDevice = model.playbackDevice else { return }
 
-        Task {
-            isRunning = true
-            errorMessage = nil
-            session.clearCancellation()
-            defer { isRunning = false }
+        start { [self] in
             if let problem = model.levelCheck.chainProblem(
                 before: microphone, hasMeasurements: !positions.isEmpty) {
                 errorMessage = problem
@@ -155,7 +172,7 @@ final class MeasurementRun: ObservableObject {
             } catch {
                 errorMessage = error.localizedDescription
             }
-            await finish()
+            await release()
             // Gains can still be changed before the first position is measured.
             if positions.isEmpty { model.clearGainBaseline() }
         }
@@ -178,14 +195,8 @@ final class MeasurementRun: ObservableObject {
                      playbackDevice: AudioDeviceInfo,
                      name: String,
                      weight: Double) async {
-        isRunning = true
-        errorMessage = nil
-        session.clearCancellation()
         currentPositionName = name
-        defer {
-            isRunning = false
-            currentPositionName = nil
-        }
+        defer { currentPositionName = nil }
 
         if let problem = model.levelCheck.chainProblem(
             before: microphone, hasMeasurements: !positions.isEmpty) {
@@ -246,11 +257,14 @@ final class MeasurementRun: ObservableObject {
                 }
             }
             speakersDone = speakersInPosition
+            measurementsChanged()
             nextPositionName = ""
             // The first position is the listening seat; the rest are not, and
             // defaulting every one to the highest weight would quietly bias the
             // fit toward wherever the user happened to stand.
             nextPositionWeight = 2.0
+        } catch MeasurementSession.SessionError.cancelled {
+            // Stopped on request, which needs no explaining.
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -259,10 +273,18 @@ final class MeasurementRun: ObservableObject {
     private func prepare(model: RoomCorrectionModel) async throws {
         guard !started else { return }
         // Before the device is touched: this is the gain structure the
-        // correction will be calculated against.
+        // correction will be calculated against. One left from positions that
+        // have all been removed describes nothing.
+        if positions.isEmpty { model.clearGainBaseline() }
         model.captureGainBaselineIfNeeded()
-        try await session.begin(mode: model.mode,
-                                correctedChannels: Array(model.selectedTargets))
+        holdsDevice = true
+        do {
+            try await session.begin(mode: model.mode,
+                                    correctedChannels: Array(model.selectedTargets))
+        } catch {
+            holdsDevice = false
+            throw error
+        }
         started = true
     }
 
@@ -272,6 +294,7 @@ final class MeasurementRun: ObservableObject {
         guard !isRunning else { return }
         await finish()
         session.removeAllPositions()
+        measurementsChanged()
         measuredWith = nil
         model.clearGainBaseline()
         model.levelCheck.chainGuard.stop()
@@ -296,11 +319,7 @@ final class MeasurementRun: ObservableObject {
             return
         }
 
-        Task {
-            isRunning = true
-            errorMessage = nil
-            session.clearCancellation()
-            defer { isRunning = false }
+        start { [self] in
             do {
                 // The device is handed back whenever this step is left, so a
                 // retry may be the first thing to need it again.
@@ -315,6 +334,9 @@ final class MeasurementRun: ObservableObject {
                     session.removePosition(at: positionIndex)
                     errorMessage = problem
                 }
+                measurementsChanged()
+            } catch MeasurementSession.SessionError.cancelled {
+                // Stopped on request, which needs no explaining.
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -327,21 +349,36 @@ final class MeasurementRun: ObservableObject {
 
     /// End the run and give the device back.
     ///
+    /// Stops a sweep first and waits for it: one that went on would be measured
+    /// through the user's own processing and kept as if it were good.
+    ///
     /// Idempotent, so the view can call it on the way out without having to
     /// know whether the run ever started.
     func finish() async {
+        if isRunning {
+            cancel()
+            await running?.value
+        }
+        await release()
+    }
+
+    private func release() async {
         guard started else { return }
         started = false
         await session.end()
+        // Unless a new run took it over meanwhile.
+        holdsDevice = started
     }
 
     // MARK: - Position management
 
     func removePosition(at index: Int) {
         session.removePosition(at: index)
+        measurementsChanged()
     }
 
     func setPosition(_ index: Int, enabled: Bool) {
         session.setPosition(index, enabled: enabled)
+        measurementsChanged()
     }
 }

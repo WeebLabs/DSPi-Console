@@ -181,6 +181,8 @@ final class CorrectionVerifier: ObservableObject {
         let chain = model.levelCheck.chainGuard
         let wasSteady = chain.recheck(currentUID: microphone.uid) == nil
 
+        // Busy from here, so that it can be stopped while the device is prepared.
+        state = .sweeping(speaker: plans[0].speakerIndex, done: 0, of: plans.count)
         do {
             // Nothing is flattened: the filters being live is the point.
             try await session.begin(mode: model.mode, correctedChannels: [])

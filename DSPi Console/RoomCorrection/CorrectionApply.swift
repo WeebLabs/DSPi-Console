@@ -218,7 +218,7 @@ final class CorrectionApplier: ObservableObject {
     /// The wire carries float32, so a value should survive exactly; the
     /// tolerance is for the frequency and Q quantization the firmware applies,
     /// not for slack in the comparison.
-    private let tolerance: Float = 0.01
+    private static let tolerance: Float = 0.01
 
     // MARK: - Applying
 
@@ -339,7 +339,7 @@ final class CorrectionApplier: ObservableObject {
                                                band: band) else {
                 return "Band \(band + 1) could not be read back from the device."
             }
-            if !matches(actual, expected) {
+            if !Self.matches(actual, expected) {
                 return "Band \(band + 1) read back as \(describe(actual)) after writing "
                      + "\(describe(expected))."
             }
@@ -347,7 +347,7 @@ final class CorrectionApplier: ObservableObject {
         guard let gain = readGain(plan.destination) else {
             return "The level compensation could not be read back from the device."
         }
-        if abs(gain - plan.compensatedGainDb) > tolerance {
+        if abs(gain - plan.compensatedGainDb) > Self.tolerance {
             return String(format: "The level compensation read back as %.2f dB after "
                           + "writing %.2f dB.", gain, plan.compensatedGainDb)
         }
@@ -361,7 +361,7 @@ final class CorrectionApplier: ObservableObject {
             // is free to normalise the Q and gain it ignores.
             let isOff = expected.type == .flat && actual.type == .flat
             let isSame = actual.type == expected.type && actual.bypass == expected.bypass
-                && abs(actual.freq - expected.freq) <= max(tolerance, expected.freq * 0.001)
+                && abs(actual.freq - expected.freq) <= max(Self.tolerance, expected.freq * 0.001)
             if !isOff && !isSame {
                 return "The crossover read back as \(describe(actual)) after writing "
                      + "\(describe(expected))."
@@ -387,7 +387,7 @@ final class CorrectionApplier: ObservableObject {
 
     // MARK: - Comparison
 
-    private func matches(_ actual: FilterParams, _ expected: FilterParams) -> Bool {
+    static func matches(_ actual: FilterParams, _ expected: FilterParams) -> Bool {
         guard actual.type == expected.type, actual.bypass == expected.bypass else {
             return false
         }

@@ -82,12 +82,14 @@ enum CrossoverPlan {
         }
     }
 
-    /// The crossover's response, no deeper than can be undone.
-    static func responseDb(_ bands: [FilterParams], frequencies: [Double]) -> [Double] {
+    /// The crossover's response, no deeper than can be undone. Pass a deeper
+    /// `limitDb` to draw the slope rather than to take it back out.
+    static func responseDb(_ bands: [FilterParams], frequencies: [Double],
+                           limitDb: Double = removableDb) -> [Double] {
         let live = audible(bands)
         guard !live.isEmpty else { return [Double](repeating: 0, count: frequencies.count) }
         return frequencies.map {
-            max(-removableDb, Double(DSPMath.responseAt(freq: Float($0), filters: live)))
+            max(-limitDb, Double(DSPMath.responseAt(freq: Float($0), filters: live)))
         }
     }
 

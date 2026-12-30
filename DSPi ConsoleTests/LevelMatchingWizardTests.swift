@@ -33,6 +33,8 @@ final class LevelMatchingWizardTests: XCTestCase {
         var overloadCount = 0
         private(set) var loudestPeak: Float = 0
         private(set) var heard: [Set<Int>] = []
+        /// Whether a sweep lasts long enough for something to happen meanwhile.
+        var takesTime = false
         /// Called while a sweep plays.
         var onPlay: (() -> Void)?
         private var recording: [Float] = []
@@ -137,15 +139,29 @@ final class LevelMatchingWizardTests: XCTestCase {
         var underrunCount = 0
         func play(samples: [Float], device: AudioDeviceInfo, channelIndex: Int,
                   completion: @escaping (Result<Void, Error>) -> Void) throws {
+            finished = completion
             try room.play(samples: samples, channelIndex: channelIndex)
-            completion(.success(()))
+            guard room.takesTime else { return finish(.success(())) }
+            Task {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                finish(.success(()))
+            }
         }
-        func stop() {}
+
+        /// As the real one does: a stop is a failure, in Swift's own words.
+        func stop() { finish(.failure(CancellationError())) }
+
+        private var finished: ((Result<Void, Error>) -> Void)?
+        private func finish(_ result: Result<Void, Error>) {
+            let completion = finished
+            finished = nil
+            completion?(result)
+        }
     }
 
     /// Reads back what the view model holds, standing in for the hardware.
     @MainActor
-    private final class Device: CorrectionApplyTarget {
+    final class Device: CorrectionApplyTarget {
         let vm: DSPViewModel
         init(_ vm: DSPViewModel) { self.vm = vm }
         var deviceSerial: String? { vm.deviceSerial }
@@ -394,6 +410,131 @@ final class LevelMatchingWizardTests: XCTestCase {
         verifier = try await verify(adjusted)
         XCTAssertTrue(verifier.levelAgreement?.passes ?? false,
                       verifier.levelAgreement?.summary ?? "")
+    }
+
+    /// Measures, calculates and applies, keeping the crossovers there are.
+    private func applyFirstCorrection() async throws -> [ChannelApplyPlan] {
+        try await measure()
+        model.setCrossover(.keep)
+        model.calculate()
+        let plans = model.applyRun.plans(model)
+        model.applyRun.stub(written: plans, results: [], target: Device(vm))
+        XCTAssertEqual(model.applyRun.standing(model), .current)
+        return plans
+    }
+
+    func testMeasuringAgainNeitherLosesNorDoublesWhatIsApplied() async throws {
+        model.mode = .outputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1]
+        vm.xoverData[vm.eqChannel(forOutput: 0)]?[0] = band(.lr4_hp, 100)
+        let gains = vm.outputGainDB
+        let first = try await applyFirstCorrection()
+        XCTAssertLessThan(first[0].compensationDb, -1, "fixture check: there is a cut to double")
+
+        // The sweeps switch the crossover off, which is not a change to anything.
+        var seen: [RoomCorrectionApplyRun.Standing] = []
+        room.onPlay = { [model] in model.map { seen.append($0.applyRun.standing($0)) } }
+        try await checkLevels()
+        XCTAssertFalse(seen.isEmpty)
+        XCTAssertTrue(seen.allSatisfy { $0 == .current }, "\(seen)")
+        room.onPlay = nil
+
+        // Other positions make it a correction of something else.
+        model.run.setPosition(2, enabled: false)
+        XCTAssertTrue(model.design.isStale)
+        XCTAssertEqual(model.applyRun.standing(model), .outOfDate)
+        model.run.setPosition(2, enabled: true)
+        model.calculate()
+        XCTAssertEqual(model.applyRun.standing(model), .current)
+        model.run.removePosition(at: 2)
+        XCTAssertTrue(model.design.isStale)
+        model.calculate()
+        try await measure(positions: 3, from: 2)
+        XCTAssertTrue(model.design.isStale, "a position was added")
+
+        // With the measurements gone there is nothing to apply, but what is on
+        // the device can still be bypassed.
+        await model.run.startAgain(model: model)
+        XCTAssertTrue(model.applyRun.plans(model).isEmpty)
+        XCTAssertTrue(model.applyRun.standing(model).isOnDevice)
+        XCTAssertNotNil(model.applyRun.comparison)
+
+        try await measure()
+        model.calculate()
+        let second = model.applyRun.plans(model)
+        XCTAssertEqual(second.map(\.originalGainDb), [gains[0], gains[1]])
+        for (old, new) in zip(first, second) {
+            XCTAssertEqual(new.compensatedGainDb, old.compensatedGainDb, accuracy: 0.5)
+        }
+    }
+
+    func testLeavingDuringASweepStopsItAndHandsTheDeviceBack() async throws {
+        room.takesTime = true
+        for mode in [MeasurementMode.inputChannels, .outputChannels] {
+            model.mode = mode
+            model.modeChanged()
+            model.selectedTargets = [0, 1]
+            try await checkLevels()
+            let routing = vm.matrixRouting
+
+            // The last sweep is the one that would have completed the position.
+            for sweeps in [1, 2] {
+                room.forget()
+                var leaving: Task<Void, Never>?
+                room.onPlay = { [model, room] in
+                    guard let model, room?.heard.count == sweeps else { return }
+                    leaving = Task { await model.run.finish() }
+                }
+                model.run.capture(model: model)
+                try await untilIdle()
+                await leaving?.value
+                XCTAssertNotNil(leaving)
+                XCTAssertEqual(room.heard.count, sweeps, "nothing plays after leaving")
+                XCTAssertTrue(model.run.positions.isEmpty)
+                XCTAssertNil(model.run.errorMessage)
+                XCTAssertFalse(model.run.holdsDevice)
+                XCTAssertEqual(vm.matrixRouting, routing)
+            }
+
+            // While the device is still being prepared, too.
+            room.onPlay = nil
+            room.forget()
+            model.run.capture(model: model)
+            await model.run.finish()
+            XCTAssertTrue(room.heard.isEmpty)
+            XCTAssertTrue(model.run.positions.isEmpty)
+            XCTAssertFalse(model.run.isRunning)
+            XCTAssertFalse(model.run.holdsDevice)
+            XCTAssertEqual(vm.matrixRouting, routing)
+        }
+    }
+
+    func testTheCorrectionIsStillThereBetweenPositions() async throws {
+        // The corrected input banks stay switched off until the step is left.
+        model.mode = .inputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1]
+        let gains = vm.preampDB
+        _ = try await applyFirstCorrection()
+
+        model.run.removePosition(at: 2)
+        room.position = 2
+        model.run.capture(model: model)
+        try await untilIdle()
+        XCTAssertNil(model.run.errorMessage)
+        XCTAssertTrue(model.run.holdsDevice)
+        XCTAssertEqual(model.applyRun.standing(model), .outOfDate)
+        await model.run.finish()
+        XCTAssertFalse(model.run.holdsDevice)
+        XCTAssertEqual(model.applyRun.standing(model), .outOfDate)
+
+        // An index names something else in the other mode.
+        await model.run.startAgain(model: model)
+        model.mode = .outputChannels
+        model.modeChanged()
+        XCTAssertTrue(model.design.fittedChannels.isEmpty)
+        XCTAssertEqual(model.baselineInputPreamp(0), gains[0])
     }
 
     func testAWeakSubwooferIsSeenEarlyAndStillMatched() async throws {

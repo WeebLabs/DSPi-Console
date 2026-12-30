@@ -110,50 +110,49 @@ enum MeasurementProgress {
 struct MeasurementProgressPlot: View {
     let accumulation: SpeakerAccumulation?
     let frequencies: [Double]
+    let zeroDb: Double
+    let colour: Color
 
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
             let axis = FrequencyAxis(frequencies: frequencies)
-            let scale = FrequencyPlotScale(fitting: plotted, minimumHalfRange: 9)
+            let scale = FrequencyPlotScale(zero: zeroDb)
 
             ZStack {
                 FrequencyPlotBackground(axis: axis, scale: scale)
 
                 if let accumulation {
-                    // The spread band first, so the traces read on top of it.
-                    if let average = accumulation.average, let spread = accumulation.spread,
-                       average.count == frequencies.count, spread.count == frequencies.count {
-                        axis.band(lower: zip(average, spread).map(-),
-                                  upper: zip(average, spread).map(+),
-                                  scale: scale, in: size)
-                            .fill(Color.accentColor.opacity(0.24))
-                    }
+                    Group {
+                        // The spread band first, so the traces read on top of it.
+                        if let average = accumulation.average, let spread = accumulation.spread,
+                           average.count == frequencies.count, spread.count == frequencies.count {
+                            axis.band(lower: zip(average, spread).map(-),
+                                      upper: zip(average, spread).map(+),
+                                      scale: scale, in: size)
+                                .fill(colour.opacity(0.20))
+                        }
 
-                    // Individual positions, faint: an outlier should be visible
-                    // as a stray trace rather than silently dragging the mean.
-                    ForEach(Array(accumulation.positions.enumerated()), id: \.offset) { _, curve in
-                        axis.path(curve, scale: scale, in: size)
-                            .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
-                    }
+                        // Individual positions, faint: an outlier should be visible
+                        // as a stray trace rather than silently dragging the mean.
+                        ForEach(Array(accumulation.positions.enumerated()), id: \.offset) { _, curve in
+                            axis.path(curve, scale: scale, in: size)
+                                .stroke(Color.primary.opacity(0.26), lineWidth: 1)
+                        }
 
-                    if let average = accumulation.average {
-                        axis.path(average, scale: scale, in: size)
-                            .stroke(Color.accentColor, lineWidth: 2)
-                    } else if let only = accumulation.positions.first {
-                        // A single position is drawn solid: calling it an
-                        // average would be the same curve under a better name.
-                        axis.path(only, scale: scale, in: size)
-                            .stroke(Color.secondary, lineWidth: 1.5)
+                        if let average = accumulation.average {
+                            axis.path(average, scale: scale, in: size)
+                                .stroke(colour, style: StrokeStyle(lineWidth: 2.25, lineJoin: .round))
+                        } else if let only = accumulation.positions.first {
+                            // A single position is drawn solid: calling it an
+                            // average would be the same curve under a better name.
+                            axis.path(only, scale: scale, in: size)
+                                .stroke(colour.opacity(0.85), lineWidth: 1.75)
+                        }
                     }
+                    .clipped()
                 }
             }
         }
-    }
-
-    /// Everything that will be drawn, for fitting the scale.
-    private var plotted: [Double] {
-        guard let accumulation else { return [] }
-        return accumulation.positions.flatMap { $0 } + (accumulation.average ?? [])
     }
 }

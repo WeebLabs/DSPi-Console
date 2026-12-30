@@ -211,6 +211,22 @@ final class CorrectionDesign: ObservableObject {
     /// For a change made outside the target, such as a different crossover.
     func markStale() { invalidate() }
 
+    /// Forgets the correction, once nothing it was calculated from is left.
+    func discardFits() {
+        fits = [:]
+        correctedRanges = [:]
+        errorMessage = nil
+        invalidate()
+    }
+
+    /// Shows the calculation as running before it takes the main thread.
+    func willRecompute() { isFitting = true }
+
+    /// Whether the curve has been changed from the preset it started as.
+    var isEdited: Bool {
+        !anchors.isEmpty || target != RoomCorrectionCore.Target(preset: preset)
+    }
+
     /// Build a fit for every channel that has usable measurements.
     ///
     /// Channels with nothing usable are skipped rather than fitted to noise:
@@ -270,6 +286,8 @@ final class CorrectionDesign: ObservableObject {
 
         correctedRanges = corrected
         fits = built
+        fittedTarget = previewTargetCurve()
+        fittedPreset = presetCurve
         if !failures.isEmpty {
             errorMessage = failures.joined(separator: "\n")
         } else if built.isEmpty {
@@ -347,6 +365,67 @@ final class CorrectionDesign: ObservableObject {
     func trimDb(channel: Int) -> Double {
         guard let fit = fits[channel] else { return 0 }
         return (try? fit.trimDb) ?? 0
+    }
+
+    /// The target as it was when the fits were made, and the preset it came
+    /// from. Both at their own level, before the core places them.
+    private var fittedTarget: [Double] = []
+    private var fittedPreset: [Double] = []
+
+    /// The preset as it is without any edits, at its own level.
+    var presetCurve: [Double] {
+        (try? RoomCorrectionCore.evaluateTarget(RoomCorrectionCore.Target(preset: preset),
+                                                anchors: [], grid: grid)) ?? []
+    }
+
+    /// What moves the core's target to where the Target step drew it.
+    ///
+    /// The core places it where the filters cost least, which is a matter of
+    /// level and is reported as a figure. Drawn there, the line would jump
+    /// between the two steps while the measurement under it stayed put.
+    private func drawnTargetOffset(channel: Int) -> Double {
+        let placed = curve(.target, channel: channel)
+        let measured = curve(.powerAverage, channel: channel)
+        guard !placed.isEmpty, placed.count == fittedTarget.count,
+              measured.count == fittedPreset.count else { return 0 }
+        let range = correctedRanges[channel] ?? 0...Double.infinity
+        let moved = placed.indices.filter { range.contains(grid.frequencies[$0]) }
+            .map { placed[$0] - fittedTarget[$0] }.sorted()
+        guard !moved.isEmpty else { return 0 }
+        return RoomCorrectionModel.drawnLevel(measured, above: fittedPreset)
+            - moved[moved.count / 2]
+    }
+
+    func drawnTarget(channel: Int) -> [Double] {
+        let offset = drawnTargetOffset(channel: channel)
+        return curve(.target, channel: channel).map { $0 + offset }
+    }
+
+    /// How far a curve sits below the drawn target over the range being
+    /// corrected.
+    ///
+    /// For drawing. The filters cost level, which is reported as a figure of
+    /// its own, and leaving it in the graph makes a curve that has the target's
+    /// exact shape look like one that missed it.
+    func offsetToTarget(_ curve: [Double], channel: Int) -> Double {
+        let target = self.curve(.target, channel: channel)
+        let weight = self.curve(.maskWeight, channel: channel)
+        guard curve.count == target.count, curve.count == weight.count else { return 0 }
+        let range = correctedRanges[channel] ?? 0...Double.infinity
+        var sum = 0.0, total = 0.0
+        for (index, hz) in grid.frequencies.enumerated() where range.contains(hz) {
+            sum += weight[index] * (target[index] - curve[index])
+            total += weight[index]
+        }
+        return (total > 0 ? sum / total : 0) + drawnTargetOffset(channel: channel)
+    }
+
+    /// The correction as drawn: level with the target.
+    func drawnCorrection(_ correction: [Double], channel: Int) -> [Double] {
+        let measured = curve(.powerAverage, channel: channel)
+        guard measured.count == correction.count else { return [] }
+        let offset = offsetToTarget(zip(measured, correction).map(+), channel: channel)
+        return correction.map { $0 + offset }
     }
 
     /// Channels with a usable fit, in order.

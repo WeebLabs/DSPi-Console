@@ -10,78 +10,99 @@ struct RoomCorrectionApplyView: View {
     @ObservedObject var model: RoomCorrectionModel
     @ObservedObject private var design: CorrectionDesign
 
-    @State private var selected: Set<Int> = []
-    @State private var applier: CorrectionApplier?
-    @State private var applyState: CorrectionApplier.State = .idle
-    @State private var verifier: CorrectionVerifier?
-    @State private var verifyState: CorrectionVerifier.State = .idle
-    @State private var verifyResults: [VerificationResult] = []
-    @State private var levelAgreement: LevelAgreement?
-    @State private var shownVerification: Int?
-    /// Level nudge from verification, once it has been applied. Folded into
-    /// `chosen` so everything downstream sees one description of the device.
-    @State private var residual: [Int: Double] = [:]
-    @State private var comparison: CorrectionComparison?
-    /// Mirrored out of the comparison so the rest of the screen can see it -
-    /// verifying a bypassed system would report the correction as inert.
-    @State private var isBypassed = false
+    @ObservedObject private var applyRun: RoomCorrectionApplyRun
+    /// For when it has finished putting the device back.
+    @ObservedObject private var run: MeasurementRun
 
     init(model: RoomCorrectionModel) {
         self.model = model
         self.design = model.design
+        self.applyRun = model.applyRun
+        self.run = model.run
     }
 
+    private var isOnDevice: Bool { applyRun.standing(model).isOnDevice }
 
-    /// Matched over the selection: deselecting the quietest speaker should not
-    /// leave the rest turned down on its behalf.
-    ///
-    /// Any residual from verification is folded in here rather than written
-    /// separately, so the table, the comparison, and a re-apply all describe
-    /// the same device state.
-    private var chosen: [ChannelApplyPlan] {
-        model.applyPlans(for: design.fittedChannels.filter(selected.contains))
-            .map { $0.nudged(by: residual[$0.speakerIndex] ?? 0) }
-    }
+    private var hasDevice: Bool { model.vm.selectedDevice != nil }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    if design.fittedChannels.isEmpty {
-                        nothingToApply
-                    } else {
-                        ownershipWarning
-                        Divider()
-                        checklist
-                        Divider()
-                        outcome
-                        if case .applied = applyState {
-                            Divider()
-                            verification
-                        }
+        RCPage(title: "Apply & Verify",
+               subtitle: "Write the correction to the DSPi, hear it, then measure that it worked.") {
+            stage
+        } content: {
+            if !design.fittedChannels.isEmpty {
+                outcome
+                if isOnDevice {
+                    // The answer, once there is one, ahead of the asking.
+                    if !applyRun.results.isEmpty { resultCard }
+                    RCColumns {
+                        listenCard
+                    } trailing: {
+                        verifyCard
                     }
                 }
-                .padding(22)
+                channelsCard
+            } else if isOnDevice {
+                // Its measurements are gone, but it can still be switched out.
+                listenCard
             }
-            Divider()
-            footer
+        } bar: {
+            let standing = applyRun.standing(model)
+            let isDue = !design.isStale && (!standing.isOnDevice || standing == .outOfDate)
+            Button("Back") { model.step = .results }
+                .disabled(applyRun.isBusy)
+            Spacer()
+            if case .applying(let channel, _) = applyRun.state {
+                ProgressView().controlSize(.small)
+                RCBarStatus(text: "Writing \(model.targetName(channel))")
+            } else if design.fittedChannels.isEmpty {
+                RCBarStatus(text: "Calculate a correction on the Target step first.")
+            } else if !hasDevice {
+                RCBarStatus(text: "No DSPi is connected.", isWarning: true)
+            } else if design.isStale {
+                RCBarStatus(text: "Something has changed since this was calculated. Calculate it "
+                            + "again on the Target step.", isWarning: true)
+            } else if standing == .outOfDate {
+                RCBarStatus(text: "Something has changed since this was applied.",
+                            isWarning: true)
+            }
+            Button(isOnDevice ? "Apply Again" : "Apply to DSPi") { applyRun.apply(model) }
+                .rcProminent(isDue)
+                .keyboardShortcut(isDue ? .defaultAction : nil)
+                .disabled(applyRun.selected.isEmpty || design.fittedChannels.isEmpty
+                          || design.isStale || applyRun.isBusy || run.holdsDevice
+                          || !hasDevice)
         }
         .onAppear {
             // Everything measured is selected by default; any subset may be
             // applied (spec section 5).
-            if selected.isEmpty { selected = Set(design.fittedChannels) }
+            if applyRun.selected.isEmpty { applyRun.selected = Set(design.fittedChannels) }
         }
     }
 
-    private var nothingToApply: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("No correction has been calculated yet.",
-                  systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(.orange)
-            Text("Go back to Target and calculate one.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+    // MARK: - Graph
+
+    /// What is predicted, until there is a measurement of what happened.
+    @ViewBuilder
+    private var stage: some View {
+        let channels = isOnDevice ? applyRun.results.map(\.speakerIndex) : []
+        if let channel = model.shownChannel(of: channels),
+           let shown = applyRun.results.first(where: { $0.speakerIndex == channel }) {
+            let colour = model.channelColor(channel)
+            let offset = design.offsetToTarget(shown.predictedDb, channel: channel)
+            RCStage(axis: FrequencyAxis(frequencies: design.grid.frequencies)) {
+                RCChannelPicker(model: model, channels: channels, shown: channel)
+            } trailing: {
+                RCLegend(entries: VerificationPlot.legend(colour: colour))
+            } plot: {
+                VerificationPlot(measured: shown.measuredDb.map { $0 + offset },
+                                 predicted: shown.predictedDb.map { $0 + offset },
+                                 target: design.drawnTarget(channel: channel),
+                                 frequencies: design.grid.frequencies,
+                                 zeroDb: model.graphZeroDb, colour: colour)
+            }
+        } else {
+            RoomCorrectionPredictedStage(model: model)
         }
     }
 
@@ -91,464 +112,273 @@ struct RoomCorrectionApplyView: View {
         model.mode == .inputChannels ? "input" : "output"
     }
 
-    private var ownershipWarning: some View {
-        formSection("WHAT WILL CHANGE") {
-            Label("Room correction replaces all ten PEQ bands on each "
-                  + "\(destinationWord) it writes to.",
-                  systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(.orange)
-                .fixedSize(horizontal: false, vertical: true)
-
-            note("Any filters you already have on these banks are replaced, not "
-                 + "merged. Nothing is written to flash, "
-                 + "and the original banks are restored if the write does not read "
-                 + "back correctly."
-                 + (model.mode == .inputChannels
-                    ? " Input banks are where tone controls and house EQ usually "
-                      + "live, so check the list below before applying."
-                    : ""))
-
-            ForEach(crossoverChanges, id: \.output) { change in
-                note("\(model.speakerName(change.output)): \(change.text)")
-            }
-            if !crossoverChanges.isEmpty, crossoverChanges.count
-                < design.fittedChannels.filter({ model.crossoverToWrite($0) != nil }).count {
-                Label("Not every output the new crossover belongs to is selected. The "
-                      + "speakers and the subwoofer need it together.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
+    private var isSplittingCrossover: Bool {
+        let changing = design.fittedChannels.filter { model.crossoverToWrite($0) != nil }
+        let selected = changing.filter(applyRun.selected.contains)
+        return !selected.isEmpty && selected.count < changing.count
     }
 
-    /// The crossovers that would be written, in words.
-    private var crossoverChanges: [(output: Int, text: String)] {
-        guard model.mode == .outputChannels else { return [] }
-        return selected.sorted().compactMap { output in
-            guard let crossover = model.crossoverToWrite(output) else { return nil }
-            let now = CrossoverDisclosure.read(outputIndex: output,
-                                               bands: crossover.bands)?.description
-            return (output, "crossover becomes \(now ?? "none").")
-        }
-    }
-
-    private var checklist: some View {
+    private var channelsCard: some View {
         // Settled once. It reaches into the core for every fitted channel, so
         // reading it per row would repeat that work for each one.
-        let applying = chosen
-        let shownPlans = design.fittedChannels
-        return formSection("CHANNELS") {
-            HStack(spacing: 0) {
-                Text("").frame(width: 26)
-                Text("CHANNEL").frame(width: 130, alignment: .leading)
-                Text("WRITES TO").frame(width: 120, alignment: .leading)
-                Text("BANDS").frame(width: 70, alignment: .trailing)
-                Text("FILTERS").frame(width: 74, alignment: .trailing)
-                Text("MATCH").frame(width: 74, alignment: .trailing)
-                Text("TOTAL").frame(width: 74, alignment: .trailing)
-                Spacer()
-            }
-            .font(.system(size: 9, weight: .bold))
-            .foregroundStyle(.secondary)
-
-            ForEach(shownPlans, id: \.self) { speaker in
-                // An unselected channel is not part of the match, so it has no
-                // figures to show.
-                let applied = applying.first { $0.speakerIndex == speaker }
-                HStack(spacing: 0) {
-                    Toggle("", isOn: Binding(
-                        get: { selected.contains(speaker) },
-                        set: { isOn in
-                            if isOn { selected.insert(speaker) }
-                            else { selected.remove(speaker) }
-                        }))
-                        .labelsHidden()
-                        .frame(width: 26)
-                        .disabled(applyState.isBusy)
-
-                    Text(model.targetName(speaker))
-                        .frame(width: 130, alignment: .leading)
-                    Text("\(destinationWord.capitalized) \(speaker + 1) EQ")
-                        .foregroundStyle(.secondary)
-                        .frame(width: 120, alignment: .leading)
-                    Text("\(design.filters(channel: speaker).count) of "
-                         + "\(CorrectionDesign.bandsPerBank)")
-                        .frame(width: 70, alignment: .trailing)
-                        .foregroundStyle(.secondary)
-                    Text(applied.map { String(format: "%.1f dB", $0.trimDb) } ?? "-")
-                        .frame(width: 74, alignment: .trailing)
-                        .foregroundStyle(.secondary)
-                    Text(applied.map { String(format: "%.1f dB", $0.matchDb + $0.residualDb) }
-                         ?? "-")
-                        .frame(width: 74, alignment: .trailing)
-                        .foregroundStyle(.secondary)
-                    Text(applied.map { String(format: "%.1f dB", $0.compensationDb) } ?? "-")
-                        .frame(width: 74, alignment: .trailing)
-                    Spacer()
+        let applying = applyRun.plans(model)
+        let hottest = applying.filter(\.runsHot).map(\.internalPeakDb).max()
+        // What the crossover column is for. Without a change there is nothing
+        // to say in it.
+        let changesCrossover = design.fittedChannels.contains { model.crossoverToWrite($0) != nil }
+        return RCCard(title: "Channels") {
+            RCInfo("Headroom is what this channel's filters need. Match is what "
+                   + (model.matchChannelLevels
+                      ? "brings it to the same level as the others."
+                      : "keeps your balance between the channels.")
+                   + " Gain change is what the \(destinationWord) gain moves by. It only ever goes down."
+                   + "\n\nNothing is saved to the preset. If the write does not read back "
+                   + "correctly, the original banks are restored."
+                   + (hottest.map { "\n\n" + hotText($0) } ?? ""))
+        } content: {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("Channel").frame(maxWidth: .infinity, alignment: .leading)
+                    if changesCrossover {
+                        Text("New crossover").frame(width: 136, alignment: .leading)
+                    }
+                    Text("Bands").frame(width: 60, alignment: .trailing)
+                    Text("Headroom").frame(width: 62, alignment: .trailing)
+                    Text("Match").frame(width: 62, alignment: .trailing)
+                    Text("Gain change").frame(width: 70, alignment: .trailing)
                 }
-                .font(.system(size: 11))
+                .font(.rcColumn)
+                .foregroundStyle(Color.rcSecondary)
+                .padding(.bottom, 5)
+
+                ForEach(design.fittedChannels, id: \.self) { speaker in
+                    RCDivider()
+                    // An unselected channel is not part of the match, so it has
+                    // no figures to show.
+                    channelRow(speaker, applied: applying.first { $0.speakerIndex == speaker },
+                               changesCrossover: changesCrossover)
+                }
             }
 
-            note("Filters is the headroom this channel's filters need. Match is what "
-                 + (model.matchChannelLevels
-                    ? "brings it to the same level as the others."
-                    : "keeps your balance between the channels.")
-                 + " Total is what the \(destinationWord) gain moves by. It only ever "
-                 + "goes down.")
-
-            if let hottest = applying.filter(\.runsHot).map(\.internalPeakDb).max() {
-                let text = String(
-                    format: "An output's gain sits after its EQ, so the filters "
-                          + "themselves reach %.1f dB on the way through even though "
-                          + "the output stays under the ceiling. Whether the DSP "
-                          + "saturates in between has not been measured on this "
-                          + "firmware.", hottest)
-                if hottest > ChannelApplyPlan.hotWarningDb {
-                    Label(text + " That is close enough to the limit to be worth "
-                          + "correcting at the input instead, where the attenuation "
-                          + "lands before the filters.",
-                          systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    note(text)
-                }
+            // Next to what it is about, and above the fold: this is the part
+            // that cannot be undone by unticking something afterwards.
+            if !isOnDevice {
+                RCNotice(.warning, "All ten PEQ bands on each selected \(destinationWord) are replaced, "
+                         + "not merged with the filters you have there now."
+                         + (model.mode == .inputChannels
+                            ? " Input banks are where tone controls and house EQ usually live." : ""))
+            }
+            if isSplittingCrossover {
+                RCNotice(.warning, "Not every output the new crossover belongs to is selected. The "
+                         + "speakers and the subwoofer need it together.")
+            }
+            if let hottest, hottest > ChannelApplyPlan.hotWarningDb {
+                RCNotice(.warning, hotText(hottest) + " That is close enough to the limit to be "
+                         + "worth correcting at the input instead, where the attenuation lands "
+                         + "before the filters.")
             }
         }
+    }
+
+    private func hotText(_ peak: Double) -> String {
+        String(format: "An output's gain sits after its EQ, so the filters themselves reach "
+               + "%.1f dB on the way through even though the output stays under the ceiling. "
+               + "Whether the DSP saturates in between has not been measured on this firmware.",
+               peak)
+    }
+
+    private func channelRow(_ speaker: Int, applied: ChannelApplyPlan?,
+                            changesCrossover: Bool) -> some View {
+        let crossover = applied?.crossover.map {
+            CrossoverDisclosure.read(outputIndex: speaker, bands: $0.bands)?.description ?? "None"
+        } ?? (applied == nil ? "-" : "Unchanged")
+        func db(_ value: Double?) -> String { value.map { String(format: "%.1f dB", $0) } ?? "-" }
+        return HStack(spacing: 8) {
+            Toggle(isOn: Binding(
+                get: { applyRun.selected.contains(speaker) },
+                set: { isOn in
+                    if isOn { applyRun.selected.insert(speaker) }
+                    else { applyRun.selected.remove(speaker) }
+                })) {
+                RCChannelName(name: model.targetName(speaker), colour: model.channelColor(speaker))
+                    .padding(.leading, 4)
+            }
+            .disabled(applyRun.isBusy)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if changesCrossover {
+                    Text(crossover)
+                        .lineLimit(1)
+                        .help(crossover)
+                        .frame(width: 136, alignment: .leading)
+                }
+                Text("\(design.filters(channel: speaker).count) of "
+                     + "\(CorrectionDesign.bandsPerBank)")
+                    .frame(width: 60, alignment: .trailing)
+                Text(db(applied?.trimDb)).frame(width: 62, alignment: .trailing)
+                Text(db(applied.map { $0.matchDb + $0.residualDb }))
+                    .frame(width: 62, alignment: .trailing)
+            }
+            .foregroundStyle(Color.rcSecondary)
+            Text(db(applied.map { Double($0.compensationDb) }))
+                .foregroundStyle(Color.rcPrimary)
+                .frame(width: 70, alignment: .trailing)
+        }
+        .font(.rcValue)
+        .frame(height: RCMetrics.row)
     }
 
     // MARK: - Outcome
 
     @ViewBuilder
     private var outcome: some View {
-        switch applyState {
-        case .idle:
-            EmptyView()
-        case .applying(let channel, let total):
-            HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text("Writing \(model.targetName(channel)), \(total) channel"
-                     + (total == 1 ? "" : "s") + " selected.")
-                    .font(.system(size: 12))
-                Spacer()
-            }
-        case .applied:
-            formSection("APPLIED") {
-                Label("Written and read back correctly.",
-                      systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.green)
-                note("Nothing has been saved to flash. Use Save to Current Preset in "
-                     + "the main window to keep this across a power cycle, or reload "
-                     + "the preset to discard it.")
-                compare
+        switch applyRun.state {
+        case .idle, .applying, .applied:
+            switch applyRun.standing(model) {
+            case .current:
+                RCNotice(.success, "Written and read back correctly. To keep it, use Save to "
+                         + "Current Preset in the main window.")
+            case .replaced:
+                RCNotice(.warning, "The filters or gains on the DSPi have changed since this was "
+                         + "written. Apply it again to put it back.")
+            case .disconnected where hasDevice:
+                RCNotice(.info, "This was written to another DSPi, not the one connected now.")
+            case .notApplied, .disconnected, .bypassed, .outOfDate:
+                EmptyView()
             }
         case .rolledBack(let reason):
-            formSection("ROLLED BACK") {
-                Label(reason, systemImage: "arrow.uturn.backward.circle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                note("Every channel in this apply was restored to what it held "
-                     + "before, including any that wrote successfully.")
-            }
+            RCNotice(.warning, reason + " Every channel was restored to what it held before, "
+                     + "including any that wrote successfully.")
         case .refused(let reason):
-            formSection("NOT APPLIED") {
-                Label(reason, systemImage: "xmark.octagon.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-                note("Nothing was written.")
-            }
+            RCNotice(.error, reason + " Nothing was written.")
         }
     }
 
-    // MARK: - Comparison
-
-    @ViewBuilder
-    private var compare: some View {
-        if let comparison {
-            CompareControl(comparison: comparison, isBypassed: $isBypassed)
+    private var listenCard: some View {
+        RCCard("Listen") {
+            if let comparison = applyRun.comparison {
+                CompareControl(comparison: comparison, isBusy: applyRun.isBusy || run.holdsDevice || !hasDevice)
+            } else {
+                RCNote("The comparison is not available.")
+            }
         }
     }
 
     // MARK: - Verification
 
-    private var verification: some View {
-        formSection("VERIFY") {
-            note("Put the microphone back where you measured the first position. Each "
-                 + "channel is swept once with its filters, gain and crossover running, "
-                 + "and compared with what was predicted for that spot. This also shows "
-                 + "whether the channels came out at the same level.")
+    private var verifyCard: some View {
+        RCCard("Measure the result") {
+            RCNote("Put the microphone back at the first position. Each channel is swept once with the "
+                   + "correction running, and compared with the prediction.")
 
-            HStack(spacing: 12) {
-                Button("Verify Correction") { runVerification() }
-                    .disabled(verifyState.isBusy || model.microphone == nil || isBypassed)
-                if case .sweeping(let speaker, let done, let total) = verifyState {
+            HStack(spacing: 10) {
+                if case .sweeping(let speaker, let done, let total) = applyRun.verifyState {
+                    Button("Stop") { applyRun.stopVerifying(model) }
+                        .controlSize(.regular)
                     ProgressView().controlSize(.small)
-                    Text("Sweeping \(model.targetName(speaker)), \(done + 1) of \(total).")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    RCNote("Sweeping \(model.targetName(speaker)), \(done + 1) of \(total)")
+                } else {
+                    let isFirst = applyRun.results.isEmpty
+                    let isDue = isFirst && applyRun.standing(model) == .current
+                    Button(isFirst ? "Verify Correction" : "Verify Again") {
+                        applyRun.verify(model)
+                    }
+                    .controlSize(.regular)
+                    .rcProminent(isDue)
+                    .keyboardShortcut(isDue ? .defaultAction : nil)
+                    .disabled(applyRun.isBusy || !hasDevice || model.microphone == nil
+                              || applyRun.isBypassed)
+                    if !hasDevice {
+                        RCNote("No DSPi is connected.")
+                    } else if model.microphone == nil {
+                        RCNote("No microphone is selected.")
+                    } else if applyRun.isBypassed {
+                        // Sweeping now would measure the bypassed system and
+                        // report the correction as having done nothing.
+                        RCNote("The correction is bypassed. Turn it back on first.")
+                    }
                 }
-                if model.microphone == nil {
-                    Text("No microphone selected.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                if isBypassed {
-                    // Sweeping now would measure the bypassed system and
-                    // report the correction as having done nothing.
-                    Text("The correction is bypassed for comparison.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
             }
 
-            if case .failed(let reason) = verifyState {
-                Label(reason, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let levelAgreement {
-                levelAgreementReport(levelAgreement)
-            }
-
-            if !verifyResults.isEmpty {
-                verificationResults
+            if case .failed(let reason) = applyRun.verifyState { RCNotice(.warning, reason) }
+            if !applyRun.residual.isEmpty, applyRun.results.isEmpty {
+                RCNote("The levels have been evened out. Verify again to check them.")
             }
         }
+    }
+
+    /// Every channel at once, so one that failed cannot sit behind another's
+    /// green tick.
+    private var resultCard: some View {
+        RCCard("What was measured") {
+            // What it comes to, ahead of the figures behind it.
+            ForEach(applyRun.results.filter { !$0.agreesWithPrediction }) { result in
+                RCNotice(.warning, "\(model.targetName(result.speakerIndex)): \(result.summary)")
+            }
+            if let agreement = applyRun.levelAgreement { levelReport(agreement) }
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Text("Channel").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Response").frame(width: 190, alignment: .leading)
+                    Text("Level against the others").frame(width: 130, alignment: .trailing)
+                }
+                .font(.rcColumn)
+                .foregroundStyle(Color.rcSecondary)
+                .padding(.bottom, 5)
+                ForEach(applyRun.results) { result in
+                    RCDivider()
+                    resultRow(result)
+                }
+            }
+        }
+    }
+
+    private func resultRow(_ result: VerificationResult) -> some View {
+        let isGood = result.agreesWithPrediction
+        let deviation = applyRun.levelAgreement?.deviations
+            .first { $0.speakerIndex == result.speakerIndex }?.deviationDb
+        return HStack(spacing: 12) {
+            RCChannelName(name: model.targetName(result.speakerIndex),
+                          colour: model.channelColor(result.speakerIndex))
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                Image(systemName: isGood ? "checkmark.circle.fill"
+                                         : "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isGood ? Color.green : .orange)
+                Text(String(format: "%.1f dB from predicted", result.rmsDeviationDb))
+            }
+            .frame(width: 190, alignment: .leading)
+            Text(deviation.map { String(format: "%+.2f dB", $0) } ?? "-")
+                .frame(width: 130, alignment: .trailing)
+        }
+        .font(.rcValue)
+        .foregroundStyle(Color.rcPrimary)
+        .frame(height: RCMetrics.row)
     }
 
     /// Whether the channels came out level with each other.
     ///
-    /// Reported separately from the per-channel shape comparison because it
-    /// answers a different question: the shape says whether the filters did
-    /// what was modelled, this says whether the balance between channels is
-    /// right. A correction can pass one and fail the other.
-    private func levelAgreementReport(_ agreement: LevelAgreement) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Image(systemName: agreement.passes
-                        ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(agreement.passes ? Color.green : Color.orange)
-                Text("CHANNEL LEVELS")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-                Text(String(format: "%.2f dB spread", agreement.worstDeviationDb))
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                Spacer()
-            }
-
-            Text(agreement.summary)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if !agreement.deviations.isEmpty {
-                ForEach(agreement.deviations) { deviation in
-                    HStack(spacing: 0) {
-                        Text(model.targetName(deviation.speakerIndex))
-                            .frame(width: 130, alignment: .leading)
-                        Text(String(format: "%+.2f dB", deviation.deviationDb))
-                            .frame(width: 90, alignment: .trailing)
-                            .foregroundStyle(abs(deviation.deviationDb)
-                                                > LevelAgreement.passWithinDb
-                                             ? Color.orange : Color.secondary)
-                        Spacer()
-                    }
-                    .font(.system(size: 11, design: .monospaced))
-                }
-            }
-
-            // Offered once. A second pass would be chasing noise rather than
-            // converging, and the tolerance is set where repeatability runs out.
-            if agreement.isRetryable, residual.isEmpty {
-                Button("Apply Residual Adjustment") { applyResidual(agreement) }
-                    .controlSize(.small)
-            } else if !residual.isEmpty {
-                Text("A residual adjustment has already been applied. Anything left "
-                     + "is at the limit of what remeasuring can resolve.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
+    /// Said separately from the response because it answers a different
+    /// question: a correction can have the right shape and the wrong balance.
+    @ViewBuilder
+    private func levelReport(_ agreement: LevelAgreement) -> some View {
+        if agreement.passes {
+            RCNotice(.success, agreement.summary)
+        } else if !applyRun.residual.isEmpty {
+            // Adjusted once already, so what is left is noise.
+            RCNotice(.info, String(format: "Channels differ by up to %.2f dB after being evened "
+                                   + "out, which is as close as measuring can bring them.",
+                                   agreement.worstDeviationDb))
+        } else {
+            let canFix = agreement.isRetryable && !applyRun.isBusy && !applyRun.isBypassed
+            RCNotice(.warning, agreement.summary,
+                     action: canFix ? "Even Out the Levels" : nil) {
+                applyRun.evenOutLevels(model)
             }
         }
-    }
-
-    private func applyResidual(_ agreement: LevelAgreement) {
-        let offsets = agreement.residualOffsets
-        guard !offsets.isEmpty else { return }
-
-        // The filters are correct and only the level needs closing, so this is
-        // a plain gain nudge folded into the level-match term.
-        //
-        // Only the differences between the offsets carry the fix, so they are
-        // shifted down until none is positive. Otherwise closing a spread of a
-        // dB could put a destination gain above unity, which is exactly what
-        // the rest of this screen guarantees it will not do.
-        let highest = offsets.values.max() ?? 0
-        let settled = offsets.mapValues { $0 - highest }
-
-        // Every channel with an offset is rewritten, because that shift moved
-        // all of them, not only the ones that were out. Built from `settled`
-        // rather than by reading the state property back, so what is written
-        // does not depend on when SwiftUI publishes the change.
-        let adjusted = chosen
-            .filter { settled[$0.speakerIndex] != nil }
-            .map { $0.nudged(by: settled[$0.speakerIndex] ?? 0) }
-        guard !adjusted.isEmpty else { return }
-        residual = settled
-
-        let applier = CorrectionApplier(target: model.vm,
-                                        expectedSerial: model.vm.selectedDevice?.serial,
-                                        expectedRouting: model.vm.matrixRouting)
-        self.applier = applier
-        Task {
-            await applier.apply(adjusted)
-            applyState = applier.state
-            readyToCompare(applier.state)
-        }
-    }
-
-    private var verificationResults: some View {
-        let shown = verifyResults.first { $0.speakerIndex == shownVerification }
-            ?? verifyResults.first
-
-        return VStack(alignment: .leading, spacing: 10) {
-            if verifyResults.count > 1 {
-                Picker("", selection: Binding(
-                    get: { shown?.speakerIndex ?? 0 },
-                    set: { shownVerification = $0 })) {
-                    ForEach(verifyResults) { result in
-                        Text(model.targetName(result.speakerIndex)).tag(result.speakerIndex)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 200)
-            }
-
-            if let shown {
-                VerificationPlot(measured: shown.measuredDb,
-                                 predicted: shown.predictedDb,
-                                 target: shown.targetDb,
-                                 frequencies: design.grid.frequencies)
-                    .frame(height: 200)
-
-                HStack(spacing: 18) {
-                    legend("Measured after", .green)
-                    legend("Predicted", .accentColor)
-                    legend("Target", .secondary)
-                    Spacer()
-                }
-
-                Label(shown.summary,
-                      systemImage: shown.agreesWithPrediction
-                        ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(shown.agreesWithPrediction ? Color.green : Color.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private func legend(_ label: String, _ colour: Color) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 1)
-                .fill(colour)
-                .frame(width: 14, height: 2)
-            Text(label)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private func runVerification() {
-        let verifier = CorrectionVerifier(session: model.run.session, design: design)
-        self.verifier = verifier
-        Task {
-            await verifier.verify(plans: chosen, model: model)
-            verifyState = verifier.state
-            verifyResults = verifier.results
-            levelAgreement = verifier.levelAgreement
-        }
-    }
-
-    // MARK: - Footer
-
-    private var footer: some View {
-        HStack(spacing: 12) {
-            Button("Back to Results") { model.step = .results }
-                .disabled(applyState.isBusy)
-            Spacer()
-
-            if case .applied = applyState {
-                Text("\(model.run.usablePositionCount) position"
-                     + (model.run.usablePositionCount == 1 ? "" : "s") + " measured")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-
-            Button("Apply to DSPi") { apply() }
-                .keyboardShortcut(.defaultAction)
-                .disabled(chosen.isEmpty || applyState.isBusy
-                          || model.vm.selectedDevice == nil)
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-    }
-
-    private func apply() {
-        // Identity and routing are captured now, from the state the correction
-        // was calculated against, and checked again inside the transaction.
-        let applier = CorrectionApplier(target: model.vm,
-                                        expectedSerial: model.vm.selectedDevice?.serial,
-                                        expectedRouting: model.vm.matrixRouting)
-        self.applier = applier
-        Task {
-            await applier.apply(chosen)
-            applyState = applier.state
-            readyToCompare(applier.state)
-        }
-    }
-
-    /// The comparison is rebuilt from whatever was just written, so a residual
-    /// pass cannot leave it bypassing to a level that is no longer there.
-    private func readyToCompare(_ state: CorrectionApplier.State) {
-        isBypassed = false
-        guard case .applied = state else { comparison = nil; return }
-        comparison = CorrectionComparison(target: model.vm,
-                                          expectedSerial: model.vm.selectedDevice?.serial,
-                                          plans: chosen)
-    }
-
-    // MARK: - Helpers
-
-    private func formSection<Content: View>(_ title: String,
-                                            @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func note(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
     }
 }
-
 
 // MARK: - Comparison
 
@@ -560,73 +390,26 @@ struct RoomCorrectionApplyView: View {
 /// it happens to be.
 ///
 /// Its own view because the comparison is a reference type created after the
-/// write lands, and the toggle has to follow its published state.
+/// write lands, and the switch has to follow its published state.
 private struct CompareControl: View {
     @ObservedObject var comparison: CorrectionComparison
-    /// Mirrored up so the Verify section can refuse to sweep a bypassed system.
-    @Binding var isBypassed: Bool
+    /// Whether something else is using the device.
+    let isBusy: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Toggle("Bypass the correction, at a matched level", isOn: Binding(
-                    get: { comparison.isBypassed },
-                    set: {
-                        comparison.setBypassed($0)
-                        isBypassed = comparison.isBypassed
-                    }))
-                    .font(.system(size: 12))
-                    .disabled(!comparison.canCompare)
-                Spacer()
-            }
-
-            Text("Switches the filters out and drops the level to match, so what you "
-                 + "hear is the difference in shape rather than in volume. This "
-                 + "changes the device live, and leaving this screen leaves it in "
-                 + "whichever state the switch is in.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if let failure = comparison.failure {
-                Label(failure, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        Picker("Playing", selection: Binding(
+            get: { comparison.isBypassed },
+            set: { comparison.setBypassed($0) })) {
+            Text("Corrected").tag(false)
+            Text("Bypassed").tag(true)
         }
-    }
-}
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .fixedSize()
+        .disabled(!comparison.canCompare || isBusy)
 
-// MARK: - Plot
-
-/// What was measured after applying, over what was predicted, over the target.
-///
-/// Measured and predicted are already referenced to a common mean by
-/// `CorrectionVerifier`, since the comparison is about whether the shape came
-/// out as modelled rather than about absolute level.
-private struct VerificationPlot: View {
-    let measured: [Double]
-    let predicted: [Double]
-    let target: [Double]
-    let frequencies: [Double]
-
-    var body: some View {
-        GeometryReader { geometry in
-            let size = geometry.size
-            let axis = FrequencyAxis(frequencies: frequencies)
-            let scale = FrequencyPlotScale(fitting: measured + predicted,
-                                           minimumHalfRange: 8, padding: 1.1)
-            ZStack {
-                FrequencyPlotBackground(axis: axis, scale: scale)
-                axis.path(target, scale: scale, in: size)
-                    .stroke(Color.secondary.opacity(0.5),
-                            style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                axis.path(predicted, scale: scale, in: size)
-                    .stroke(Color.accentColor.opacity(0.9), lineWidth: 1.5)
-                axis.path(measured, scale: scale, in: size)
-                    .stroke(Color.green, lineWidth: 2)
-            }
-        }
+        RCNote("Switches the filters out at a matched level, so you hear the difference in shape "
+               + "and not in volume. The DSPi stays the way you leave it.")
+        if let failure = comparison.failure { RCNotice(.warning, failure) }
     }
 }

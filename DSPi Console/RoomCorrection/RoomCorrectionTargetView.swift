@@ -2,18 +2,21 @@ import SwiftUI
 
 /// Design the house curve.
 ///
-/// The macro controls are the ones almost everyone should use, so they are the
-/// page. Anchors and fit limits are for people who know why they want them, so
-/// they live behind a disclosure rather than competing for attention with the
-/// tilt slider.
+/// The curve is edited where it is drawn, and the shape controls sit directly
+/// under it so both are in view at once. Points and fit limits are for people
+/// who know why they want them, so they stay closed until asked for.
 struct RoomCorrectionTargetView: View {
     @ObservedObject var model: RoomCorrectionModel
     @ObservedObject private var design: CorrectionDesign
 
-    @State private var showAdvanced = false
+    @State private var showsLimits = false
+    @State private var showsPoints = false
     @State private var selectedAnchor: UUID?
     @State private var newAnchorHz = "1000"
     @State private var newAnchorDb = "0"
+    @State private var averages = MeasuredAverages()
+    /// Return belongs to the point fields while one of them is being typed in.
+    @FocusState private var isTypingPoint: Bool
 
     init(model: RoomCorrectionModel) {
         self.model = model
@@ -21,70 +24,69 @@ struct RoomCorrectionTargetView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    curveSection
-                    Divider()
-                    presetSection
-                    Divider()
-                    shapeSection
-                    Divider()
-                    advancedSection
-                    if let message = design.errorMessage {
-                        Divider()
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(22)
+        RCPage(title: "Target",
+               subtitle: "Shape the sound every speaker is corrected towards.") {
+            stage
+        } content: {
+            if let message = design.errorMessage { RCNotice(.warning, message) }
+            shapeCard
+            RCCard {
+                RCDisclosure(title: "Correction limits",
+                             detail: String(format: "%.0f%% strength, up to %.0f dB boost",
+                                            design.options.strength * 100,
+                                            design.options.boostLimitDb),
+                             isExpanded: $showsLimits) { limitControls }
             }
-            Divider()
-            footer
+            RCCard {
+                RCDisclosure(title: "Curve points",
+                             detail: design.anchors.isEmpty ? "None" : "\(design.anchors.count)",
+                             isExpanded: $showsPoints) { pointControls }
+            }
+        } bar: {
+            Button("Back") { model.step = model.hasCrossoverStep ? .crossover : .measurements }
+            Spacer()
+            if design.isFitting {
+                ProgressView().controlSize(.small)
+                RCBarStatus(text: "Calculating")
+            } else if model.run.usablePositionCount == 0 {
+                RCBarStatus(text: "Measure at least one position first.")
+            } else if design.isStale && !design.fits.isEmpty {
+                RCBarStatus(text: "Something has changed since this was calculated.")
+            }
+            Button("Calculate Correction") { recompute() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(isTypingPoint ? nil : .defaultAction)
+                .disabled(design.isFitting || model.run.usablePositionCount == 0)
         }
     }
 
-    // MARK: - The curve
-
-    private var curveSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("HOUSE CURVE")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if selectedAnchor != nil {
-                    Button("Remove Point") { removeSelectedPoint() }
-                        .controlSize(.small)
-                }
-                Button("Reset Curve") {
-                    design.resetCurve()
-                    selectedAnchor = nil
-                }
-                .controlSize(.small)
-                .disabled(design.anchors.isEmpty && !design.isStale)
-            }
-
-            InteractiveTargetPlot(design: design,
-                                  measured: measuredCurves,
-                                  selectedAnchor: $selectedAnchor)
-                .frame(height: 240)
-                .onDeleteCommand { removeSelectedPoint() }
-
-            Text(design.target.summary)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-
-            Text("Drag the shaded edges to set where correction applies, the dots on "
-                 + "the curve ends for bass and treble, and click anywhere to add a "
-                 + "point the curve is pulled through.")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
+    private func recompute() {
+        Task {
+            await model.calculateShowingProgress()
+            guard !design.fits.isEmpty else { return }
+            model.hasUnseenCorrection = true
+            model.step = .results
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Graph
+
+    private var stage: some View {
+        let channels = model.selectedTargets.sorted()
+        return RCStage(axis: FrequencyAxis(frequencies: design.grid.frequencies)) {
+            RCChannelPicker(model: model, channels: channels,
+                            shown: model.shownChannel(of: channels))
+        } trailing: {
+            RCLegend(entries: (measuredCurves.isEmpty ? [] : [
+                .init(label: "Measured", colour: model.shownChannel(of: channels)
+                    .map(model.channelColor) ?? .accentColor)
+            ]) + [.init(label: "Target", colour: .primary.opacity(0.85))])
+        } plot: {
+            InteractiveTargetPlot(design: design, measured: measuredCurves,
+                                  zeroDb: model.graphZeroDb,
+                                  selectedAnchor: $selectedAnchor)
+                .onDeleteCommand { removeSelectedPoint() }
+        }
     }
 
     private func removeSelectedPoint() {
@@ -97,209 +99,126 @@ struct RoomCorrectionTargetView: View {
     /// The measured average per selected speaker.
     ///
     /// All of them, not one: a single target has to serve every speaker, so
-    /// seeing where they diverge is exactly what informs the choice. Available
-    /// before any fit exists, which is when the curve is actually chosen.
-    private var measuredCurves: [[Double]] {
-        MeasurementProgress.accumulate(positions: model.run.positions,
-                                       speakers: model.selectedTargets.sorted(),
-                                       grid: design.grid)
-            .compactMap { $0.average ?? $0.positions.first }
-    }
-
-    // MARK: - Presets
-
-    private var presetSection: some View {
-        formSection("STARTING POINT") {
-            Picker("", selection: $design.preset) {
-                ForEach(RoomCorrectionCore.TargetPreset.allCases, id: \.self) { preset in
-                    Text(preset.displayName).tag(preset)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 420)
-
-            Text(design.preset.explanation)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            note("A preset replaces the shape below. Points you have added to the curve "
-                 + "are your own edits and are kept.")
-        }
+    /// seeing where they diverge is exactly what informs the choice.
+    private var measuredCurves: [InteractiveTargetPlot.Trace] {
+        let shown = model.shownChannel(of: model.selectedTargets.sorted())
+        return averages.curves(positions: model.run.positions, speakers: model.selectedTargets.sorted(),
+                        grid: design.grid)
+            .map { .init(values: $0.values, colour: model.channelColor($0.speaker),
+                         isShown: $0.speaker == shown) }
     }
 
     // MARK: - Shape
 
-    private var shapeSection: some View {
-        formSection("SHAPE") {
-            slider("Tilt", value: Binding(
-                get: { design.target.tiltDbPerOctave },
-                set: { design.target.tiltDbPerOctave = $0 }),
-                   range: -2...0.5, format: "%.2f dB/oct",
-                   help: "How much the curve falls across the band. This is the single "
-                       + "control that most changes how a system sounds.")
-
-            slider("Bass lift", value: Binding(
-                get: { design.target.bassGainDb },
-                set: { design.target.bassGainDb = $0 }),
-                   range: -6...12, format: "%.1f dB",
-                   help: "Extra weight below the transition, on top of the tilt.")
-
-            slider("Bass transition", value: Binding(
-                get: { design.target.bassTransitionHz },
-                set: { design.target.bassTransitionHz = $0 }),
-                   range: 40...300, format: "%.0f Hz",
-                   help: "Where the bass lift takes effect.")
-
-            slider("Treble", value: Binding(
-                get: { design.target.trebleGainDb },
-                set: { design.target.trebleGainDb = $0 }),
-                   range: -8...6, format: "%.1f dB",
-                   help: "Lift or cut above the treble transition. Cutting here is far "
-                       + "more often what a bright room needs.")
-
-            slider("Treble transition", value: Binding(
-                get: { design.target.trebleTransitionHz },
-                set: { design.target.trebleTransitionHz = $0 }),
-                   range: 2000...16000, format: "%.0f Hz",
-                   help: "Where the treble adjustment begins.")
-
-            slider("Shelf width", value: Binding(
-                get: { design.target.shelfWidthOctaves },
-                set: { design.target.shelfWidthOctaves = $0 }),
-                   range: 0.5...3, format: "%.1f oct",
-                   help: "How gradually the bass and treble shelves arrive. Wider is "
-                       + "less audible as a transition.")
+    private var shapeCard: some View {
+        RCCard(title: "Shape") {
+            RCInfo(design.preset.explanation + "\n\nA preset replaces the shape. Points you have "
+                   + "added to the curve are your own edits and are kept.")
+            Picker("Starting point", selection: $design.preset) {
+                ForEach(RoomCorrectionCore.TargetPreset.allCases, id: \.self) { preset in
+                    Text(preset.displayName).tag(preset)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
+            Button("Reset") {
+                design.resetCurve()
+                selectedAnchor = nil
+            }
+            .help("Put the shape back to the preset and remove your points")
+            .disabled(!design.isEdited)
+        } content: {
+            HStack(alignment: .top, spacing: 28) {
+                VStack(spacing: 6) {
+                    slider("Tilt", $design.target.tiltDbPerOctave, -2...0.5, "%.2f dB/oct",
+                           "How much the curve falls across the band. This is the single control "
+                           + "that most changes how a system sounds.")
+                    slider("Bass", $design.target.bassGainDb, -6...12, "%+.1f dB",
+                           "Extra weight below the bass frequency, on top of the tilt.")
+                    slider("Bass from", $design.target.bassTransitionHz, 40...300, "%.0f Hz",
+                           "Where the bass lift takes effect.")
+                }
+                VStack(spacing: 6) {
+                    slider("Shelf width", $design.target.shelfWidthOctaves, 0.5...3, "%.1f oct",
+                           "How gradually the bass and treble shelves arrive. Wider is less "
+                           + "audible as a transition.")
+                    slider("Treble", $design.target.trebleGainDb, -8...6, "%+.1f dB",
+                           "Lift or cut above the treble frequency. Cutting here is far more "
+                           + "often what a bright room needs.")
+                    slider("Treble from", $design.target.trebleTransitionHz, 2000...16000,
+                           "%.0f Hz", "Where the treble adjustment begins.")
+                }
+            }
+            HStack(spacing: 10) {
+                if let anchor = design.anchors.first(where: { $0.id == selectedAnchor }) {
+                    RCNote(String(format: "Point at %.0f Hz, %+.1f dB.",
+                                  anchor.freqHz, anchor.gainDb))
+                        .fixedSize()
+                    Button("Remove Point") { removeSelectedPoint() }
+                } else {
+                    RCNote("Drag the handles on the graph, or click it to add a point. The "
+                           + "shaded edges set where correction stops.")
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 20)
         }
     }
 
-    // MARK: - Advanced
-
-    private var advancedSection: some View {
-        DisclosureGroup(isExpanded: $showAdvanced) {
-            VStack(alignment: .leading, spacing: 18) {
-                anchorControls
-                Divider()
-                limitControls
-            }
-            .padding(.top, 12)
-        } label: {
-            Text("ADVANCED")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
-        }
+    private func slider(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>,
+                        _ format: String, _ help: String) -> some View {
+        RCSlider(title: title, value: value, range: range,
+                 readout: String(format: format, value.wrappedValue), help: help, labelWidth: 78)
     }
 
-    private var anchorControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Curve points")
-                .font(.system(size: 12, weight: .medium))
-            note("The same points you can drag on the graph, for setting one exactly. "
-                 + "Each pulls the curve through that frequency and eases back to the "
-                 + "shape either side; use the bass and treble handles for everything "
-                 + "below or above a frequency.")
-
-            ForEach(design.anchors) { anchor in
-                HStack(spacing: 10) {
-                    Text(String(format: "%.0f Hz", anchor.freqHz))
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(width: 90, alignment: .leading)
-                    Slider(value: Binding(
-                        get: { anchor.gainDb },
-                        set: { design.updateAnchor(anchor, gainDb: $0) }),
-                           in: -12...12)
-                        .frame(width: 200)
-                    Text(String(format: "%+.1f dB", anchor.gainDb))
-                        .font(.system(size: 11, design: .monospaced))
-                        .frame(width: 70, alignment: .leading)
-                    Button("Remove") { design.removeAnchor(anchor) }
-                        .controlSize(.small)
-                    Spacer()
-                }
-            }
-
-            HStack(spacing: 8) {
-                TextField("Hz", text: $newAnchorHz)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 80)
-                TextField("dB", text: $newAnchorDb)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 70)
-                Button("Add Anchor") {
-                    guard let hz = Double(newAnchorHz), let db = Double(newAnchorDb),
-                          hz >= design.grid.minHz, hz <= design.grid.maxHz else { return }
-                    design.addAnchor(freqHz: hz, gainDb: db)
-                }
-                if !design.anchors.isEmpty {
-                    Button("Clear All") { design.clearAnchors() }
-                }
-                Spacer()
-            }
-        }
-    }
+    // MARK: - Limits
 
     private var limitControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Correction limits")
-                .font(.system(size: 12, weight: .medium))
-
-            slider("Strength", value: Binding(
-                get: { design.options.strength * 100 },
-                set: { design.options.strength = $0 / 100 }),
-                   range: 20...100, format: "%.0f%%",
-                   help: "How much of the gap between your room and the target to "
-                       + strengthDescription)
-
-            slider("Maximum cut", value: Binding(
-                get: { design.options.maxCutDb },
-                set: { design.options.maxCutDb = $0 }),
-                   range: 3...24, format: "%.0f dB",
-                   help: "Cutting is cheap: it costs headroom but cannot ask the "
-                       + "speaker for anything it cannot give.")
-
-            slider("Maximum boost", value: Binding(
-                get: { design.options.boostLimitDb },
-                set: { design.options.boostLimitDb = $0 }),
-                   range: 0...12, format: "%.0f dB",
-                   help: "Boosting asks a driver for output it may not have. Zero, the "
-                       + "default, means cut only - which is what most rooms want and "
-                       + "what no room is harmed by.")
-
-            slider("Boost sharpness", value: Binding(
-                get: { design.options.maxBoostQ },
-                set: { design.options.maxBoostQ = $0 }),
-                   range: 1...8, format: "Q %.1f",
-                   help: "How narrow a boosting band may be. Higher reaches into "
-                       + "tighter dips; a narrow boost is also more often fighting "
-                       + "a cancellation, which is refused separately wherever the "
-                       + "seats disagree.")
-                .disabled(design.options.boostLimitDb <= 0)
-                .opacity(design.options.boostLimitDb <= 0 ? 0.45 : 1)
-
-            // Shown as willingness rather than as the floor it sets, so the
-            // slider moves the same way as the effect the user is after.
-            slider("Null filling", value: Binding(
-                get: { (1 - design.options.boostReliabilityFloor) * 100 },
-                set: { design.options.boostReliabilityFloor = 1 - $0 / 100 }),
-                   range: 10...90, format: "%.0f%%",
-                   help: "How much the seats have to agree before a dip is filled. "
-                       + "The other two say how much boost and how narrow; this says "
-                       + "whether it happens at all, and it is the reason a dip you "
-                       + "can see goes uncorrected. Raise it to fill more. A dip the "
-                       + "seats disagree about is a cancellation that moves with the "
-                       + "microphone, and boosting one spends headroom without "
-                       + "filling it for anybody.")
-                .disabled(design.options.boostLimitDb <= 0)
-                .opacity(design.options.boostLimitDb <= 0 ? 0.45 : 1)
-
-            Toggle("Allow shelving filters", isOn: Binding(
-                get: { design.options.allowShelves },
-                set: { design.options.allowShelves = $0 }))
-                .font(.system(size: 12))
-
-            note("Shelves fix a broad tonal tilt with one band where peaking filters "
-                 + "would need several, leaving more of the budget for the room's "
-                 + "actual problems.")
+        let boosts = design.options.boostLimitDb > 0
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 28) {
+                VStack(spacing: 6) {
+                    slider("Strength", Binding(
+                        get: { design.options.strength * 100 },
+                        set: { design.options.strength = $0 / 100 }), 20...100, "%.0f%%",
+                           "How much of the gap between your room and the target to close. "
+                           + strengthDescription)
+                    slider("Most cut", $design.options.maxCutDb, 3...24, "%.0f dB",
+                           "Cutting is cheap: it costs headroom but cannot ask the speaker for "
+                           + "anything it cannot give.")
+                    slider("Most boost", $design.options.boostLimitDb, 0...12, "%.0f dB",
+                           "Boosting asks a driver for output it may not have. Zero means cut "
+                           + "only, which no room is harmed by.")
+                }
+                VStack(spacing: 6) {
+                    slider("Boost Q", $design.options.maxBoostQ, 1...8, "%.1f",
+                           "How narrow a boosting band may be. Higher reaches into tighter dips. "
+                           + "A narrow boost is also more often fighting a cancellation, which is "
+                           + "refused separately wherever the seats disagree.")
+                        .disabled(!boosts)
+                    // Shown as willingness rather than as the floor it sets, so
+                    // the slider moves the same way as the effect.
+                    slider("Fill dips", Binding(
+                        get: { (1 - design.options.boostReliabilityFloor) * 100 },
+                        set: { design.options.boostReliabilityFloor = 1 - $0 / 100 }),
+                           10...90, "%.0f%%",
+                           "How readily a dip is filled. This is the reason a dip you can see goes "
+                           + "uncorrected: one the seats disagree about is a cancellation that "
+                           + "moves with the microphone, and boosting it spends headroom without "
+                           + "filling it for anybody. Raise it to fill more.")
+                        .disabled(!boosts)
+                    HStack(spacing: 8) {
+                        Toggle("Allow shelving filters", isOn: $design.options.allowShelves)
+                            .font(.rcBody)
+                        Spacer(minLength: 0)
+                        RCInfo("Shelves fix a broad tonal tilt with one band where peaking filters "
+                               + "would need several, leaving more of them for the room's actual "
+                               + "problems.")
+                    }
+                    .frame(height: 22)
+                }
+            }
         }
     }
 
@@ -308,142 +227,112 @@ struct RoomCorrectionTargetView: View {
     private var strengthDescription: String {
         switch design.options.strength {
         case ..<0.45:
-            return "close. At this setting the correction is a light touch - "
-                 + "useful when a full correction measures well but sounds "
-                 + "over-processed."
+            return "At this setting the correction is a light touch, useful when a full "
+                 + "correction measures well but sounds over-processed."
         case ..<0.8:
-            return "close. Partial correction, which often keeps more of a "
-                 + "speaker's character while still fixing the worst of the room."
+            return "This is a partial correction, which often keeps more of a speaker's character "
+                 + "while still fixing the worst of the room."
         default:
-            return "close. Full correction, which is the right default: the fit "
-                 + "already declines to chase what it cannot fix."
+            return "This is a full correction, which is the right default: the calculation already "
+                 + "declines to chase what it cannot fix."
         }
     }
 
-    // MARK: - Footer
+    // MARK: - Points
 
-    private var footer: some View {
-        HStack(spacing: 12) {
-            Button("Back") { model.step = model.hasCrossoverStep ? .crossover : .measurements }
-            if design.isFitting {
-                ProgressView().controlSize(.small)
-                Text("Calculating.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            } else if let message = design.errorMessage {
-                Text(message)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if design.isStale && !design.fits.isEmpty {
-                Text("Something has changed since this was calculated.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+    private var pointControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            RCNote("The points you can drag on the graph, for setting one exactly. Each pulls the "
+                   + "curve through one frequency and eases back to the shape either side.")
+
+            ForEach(design.anchors) { anchor in
+                HStack(spacing: 10) {
+                    Text(String(format: "%.0f Hz", anchor.freqHz))
+                        .font(.rcValue)
+                        .frame(width: 70, alignment: .leading)
+                    Slider(value: Binding(get: { anchor.gainDb },
+                                          set: { design.updateAnchor(anchor, gainDb: $0) }),
+                           in: -12...12)
+                        .controlSize(.small)
+                        .frame(maxWidth: 260)
+                        .accessibilityLabel(String(format: "Gain at %.0f hertz", anchor.freqHz))
+                    Text(String(format: "%+.1f dB", anchor.gainDb))
+                        .font(.rcValue)
+                        .frame(width: 64, alignment: .trailing)
+                    Button("Remove") {
+                        design.removeAnchor(anchor)
+                        if selectedAnchor == anchor.id { selectedAnchor = nil }
+                    }
+                    .controlSize(.small)
+                    Spacer(minLength: 0)
+                }
             }
-            Spacer()
-            Button("Calculate Correction") { recompute() }
-                .keyboardShortcut(.defaultAction)
-                .disabled(design.isFitting || model.run.usablePositionCount == 0)
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-    }
 
-    private func recompute() {
-        model.calculate()
-        if !design.fits.isEmpty { model.step = .results }
-    }
-
-    // MARK: - Helpers
-
-    private func slider(_ label: String,
-                        value: Binding<Double>,
-                        range: ClosedRange<Double>,
-                        format: String,
-                        help: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(label)
-                    .frame(width: 130, alignment: .leading)
-                Slider(value: value, in: range)
-                    .frame(width: 240)
-                Text(String(format: format, value.wrappedValue))
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(width: 90, alignment: .leading)
-                Spacer()
+            HStack(spacing: 6) {
+                TextField("Frequency", text: $newAnchorHz)
+                    .frame(width: 70)
+                    .focused($isTypingPoint)
+                    .onSubmit(addTypedPoint)
+                Text("Hz").foregroundStyle(Color.rcSecondary)
+                TextField("Gain", text: $newAnchorDb)
+                    .frame(width: 56)
+                    .focused($isTypingPoint)
+                    .onSubmit(addTypedPoint)
+                    .padding(.leading, 8)
+                Text("dB").foregroundStyle(Color.rcSecondary)
+                Button("Add Point", action: addTypedPoint)
+                .disabled(newPoint == nil)
+                .padding(.leading, 8)
+                if !design.anchors.isEmpty {
+                    Button("Clear All") {
+                        design.clearAnchors()
+                        selectedAnchor = nil
+                    }
+                }
+                Spacer(minLength: 0)
             }
-            .font(.system(size: 12))
-            Text(help)
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 130)
+            .font(.rcBody)
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.small)
         }
     }
 
-    private func formSection<Content: View>(_ title: String,
-                                            @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    private func addTypedPoint() {
+        guard let point = newPoint else { return }
+        design.addAnchor(freqHz: point.hz, gainDb: point.db)
     }
 
-    private func note(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+    private var newPoint: (hz: Double, db: Double)? {
+        guard let hz = Double(newAnchorHz), let db = Double(newAnchorDb),
+              hz >= design.grid.minHz, hz <= design.grid.maxHz else { return nil }
+        return (hz, db)
     }
 }
 
-// MARK: - Plot
-
-/// The target curve, over the measured average where one exists.
-private struct TargetCurvePlot: View {
-    let target: [Double]
-    let measured: [Double]
-    let frequencies: [Double]
-    let anchors: [CorrectionDesign.Anchor]
-
-    /// The measured curve re-referenced to the target's centre, so it sits
-    /// behind the target rather than wherever its absolute level happens to
-    /// be - which says nothing about shape.
-    private var measuredCentred: [Double] {
-        guard !measured.isEmpty, let low = target.min(), let high = target.max() else {
-            return []
-        }
-        let mean = measured.reduce(0, +) / Double(measured.count)
-        let targetCentre = (low + high) / 2
-        return measured.map { $0 - mean + targetCentre }
+/// The measured averages, kept until the measurements change: smoothing every
+/// position again on each step of a drag made the curve lag the pointer.
+private final class MeasuredAverages {
+    private struct Key: Equatable {
+        let positions: [UUID]
+        let measurements: Int
+        let speakers: [Int]
     }
 
-    var body: some View {
-        GeometryReader { geometry in
-            let size = geometry.size
-            let axis = FrequencyAxis(frequencies: frequencies)
-            let scale = FrequencyPlotScale(fitting: target.isEmpty ? measuredCentred : target,
-                                           minimumHalfRange: 6, padding: 1.25)
-            ZStack {
-                FrequencyPlotBackground(axis: axis, scale: scale)
-                axis.path(measuredCentred, scale: scale, in: size)
-                    .stroke(Color.secondary.opacity(0.5), lineWidth: 1)
-                axis.path(target, scale: scale, in: size)
-                    .stroke(Color.accentColor, lineWidth: 2)
+    private var key: Key?
+    private var cached: [(speaker: Int, values: [Double])] = []
 
-                ForEach(anchors) { anchor in
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 6, height: 6)
-                        .position(x: axis.x(forHz: anchor.freqHz, in: size.width),
-                                  y: scale.clampedY(forDb: scale.centre + anchor.gainDb,
-                                                    in: size.height))
-                }
+    func curves(positions: [MeasurementSession.Position], speakers: [Int],
+                grid: RoomCorrectionCore.Grid) -> [(speaker: Int, values: [Double])] {
+        let used = positions.filter(\.enabled)
+        let key = Key(positions: used.map(\.id),
+                      measurements: used.reduce(0) { $0 + $1.measurements.count },
+                      speakers: speakers)
+        guard key != self.key else { return cached }
+        self.key = key
+        cached = MeasurementProgress.accumulate(positions: positions, speakers: speakers, grid: grid)
+            .compactMap { entry in
+                (entry.average ?? entry.positions.first).map { (entry.speakerIndex, $0) }
             }
-        }
+        return cached
     }
 }

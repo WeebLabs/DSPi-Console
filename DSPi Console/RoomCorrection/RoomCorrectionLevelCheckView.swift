@@ -17,17 +17,22 @@ struct RoomCorrectionLevelCheckView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    microphoneSection
-                    Divider()
-                    levelsSection
-                }
-                .padding(22)
+        RCPage(title: "Level Check",
+               subtitle: "Short, quiet sweeps find how loud each channel has to play.") {
+            // The table needs its fixed columns and a bar worth reading.
+            RCColumns(leadingWidth: 290, pairsFrom: 760) {
+                beforeCard
+            } trailing: {
+                levelsCard
             }
-            Divider()
-            footer
+        } bar: {
+            Button("Back") { model.step = .setup }
+                .disabled(run.isRunning)
+            Spacer()
+            Button("Continue to Measurements") { model.step = .measurements }
+                .rcProminent(isDone)
+                .keyboardShortcut(isDone ? .defaultAction : nil)
+                .disabled(run.isRunning || !isDone)
         }
         .onDisappear {
             // Leaving must not leave the device rewired, or still playing.
@@ -35,85 +40,138 @@ struct RoomCorrectionLevelCheckView: View {
         }
     }
 
-    // MARK: - Microphone
+    // MARK: - What to do first
 
-    private var microphoneSection: some View {
-        formSection("MICROPHONE") {
-            Text(model.microphone?.name ?? "No microphone selected")
-                .font(.system(size: 12, weight: .medium))
-            note("Put the microphone where you normally sit, pointing at the ceiling "
-                 + "if it is an omnidirectional measurement microphone such as a UMIK-1.")
+    private var beforeCard: some View {
+        RCCard("Before you start") {
+            step("mic", "Place the microphone",
+                 "Where you normally sit. Point it at the ceiling if it is an omnidirectional "
+                 + "measurement microphone such as a UMIK-1.")
+            step("speaker.wave.2", "Set the volume",
+                 "To where you usually listen, then leave it alone.")
 
             // Only when it could not be held: a gain someone can still move is
             // theirs to leave alone.
             if let outcome = check.microphoneGainOutcome, !outcome.isPinned {
-                warning(outcome.explanation)
+                RCNotice(.warning, outcome.explanation)
             }
-        }
-    }
 
-    // MARK: - Levels
-
-    private var levelsSection: some View {
-        formSection("LEVELS") {
-            note("Short, quiet sweeps play through each channel in turn, no louder than "
-                 + "the room needs. Set the volume to where you usually listen first.")
-
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(speakers, id: \.self) { speaker in
-                    row(speaker)
-                }
-            }
-            .padding(.vertical, 4)
-
-            HStack(spacing: 12) {
+            Group {
                 if run.isRunning {
                     Button("Stop") { run.cancel() }
                 } else {
                     Button(hasFindings ? "Check Again" : "Check Levels") {
                         run.checkLevels(model: model)
                     }
+                    .rcProminent(!isDone)
                     .keyboardShortcut(isDone ? nil : .defaultAction)
-                    .disabled(!run.canCapture(model: model))
+                    .disabled(!run.canCapture(model: model) || !model.canContinue)
                 }
-                Spacer()
             }
+            .controlSize(.regular)
+            // Under the words rather than the symbols.
+            .padding(.leading, 30)
+
+            if !run.isRunning { RCSetupBlocker(model: model) }
+        }
+    }
+
+    private func step(_ symbol: String, _ title: String, _ detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 14))
+                .foregroundStyle(Color.rcSecondary)
+                .frame(width: 20, height: 16)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.rcPrimary)
+                RCNote(detail)
+            }
+        }
+    }
+
+    // MARK: - Levels
+
+    private var levelsCard: some View {
+        RCCard(title: "Sweep levels") {
+            Text(model.microphone?.name ?? "No microphone selected")
+                .font(.rcCaption)
+                .foregroundStyle(Color.rcSecondary)
+                .lineLimit(1)
+        } content: {
+            if !speakers.isEmpty {
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        Text("Channel").frame(width: 110, alignment: .leading)
+                        Text("Sweep level").frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Length").frame(width: 44, alignment: .trailing)
+                        Text("Status").frame(width: 100, alignment: .leading)
+                            .padding(.leading, 8)
+                    }
+                    .font(.rcColumn)
+                    .foregroundStyle(Color.rcSecondary)
+                    .padding(.bottom, 5)
+                    ForEach(speakers, id: \.self) { speaker in
+                        RCDivider()
+                        row(speaker)
+                    }
+                }
+            }
+            if speakers.isEmpty { RCNote("No channels are selected. Choose some in Setup.") }
 
             if !run.isRunning {
-                ForEach(model.unsafeSweeps + [run.errorMessage].compactMap { $0 }
-                            + model.levelProblems(), id: \.self) { warning($0) }
+                ForEach([run.errorMessage].compactMap { $0 }
+                            + model.levelProblems(), id: \.self) { RCNotice(.warning, $0) }
             }
         }
     }
 
     private func row(_ speaker: Int) -> some View {
-        HStack(spacing: 10) {
-            Text(model.targetName(speaker))
-                .font(.system(size: 12))
-                .lineLimit(1)
-                .frame(width: 130, alignment: .leading)
-            Group {
-                if check.checking == speaker {
-                    ProgressView().controlSize(.small)
-                } else if let finding = check.findings[speaker] {
-                    Image(systemName: finding.problem == nil ? "checkmark.circle.fill"
-                                                             : "exclamationmark.triangle.fill")
-                        .foregroundStyle(finding.problem == nil ? Color.green : Color.orange)
-                } else {
-                    Image(systemName: "circle").foregroundStyle(.tertiary)
-                }
+        HStack(spacing: 12) {
+            RCChannelName(name: model.targetName(speaker), colour: model.channelColor(speaker))
+                .frame(width: 110, alignment: .leading)
+            LevelBar(levelDbfs: usableSetting(speaker)?.levelDbfs,
+                     colour: model.channelColor(speaker))
+                .frame(minWidth: 40)
+            Text(usableSetting(speaker).map { String(format: "%.0f dBFS", $0.levelDbfs) } ?? "")
+                .font(.rcValue)
+                .foregroundStyle(Color.rcPrimary)
+                .frame(width: 62, alignment: .trailing)
+            Text(usableSetting(speaker).map { String(format: "%.0f s", $0.seconds) } ?? "")
+                .font(.rcValue)
+                .foregroundStyle(Color.rcSecondary)
+                .frame(width: 44, alignment: .trailing)
+            HStack(spacing: 6) {
+                mark(speaker).frame(width: 16, height: 16)
+                Text(status(speaker))
+                    .foregroundStyle(Color.rcSecondary)
+                    .lineLimit(1)
             }
-            .frame(width: 20, height: 16)
-            Text(status(speaker))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(width: 130, alignment: .leading)
-            Text(detail(speaker))
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .frame(width: 120, alignment: .leading)
-            Spacer()
+            .frame(width: 100, alignment: .leading)
+            .padding(.leading, 8)
         }
+        .font(.rcBody)
+        .frame(height: RCMetrics.row)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func mark(_ speaker: Int) -> some View {
+        if check.checking == speaker {
+            ProgressView().controlSize(.small)
+        } else if let finding = check.findings[speaker] {
+            Image(systemName: finding.problem == nil ? "checkmark.circle.fill"
+                                                     : "exclamationmark.triangle.fill")
+                .foregroundStyle(finding.problem == nil ? Color.green : Color.orange)
+        } else {
+            Image(systemName: "circle").foregroundStyle(Color.rcTertiary)
+        }
+    }
+
+    private func usableSetting(_ speaker: Int) -> SweepSetting? {
+        guard check.checking != speaker, let finding = check.findings[speaker],
+              finding.problem?.blocksMeasuring != true else { return nil }
+        return finding.setting
     }
 
     private func status(_ speaker: Int) -> String {
@@ -123,33 +181,9 @@ struct RoomCorrectionLevelCheckView: View {
         case nil: return "Ready"
         case .notHeard: return "Not heard"
         case .tooLoud: return "Too loud"
-        case .noisy(let hz, _): return hz <= 200 ? "Ready, noisy bass" : "Too noisy"
+        case .noisy(let hz, _): return hz <= 200 ? "Noisy bass" : "Too noisy"
         }
     }
-
-    private func detail(_ speaker: Int) -> String {
-        guard check.checking != speaker, let finding = check.findings[speaker],
-              finding.problem?.blocksMeasuring != true else { return "" }
-        return String(format: "%.0f dBFS, %.0f s", finding.setting.levelDbfs,
-                      finding.setting.seconds)
-    }
-
-    // MARK: - Footer
-
-    private var footer: some View {
-        HStack {
-            Button("Back") { model.step = .setup }
-                .disabled(run.isRunning)
-            Spacer()
-            Button("Continue to Measurements") { model.step = .measurements }
-                .keyboardShortcut(isDone ? .defaultAction : nil)
-                .disabled(run.isRunning || !isDone)
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-    }
-
-    // MARK: - Helpers
 
     private var speakers: [Int] { model.selectedTargets.sorted() }
 
@@ -161,29 +195,36 @@ struct RoomCorrectionLevelCheckView: View {
             check.findings[$0].map { $0.problem?.blocksMeasuring != true } ?? false
         }
     }
+}
 
-    private func formSection<Content: View>(_ title: String,
-                                            @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
-            content()
+/// How loud a sweep plays, on a scale up to digital full scale.
+private struct LevelBar: View {
+    let levelDbfs: Double?
+    let colour: Color
+
+    private static let floorDb = -60.0
+
+    var body: some View {
+        GeometryReader { geometry in
+            let fraction = levelDbfs.map { min(max(1 - $0 / Self.floorDb, 0), 1) } ?? 0
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.08))
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(colour)
+                    .frame(width: geometry.size.width * fraction)
+                    .animation(.easeOut(duration: 0.25), value: fraction)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 6)
+        .accessibilityHidden(true)
     }
+}
 
-    private func note(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func warning(_ text: String) -> some View {
-        Label(text, systemImage: "exclamationmark.triangle.fill")
-            .font(.system(size: 11))
-            .foregroundStyle(.orange)
-            .fixedSize(horizontal: false, vertical: true)
+extension View {
+    /// Filled while this is the thing to do next, plain otherwise, so a step
+    /// never shows two filled buttons.
+    @ViewBuilder
+    func rcProminent(_ isProminent: Bool) -> some View {
+        if isProminent { buttonStyle(.borderedProminent) } else { buttonStyle(.bordered) }
     }
 }

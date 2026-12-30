@@ -47,6 +47,129 @@ final class RoomCorrectionPlanTests: XCTestCase {
         model.vm.xoverData[channel]?[0] = band
     }
 
+    // MARK: - What has been applied
+
+    /// Two speakers, the second `quieter` dB down, measured and calculated.
+    private func makeCalculated(quieter: Double = 0) -> RoomCorrectionModel {
+        let model = makeModel()
+        model.mode = .outputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1]
+        model.run.session.stubPositions((0..<3).map { index in
+            .init(name: "P\(index)", measurements: [0, 1].map { speaker in
+                .init(speakerIndex: speaker,
+                      magnitudesDb: model.run.session.grid.frequencies.map {
+                          75 - Double(speaker) * quieter + 6 * exp(-pow(log2($0 / 60) * 6, 2))
+                      },
+                      quality: CaptureQuality(), verdict: .pass, latencySeconds: 0.01)
+            }, weight: 1)
+        })
+        model.captureGainBaselineIfNeeded()
+        model.calculate()
+        return model
+    }
+
+    /// The same, written to a DSPi that is still connected.
+    private func makeApplied() -> RoomCorrectionModel {
+        let model = makeCalculated(quieter: 4)
+        model.vm.selectedDevice = DSPiDevice(serial: "TESTDEVICE000000",
+                                             locationID: 0x1D10_0000)
+        model.applyRun.stub(written: model.applyRun.plans(model), results: [], target: model.vm)
+        return model
+    }
+
+    func testTheCorrectionIsOnlyOnTheDSPiWhileTheDSPiHoldsIt() throws {
+        let model = makeApplied()
+        let run = model.applyRun
+        XCTAssertEqual(run.standing(model), .current)
+
+        // As reloading the preset does, without this window being involved.
+        let channel = try XCTUnwrap(run.written.first).destinationChannel
+        let bands = model.vm.channelData[channel]
+        model.vm.channelData[channel] = Array(repeating: FilterParams(), count: 10)
+        XCTAssertEqual(run.standing(model), .replaced)
+        model.vm.channelData[channel] = bands
+        XCTAssertEqual(run.standing(model), .current)
+
+        model.vm.outputGainDB[0] += 1
+        XCTAssertEqual(run.standing(model), .replaced)
+        model.vm.outputGainDB[0] -= 1
+
+        let device = model.vm.selectedDevice
+        model.vm.selectedDevice = nil
+        XCTAssertEqual(run.standing(model), .disconnected)
+        model.vm.selectedDevice = DSPiDevice(serial: "ANOTHERDEVICE000",
+                                             locationID: 0x1D20_0000)
+        XCTAssertEqual(run.standing(model), .disconnected)
+        model.vm.selectedDevice = device
+        XCTAssertEqual(run.standing(model), .current)
+    }
+
+    func testCalculatingAgainKeepsHoldOfWhatIsOnTheDSPi() {
+        let model = makeApplied()
+        model.calculate()
+        XCTAssertEqual(model.applyRun.standing(model), .current, "nothing came out different")
+        XCTAssertNotNil(model.applyRun.comparison, "it can still be bypassed")
+
+        model.design.target.bassGainDb += 3
+        model.calculate()
+        XCTAssertEqual(model.applyRun.standing(model), .outOfDate)
+        XCTAssertNotNil(model.applyRun.comparison)
+    }
+
+    func testTheTargetIsDrawnInOnePlaceOnEveryStep() throws {
+        let model = makeCalculated(quieter: 4)
+        for channel in [0, 1] {
+            // As the Target step lays it over the measured average.
+            let preset = model.design.presetCurve
+            let level = RoomCorrectionModel.drawnLevel(try XCTUnwrap(model.average(channel)),
+                                                       above: preset)
+            let range = try XCTUnwrap(model.design.correctedRanges[channel])
+            let drawn = model.design.drawnTarget(channel: channel)
+            for (index, hz) in model.design.grid.frequencies.enumerated()
+            where range.contains(hz) {
+                XCTAssertEqual(drawn[index], preset[index] + level, accuracy: 0.3, "\(hz) Hz")
+            }
+        }
+    }
+
+    func testTheAppliedCorrectionStopsBeingCurrentWhenAnythingBehindItChanges() {
+        let model = makeCalculated(quieter: 4)
+        XCTAssertEqual(model.applyRun.selected, [0, 1])
+        XCTAssertFalse(model.applyRun.isApplied)
+
+        model.applyRun.stub(written: model.applyRun.plans(model), results: [], target: model.vm)
+        XCTAssertTrue(model.applyRun.isCurrent(model))
+
+        model.matchChannelLevels = false
+        XCTAssertFalse(model.applyRun.isCurrent(model), "the levels differ from what was written")
+        model.matchChannelLevels = true
+        XCTAssertTrue(model.applyRun.isCurrent(model))
+
+        model.design.target.bassGainDb += 3
+        XCTAssertFalse(model.applyRun.isCurrent(model), "the target has moved")
+        model.calculate()
+        XCTAssertFalse(model.applyRun.isCurrent(model), "the filters differ from what was written")
+        XCTAssertTrue(model.applyRun.isApplied, "the earlier correction is still on the device")
+    }
+
+    func testEveryGraphSharesOneZero() {
+        let model = makeCalculated(quieter: 4)
+        // The typical speaker sits on it, and a quieter one below.
+        XCTAssertEqual(model.graphZeroDb, 75, accuracy: 1)
+        XCTAssertEqual(RoomCorrectionModel.drawnLevel(model.average(1) ?? []),
+                       model.graphZeroDb - 4, accuracy: 0.01)
+    }
+
+    func testAnEditedTargetIsToldFromItsPreset() {
+        let design = CorrectionDesign()
+        XCTAssertFalse(design.isEdited)
+        design.target.tiltDbPerOctave -= 0.2
+        XCTAssertTrue(design.isEdited)
+        design.resetCurve()
+        XCTAssertFalse(design.isEdited)
+    }
+
     // MARK: - Disclosure surfacing
 
     func testInputModeNeverDisclosesACrossover() {

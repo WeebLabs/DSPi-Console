@@ -15,9 +15,19 @@ import SwiftUI
 struct InteractiveTargetPlot: View {
     @ObservedObject var design: CorrectionDesign
 
-    /// Faint measured averages, one per speaker. A single target has to serve
-    /// all of them, so all of them are worth seeing while it is chosen.
-    let measured: [[Double]]
+    /// Measured averages, one per speaker, in the speaker's colour. A single
+    /// target has to serve all of them, so all of them are worth seeing while
+    /// it is chosen.
+    let measured: [Trace]
+    /// The level drawn as 0 dB on every step.
+    var zeroDb = 0.0
+
+    struct Trace {
+        let values: [Double]
+        let colour: Color
+        /// Drawn at full strength, with the others behind it.
+        var isShown = true
+    }
 
     @Binding var selectedAnchor: UUID?
 
@@ -35,22 +45,29 @@ struct InteractiveTargetPlot: View {
             let size = geometry.size
             let axis = FrequencyAxis(frequencies: design.grid.frequencies)
             let curve = design.previewTargetCurve()
-            let responses = referenced(measured, to: curve)
-            let scale = FrequencyPlotScale(fitting: curve + responses.flatMap { $0 },
-                                           minimumHalfRange: 8)
+            // Measurements stay where every other step draws them, and the
+            // target is laid over the channel being shown.
+            let offset = offsetToTarget
+            let responses = measured.map { $0.values.map { $0 + offset } }
+            let scale = FrequencyPlotScale(zero: measured.isEmpty ? 0 : zeroDb + offset)
             let tester = hitTester(axis: axis, scale: scale, in: size)
 
             ZStack {
                 FrequencyPlotBackground(axis: axis, scale: scale)
                 curtains(axis: axis, in: size)
 
-                ForEach(Array(responses.enumerated()), id: \.offset) { _, response in
+                ForEach(Array(responses.enumerated()), id: \.offset) { index, response in
                     axis.path(response, scale: scale, in: size)
-                        .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                        .stroke(measured[index].colour.opacity(measured[index].isShown ? 0.9 : 0.4),
+                                lineWidth: measured[index].isShown ? 1.75 : 1.25)
+                        .clipped()
                 }
 
                 axis.path(curve, scale: scale, in: size)
-                    .stroke(Color.accentColor, lineWidth: 2)
+                    // White, as the target is on every step. Only what can be
+                    // dragged is in the accent colour.
+                    .stroke(Color.primary.opacity(0.85),
+                            style: StrokeStyle(lineWidth: 2.25, lineJoin: .round))
 
                 ghostPoint
                 shelfHandles(axis: axis, scale: scale, in: size)
@@ -81,20 +98,16 @@ struct InteractiveTargetPlot: View {
 
     // MARK: - Curves
 
-    /// Measured responses shifted onto the target's level.
+    /// What puts the shown channel on the target's level.
     ///
-    /// A measurement is absolute dBFS - around 75 - while a target sits near
-    /// zero. Plotted as they come, the scale spans both and neither is legible.
-    /// Only shape is being compared here, so each is referenced to its own mean
-    /// and then to the target's.
-    private func referenced(_ responses: [[Double]], to target: [Double]) -> [[Double]] {
-        guard !target.isEmpty else { return [] }
-        let targetMean = target.reduce(0, +) / Double(target.count)
-        return responses.compactMap { response in
-            guard !response.isEmpty else { return nil }
-            let mean = response.reduce(0, +) / Double(response.count)
-            return response.map { $0 - mean + targetMean }
-        }
+    /// A target sits near zero while a measurement is absolute, and only shape
+    /// is being compared. Taken against the preset rather than the curve as
+    /// edited, or a handle would push the graph along as it was dragged.
+    private var offsetToTarget: Double {
+        let preset = design.presetCurve
+        guard let response = measured.first(where: \.isShown)?.values,
+              response.count == preset.count else { return 0 }
+        return -RoomCorrectionModel.drawnLevel(response, above: preset)
     }
 
     // MARK: - Curtains
@@ -114,7 +127,7 @@ struct InteractiveTargetPlot: View {
         //
         // Positioned explicitly rather than laid out: a ZStack with offsets put
         // the shading in the middle of the plot instead of at its edges.
-        let veil = Color.black.opacity(0.42)
+        let veil = Color.black.opacity(0.32)
         return ZStack {
             if lowEdge > 0 {
                 veil.frame(width: lowEdge, height: size.height)
@@ -186,10 +199,15 @@ struct InteractiveTargetPlot: View {
         .position(point)
         .overlay(
             Text(label)
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(active ? Color.accentColor : .secondary)
-                .position(x: min(max(point.x, 22), size.width - 22),
-                          y: max(point.y - 14, 8))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(active ? Color.accentColor : Color.rcPrimary)
+                // Its own ground, since curves run behind it.
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(RoundedRectangle(cornerRadius: 4)
+                    .fill(Color(NSColor.controlBackgroundColor).opacity(0.85)))
+                .position(x: min(max(point.x, 27), size.width - 27),
+                          y: max(point.y - 18, 9))
         )
         .allowsHitTesting(false)
     }

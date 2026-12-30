@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - Window
@@ -8,6 +9,7 @@ import SwiftUI
 /// illustration beside the controls, so a fixed narrow column would defeat it.
 final class RoomCorrectionWindowController: NSObject, ObservableObject {
     private var window: NSWindow?
+    private var model: RoomCorrectionModel?
     @Published var isVisible: Bool = false
 
     @MainActor
@@ -25,7 +27,7 @@ final class RoomCorrectionWindowController: NSObject, ObservableObject {
         // is built this way too, and applying it later would show the default
         // chrome for a frame before it changed.
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
+            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 820),
             styleMask: [.titled, .closable, .resizable, .miniaturizable,
                         .fullSizeContentView],
             backing: .buffered,
@@ -38,6 +40,7 @@ final class RoomCorrectionWindowController: NSObject, ObservableObject {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.contentView = NSHostingView(rootView: view)
+        window.appearance = NSAppearance(named: .darkAqua)
         window.contentMinSize = NSSize(width: 900, height: 620)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -45,18 +48,27 @@ final class RoomCorrectionWindowController: NSObject, ObservableObject {
         window.makeKeyAndOrderFront(nil)
 
         self.window = window
+        self.model = model
         isVisible = true
     }
 
     func hide() {
         window?.orderOut(nil)
         isVisible = false
+        handDeviceBack()
+    }
+
+    /// The window is kept, so its steps are never told that it has gone.
+    private func handDeviceBack() {
+        guard let model else { return }
+        Task { @MainActor in await model.stopUsingDevice() }
     }
 }
 
 extension RoomCorrectionWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         isVisible = false
+        handDeviceBack()
         // The microphone gain is deliberately not released here. A campaign
         // survives the window being closed, and every level in it is on the
         // same gain only for as long as that gain is held; putting it back now
@@ -89,30 +101,6 @@ enum RoomCorrectionStep: Int, CaseIterable, Identifiable {
         case .apply: return "Apply & Verify"
         }
     }
-
-    var symbol: String {
-        switch self {
-        case .setup: return "slider.horizontal.3"
-        case .levelCheck: return "waveform.badge.exclamationmark"
-        case .measurements: return "dot.radiowaves.left.and.right"
-        case .crossover: return "point.topleft.down.to.point.bottomright.curvepath"
-        case .target: return "scribble.variable"
-        case .results: return "chart.xyaxis.line"
-        case .apply: return "checkmark.seal"
-        }
-    }
-
-    var caption: String {
-        switch self {
-        case .setup: return "Microphone, channels, plan"
-        case .levelCheck: return "Set automatically"
-        case .measurements: return "Capture positions"
-        case .crossover: return "Where bass is handed over"
-        case .target: return "Design the house curve"
-        case .results: return "Correction and levels"
-        case .apply: return "Write and verify"
-        }
-    }
 }
 
 // MARK: - Model
@@ -126,6 +114,14 @@ enum RoomCorrectionStep: Int, CaseIterable, Identifiable {
 final class RoomCorrectionModel: ObservableObject {
 
     @Published var step: RoomCorrectionStep = .setup
+
+    /// The channel every graph shows. One choice for the whole window, so
+    /// moving between steps follows the same speaker.
+    @Published var focusedChannel: Int?
+
+    /// Set by a calculation, and cleared by the graph that shows its result
+    /// arriving.
+    var hasUnseenCorrection = false
 
     // Devices
     @Published var deviceCatalog: AudioDeviceCatalog
@@ -201,6 +197,11 @@ final class RoomCorrectionModel: ObservableObject {
     /// Owns the target and the fits derived from it.
     let design = CorrectionDesign()
 
+    /// Owns what has been written to the device and measured afterwards.
+    let applyRun = RoomCorrectionApplyRun()
+
+    private var watching: Set<AnyCancellable> = []
+
     /// `catalog` and `levelCheck` are injectable so tests can pass ones that
     /// touch no hardware: every live catalog installs a CoreAudio listener, and
     /// a test that creates several leaves them running.
@@ -219,6 +220,52 @@ final class RoomCorrectionModel: ObservableObject {
         // Default to everything measurable: the common case is "correct what I
         // have", and unticking is easier than hunting for what is usable.
         selectedTargets = Set(routing.plan(for: mode).targets.map(\.index))
+        watchForChanges()
+        self.run.measurementsChanged = { [weak self] in self?.measurementsChanged() }
+    }
+
+    /// A correction is only as current as the positions it came from.
+    private func measurementsChanged() {
+        if run.positions.isEmpty { discardCorrection() } else { design.markStale() }
+    }
+
+    /// Stops whatever is playing and puts the device back. The positions stay.
+    func stopUsingDevice() async {
+        if applyRun.verifyState.isBusy { applyRun.stopVerifying(self) }
+        await run.finish()
+    }
+
+    private func discardCorrection() {
+        design.discardFits()
+        calculatedCrossovers = [:]
+        applyRun.correctionDiscarded()
+    }
+
+    /// The steps read the device and the audio hardware through this model, so
+    /// what they show has to follow when either changes. Only what they show:
+    /// the view model also publishes meters many times a second.
+    private func watchForChanges() {
+        func changes<T: Equatable>(_ publisher: Published<T>.Publisher) -> AnyPublisher<Void, Never> {
+            publisher.removeDuplicates().dropFirst().map { _ in }.eraseToAnyPublisher()
+        }
+        Publishers.MergeMany([
+            changes(vm.$selectedDevice), changes(vm.$sampleRateHz), changes(vm.$platformName),
+            changes(vm.$channelNames), changes(vm.$matrixRouting), changes(vm.$outputEnabled),
+            changes(vm.$activeInputChannels), changes(vm.$upmixActive), changes(vm.$xoverData),
+            changes(vm.$channelData), changes(vm.$outputGainDB), changes(vm.$preampDB),
+            deviceCatalog.objectWillChange.map { _ in }.eraseToAnyPublisher(),
+        ])
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in self?.objectWillChange.send() }
+        .store(in: &watching)
+
+        // Permission is granted in System Settings, which says nothing back.
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                guard let self, micPermission != MicrophoneAccess.state else { return }
+                micPermission = MicrophoneAccess.state
+            }
+            .store(in: &watching)
     }
 
     /// Re-pick targets when the mode changes: indices mean different things
@@ -232,7 +279,10 @@ final class RoomCorrectionModel: ObservableObject {
         driverOutputs = []
         targetRoles = [:]
         crossoverChoice = nil
+        focusedChannel = nil
         levelCheck.reset()
+        clearGainBaseline()
+        discardCorrection()
     }
 
     func targetsChanged() {
@@ -252,6 +302,18 @@ final class RoomCorrectionModel: ObservableObject {
         { [self] index in
             mode == .inputChannels ? inputName(index) : speakerName(index)
         }
+    }
+
+    /// The colour this channel has everywhere else in the app.
+    func channelColor(_ index: Int) -> Color {
+        guard mode == .outputChannels else { return ChannelPalette.input(index) }
+        // The last output is always the PDM subwoofer.
+        return index == vm.numOutputChannels - 1 ? Channel.sub.color : ChannelPalette.output(index)
+    }
+
+    /// The focused channel if it is one of these, else the first of them.
+    func shownChannel(of channels: [Int]) -> Int? {
+        channels.first { $0 == focusedChannel } ?? channels.first
     }
 
     var speakerName: (Int) -> String {
@@ -276,8 +338,8 @@ final class RoomCorrectionModel: ObservableObject {
     /// already been corrected.
     func captureGainBaselineIfNeeded() {
         guard baselineOutputGainDb.isEmpty, baselineInputPreampDb.isEmpty else { return }
-        baselineOutputGainDb = vm.outputGainDB
-        baselineInputPreampDb = vm.preampDB
+        baselineOutputGainDb = vm.outputGainDB.indices.map(uncorrectedOutputGain)
+        baselineInputPreampDb = vm.preampDB.indices.map(uncorrectedPreamp)
     }
 
     /// Forgets the baseline, so a fresh measurement captures a fresh one.
@@ -286,18 +348,30 @@ final class RoomCorrectionModel: ObservableObject {
         baselineInputPreampDb = []
     }
 
-    /// The gain a channel had before measuring, falling back to the live value
+    /// The live gain without the cut an applied correction made to it. Starting
+    /// from the live value would take that cut a second time.
+    private func uncorrectedOutputGain(_ output: Int) -> Float {
+        applyRun.gainBeforeCorrection(.outputGain(output: output), on: vm)
+            ?? liveOutputGain(output)
+    }
+
+    private func uncorrectedPreamp(_ channel: Int) -> Float {
+        applyRun.gainBeforeCorrection(.inputPreamp(channel: channel), on: vm)
+            ?? livePreamp(channel)
+    }
+
+    /// The gain a channel had before measuring, falling back to what it has now
     /// for a project opened without a measurement of its own.
     func baselineOutputGain(_ output: Int) -> Float {
         baselineOutputGainDb.indices.contains(output)
             ? baselineOutputGainDb[output]
-            : (vm.outputGainDB.indices.contains(output) ? vm.outputGainDB[output] : 0)
+            : uncorrectedOutputGain(output)
     }
 
     func baselineInputPreamp(_ channel: Int) -> Float {
         baselineInputPreampDb.indices.contains(channel)
             ? baselineInputPreampDb[channel]
-            : (vm.preampDB.indices.contains(channel) ? vm.preampDB[channel] : 0)
+            : uncorrectedPreamp(channel)
     }
 
     // MARK: Crossovers
@@ -435,12 +509,45 @@ final class RoomCorrectionModel: ObservableObject {
     }
 
     /// Plain power average, for judging a speaker's range before any fit.
-    private func average(_ speaker: Int) -> [Double]? {
+    func average(_ speaker: Int) -> [Double]? {
         let all = measurements(of: speaker).map(\.magnitudesDb)
         guard let first = all.first else { return nil }
         return first.indices.map { index in
             10 * log10(all.reduce(0) { $0 + pow(10, $1[index] / 10) } / Double(all.count))
         }
+    }
+
+    /// Mean of a curve over the part of its range a channel really plays, with
+    /// `reference` taken off it first.
+    ///
+    /// Everything within 10 dB of the middle for a speaker, which leaves out its
+    /// roll-off. A subwoofer rolls off over most of the axis, so its middle says
+    /// nothing and the loudest part is used instead.
+    static func drawnLevel(_ curve: [Double], above reference: [Double]? = nil) -> Double {
+        guard let top = curve.max() else { return 0 }
+        let middle = curve.sorted()[curve.count / 2]
+        let floor = top - middle > 30 ? top - 15 : middle - 10
+        let used = curve.indices.filter { curve[$0] > floor }
+        return used.reduce(0) { $0 + curve[$1] - (reference?[$1] ?? 0) }
+            / Double(max(used.count, 1))
+    }
+
+    /// The level that is 0 dB on every graph, so a curve sits at the same height
+    /// whichever step it is seen on, and a quiet channel looks quiet.
+    ///
+    /// The typical speaker, or the typical subwoofer where there is nothing
+    /// else. Raised in 5 dB steps if something is loud enough to leave the top.
+    var graphZeroDb: Double {
+        let averages = selectedTargets.sorted().compactMap { speaker in
+            average(speaker).map { (speaker, $0) }
+        }
+        let speakers = averages.filter { targetRoles[$0.0] != .subwoofer }
+        let levels = (speakers.isEmpty ? averages : speakers).map { Self.drawnLevel($1) }.sorted()
+        guard !levels.isEmpty else { return 0 }
+        let zero = levels[levels.count / 2]
+        let top = averages.flatMap(\.1).max() ?? zero
+        let excess = top - zero - (FrequencyPlotScale.cea2034HalfRangeDb - 1)
+        return zero + max(0, (excess / 5).rounded(.up) * 5)
     }
 
     private func sweptFrom(_ speaker: Int) -> Double {
@@ -588,12 +695,21 @@ final class RoomCorrectionModel: ObservableObject {
                          ranges: Dictionary(uniqueKeysWithValues: channels.map {
                              ($0, correctedRange($0))
                          }))
+        // Once the crossovers are settled, since they are part of the plans.
+        defer { applyRun.calculationChanged(self) }
         calculatedCrossovers = [:]
         guard mode == .outputChannels else { return }
         for output in crossoverOutputs {
             calculatedCrossovers[output] = .init(channel: vm.eqChannel(forOutput: output),
                                                  bands: plannedCrossoverBank(output))
         }
+    }
+
+    /// The same, letting the window say so first: the fit holds the main thread.
+    func calculateShowingProgress() async {
+        design.willRecompute()
+        try? await Task.sleep(for: .milliseconds(50))
+        calculate()
     }
 
     /// The crossover that will be written, or nil when it is already there.
@@ -749,7 +865,9 @@ final class RoomCorrectionModel: ObservableObject {
         if microphone == nil {
             reasons.append("Choose a microphone.")
         }
-        if playbackDevice == nil {
+        // Without a DSPi this follows from the first reason, and is not another
+        // thing to fix.
+        if playbackDevice == nil, vm.selectedDevice != nil {
             reasons.append("The DSPi is not available as an audio output device.")
         }
         if selectedTargets.isEmpty {
@@ -762,15 +880,18 @@ final class RoomCorrectionModel: ObservableObject {
 
     /// Drivers a sweep could destroy. Refused rather than warned about, and
     /// checked again before anything plays, since the steps can be skipped.
-    var unsafeSweeps: [String] {
+    var unsafeOutputs: [Int] {
         guard mode == .outputChannels else { return [] }
         return driverOutputs.intersection(selectedTargets).sorted()
             .filter { CrossoverPlan.highPassHz(liveCrossover($0)) == nil }
-            .map {
-                "\(speakerName($0)) is a tweeter or midrange driver with no high-pass "
-                    + "crossover. Add one first, or the sweep could damage it."
-            }
     }
+
+    func unsafeExplanation(_ output: Int) -> String {
+        "\(speakerName(output)) is a tweeter or midrange driver with no high-pass crossover. "
+            + "Add one first, or the sweep could damage it."
+    }
+
+    var unsafeSweeps: [String] { unsafeOutputs.map(unsafeExplanation) }
 
     var canContinue: Bool { blockers.isEmpty }
 
@@ -797,100 +918,17 @@ struct RoomCorrectionView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            stepList
-            Divider()
+            RoomCorrectionStepRail(model: model)
+            Rectangle()
+                .fill(Color.primary.opacity(0.10))
+                .frame(width: 1)
                 .ignoresSafeArea()
             content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The heading runs level with the traffic lights.
+                .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 900, minHeight: 620)
-    }
-
-    // The step list is persistent rather than a wizard's hidden breadcrumb, so
-    // the user can always see where they are and go back without losing work.
-    //
-    // A stack over a sidebar-material backing rather than a sidebar-styled
-    // List. The main window uses a List because it has a long, changing set of
-    // channels; a handful of steps gain nothing from one, and a List renders
-    // nothing at all in an offscreen NSHostingView, which would cost the whole
-    // sidebar its render-test coverage.
-    private var stepList: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("ROOM CORRECTION")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
-                // Matches the row content's leading edge below, so the header
-                // and the step icons line up on one margin.
-                .padding(.horizontal, 14)
-                // Small: the safe area already holds the content clear of the
-                // title bar, so anything more here reads as a blank gap.
-                .padding(.top, 10)
-                .padding(.bottom, 10)
-
-            ForEach(model.steps) { step in
-                stepRow(step)
-            }
-
-            Spacer()
-            estimatedTime
-        }
-        .frame(width: 230)
-        // The material ignores the safe area while the content above respects
-        // it, so the translucency runs the full height of the window with the
-        // traffic lights floating over it, rather than stopping at the title
-        // bar and leaving a solid band across the top.
-        .background(SidebarMaterial().ignoresSafeArea())
-    }
-
-    @ViewBuilder
-    private var estimatedTime: some View {
-        if model.estimatedMinutes > 0 {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("ESTIMATED TIME")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
-                Text(durationText)
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 16)
-        }
-    }
-
-    private var durationText: String {
-        let minutes = model.estimatedMinutes
-        if minutes < 1 { return "under a minute" }
-        if minutes < 90 { return "about \(Int(minutes.rounded())) min" }
-        return String(format: "about %.1f hours", minutes / 60)
-    }
-
-    private func stepRow(_ step: RoomCorrectionStep) -> some View {
-        let isCurrent = model.step == step
-        return Button {
-            model.step = step
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: step.symbol)
-                    .frame(width: 18)
-                    .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(step.title)
-                        .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
-                    Text(step.caption)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isCurrent ? Color.accentColor.opacity(0.13) : .clear))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 6)
     }
 
     @ViewBuilder
@@ -912,473 +950,4 @@ struct RoomCorrectionView: View {
             RoomCorrectionApplyView(model: model)
         }
     }
-
-    }
-
-// MARK: - Setup
-
-struct RoomCorrectionSetupView: View {
-    @ObservedObject var model: RoomCorrectionModel
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    deviceSection
-                    Divider()
-                    microphoneSection
-                    Divider()
-                    calibrationSection
-                    Divider()
-                    targetSection
-                    if !model.crossoverDisclosures.isEmpty {
-                        Divider()
-                        crossoverSection
-                    }
-                    Divider()
-                    planSection
-                }
-                .padding(22)
-            }
-            Divider()
-            footer
-        }
-    }
-
-    // MARK: Sections
-
-    private var deviceSection: some View {
-        formSection("DEVICE") {
-            if let device = model.vm.selectedDevice {
-                labelled("Connected", "\(device.serial.isEmpty ? "DSPi" : device.serial)")
-                labelled("Platform", model.vm.platformName)
-                labelled("Sample rate",
-                         model.vm.sampleRateHz > 0
-                            ? "\(model.vm.sampleRateHz) Hz"
-                            : "unknown")
-            } else {
-                warning("No DSPi is connected.")
-            }
-
-            if let playback = model.playbackDevice {
-                // Stated as fact, not as something to change here: the
-                // configured CoreAudio mode is the user's deliberate choice.
-                labelled("Audio output", "\(playback.name) - \(playback.outputChannels) ch "
-                                         + "at \(Int(playback.nominalSampleRate)) Hz")
-            } else {
-                warning("The DSPi is not available as an audio output device. "
-                        + "Room correction plays its sweeps through it.")
-            }
-        }
-    }
-
-    private var microphoneSection: some View {
-        formSection("MICROPHONE") {
-            if !model.micPermission.canRecord {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let explanation = model.micPermission.explanation {
-                        warning(explanation)
-                    }
-                    HStack(spacing: 8) {
-                        if model.micPermission == .notDetermined {
-                            Button("Allow Microphone Access") { model.requestMicrophoneAccess() }
-                        }
-                        if model.micPermission.offersSystemSettings,
-                           let url = MicrophoneAccess.systemSettingsURL {
-                            Button("Open System Settings") { NSWorkspace.shared.open(url) }
-                        }
-                    }
-                }
-            }
-
-            HStack {
-                Text("Input device")
-                    .frame(width: 130, alignment: .leading)
-                Picker("", selection: Binding(
-                    get: { model.microphoneUID ?? "" },
-                    set: { model.microphoneUID = $0.isEmpty ? nil : $0 })) {
-                    Text("Choose...").tag("")
-                    ForEach(model.deviceCatalog.inputDevices) { device in
-                        Text("\(device.name) (\(device.inputChannels) ch)").tag(device.uid)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 340)
-                Button {
-                    model.deviceCatalog.refresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .help("Rescan audio devices")
-                Spacer()
-            }
-
-            if let microphone = model.microphone, microphone.inputChannels > 1 {
-                HStack {
-                    Text("Channel")
-                        .frame(width: 130, alignment: .leading)
-                    Picker("", selection: $model.microphoneChannel) {
-                        ForEach(0..<microphone.inputChannels, id: \.self) { index in
-                            Text("Channel \(index + 1)").tag(index)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(maxWidth: 180)
-                    Spacer()
-                }
-            }
-        }
-    }
-
-    private var calibrationSection: some View {
-        formSection("MICROPHONE CALIBRATION") {
-            HStack {
-                Text("Calibration file")
-                    .frame(width: 130, alignment: .leading)
-                Button("Choose...") { chooseCalibration() }
-                if model.calibration != nil {
-                    Button("Clear") { model.clearCalibration() }
-                }
-                Text(model.calibrationName ?? "None loaded")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-
-            if let error = model.calibrationError {
-                warning(error)
-            }
-
-            if let calibration = model.calibration {
-                let range = String(format: "%.0f Hz to %.0f Hz",
-                                   calibration.minHz, calibration.maxHz)
-                labelled("Coverage", "\(calibration.pointCount) points, \(range)")
-                if !calibration.covers(minHz: 20, maxHz: 20000) {
-                    note("Outside this range the last known value is held rather than "
-                         + "extrapolated, so the correction is less certain at the extremes.")
-                }
-                ForEach(calibration.warnings, id: \.self) { warningText in
-                    note(warningText)
-                }
-            } else {
-                note("Without a calibration file the measured tonal balance is only as "
-                     + "accurate as the microphone. Relative low-frequency correction is "
-                     + "still useful.")
-            }
-        }
-    }
-
-    private var targetSection: some View {
-        let plan = model.plan
-        return formSection(model.mode == .inputChannels ? "INPUT CHANNELS TO MEASURE"
-                                                   : "SPEAKERS TO MEASURE") {
-            Picker("", selection: $model.mode) {
-                ForEach(MeasurementMode.allCases, id: \.self) { option in
-                    Text(option.displayName).tag(option)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 320)
-            .onChange(of: model.mode) { _, _ in model.modeChanged() }
-            // The captures so far are filed under this mode's channel numbers.
-            .disabled(!model.run.positions.isEmpty)
-
-            if !model.run.positions.isEmpty {
-                note("Discard the measurements to change this, the speaker types or the "
-                     + "crossovers.")
-            }
-
-            Text(model.mode.summary)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if !model.isDeviceConnected {
-                note("Connect a DSPi to choose what to measure.")
-            }
-
-            let count = model.mode == .inputChannels
-                ? model.vm.numMatrixInputs
-                : model.vm.numOutputChannels
-
-            ForEach(0..<count, id: \.self) { index in
-                let target = plan.target(at: index)
-                let obstacle = plan.obstacle(at: index)
-                let disabled = target == nil || !model.isDeviceConnected
-
-                HStack(spacing: 10) {
-                    Toggle(isOn: Binding(
-                        get: { model.selectedTargets.contains(index) },
-                        set: { isOn in
-                            if isOn { model.selectedTargets.insert(index) }
-                            else { model.selectedTargets.remove(index) }
-                            model.targetsChanged()
-                        })) {
-                        Text(model.targetName(index))
-                            .frame(width: 130, alignment: .leading)
-                    }
-                    .disabled(disabled)
-
-                    Picker("", selection: kindBinding(index)) {
-                        ForEach(OutputKind.allCases.filter {
-                            $0 != .driver || model.mode == .outputChannels
-                        }, id: \.self) { kind in
-                            Text(kind.title).tag(kind)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 160)
-                    // The type decided how far the sweep went.
-                    .disabled(disabled || !model.run.positions.isEmpty)
-
-                    // Mapping a correction to the wrong channel is a silent
-                    // failure, and this is the cheap defence against it.
-                    if model.mode == .outputChannels {
-                        Button("Identify") { model.vm.identifyOutput(index) }
-                            .disabled(disabled)
-                    }
-
-                    if let target, model.mode == .inputChannels, target.excitedOutputs.count > 1 {
-                        // Naming the drivers makes bass management visible
-                        // rather than something the user has to infer.
-                        Text("plays through "
-                             + target.excitedOutputs.map(model.speakerName).joined(separator: ", "))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    } else if let obstacle, model.isDeviceConnected {
-                        Text(obstacle.describe(outputName: model.speakerName,
-                                               inputName: model.inputName))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
-                }
-            }
-
-            ForEach(Array(plan.warnings.enumerated()), id: \.offset) { _, warningItem in
-                note(warningItem.describe(outputName: model.speakerName,
-                                          inputName: model.inputName))
-            }
-
-            note("Room correction replaces all ten PEQ bands on each "
-                 + (model.mode == .inputChannels ? "input" : "output")
-                 + " it writes to. The original bands are restored unless you apply "
-                 + "the result."
-                 + (model.mode == .inputChannels
-                    ? " Crossovers are never touched."
-                    : " Crossovers are off only while measuring, and are put back "
-                      + "afterwards."))
-
-            if !model.selectedSubwoofers.isEmpty {
-                note("If the subwoofer has its own low-pass filter, turn it off or up as "
-                     + "far as it goes. Set its volume a little louder than you want, since "
-                     + "it is turned down to match the speakers. Then leave it alone until "
-                     + "you have finished.")
-            }
-        }
-    }
-
-    /// What an output feeds, in the terms a user would answer in.
-    private enum OutputKind: CaseIterable {
-        case fullRange, bassLimited, subwoofer, driver
-
-        var title: String {
-            switch self {
-            case .fullRange: return "Full range"
-            case .bassLimited: return "Bass limited"
-            case .subwoofer: return "Subwoofer"
-            case .driver: return "Tweeter or midrange"
-            }
-        }
-    }
-
-    private func kindBinding(_ index: Int) -> Binding<OutputKind> {
-        Binding(
-            get: {
-                if model.driverOutputs.contains(index) { return .driver }
-                switch model.targetRoles[index] ?? .fullRange {
-                case .fullRange: return .fullRange
-                case .bassLimited: return .bassLimited
-                case .subwoofer: return .subwoofer
-                }
-            },
-            set: { kind in
-                if kind == .driver { model.driverOutputs.insert(index) }
-                else { model.driverOutputs.remove(index) }
-                switch kind {
-                case .fullRange: model.targetRoles[index] = .fullRange
-                case .bassLimited, .driver: model.targetRoles[index] = .bassLimited
-                case .subwoofer: model.targetRoles[index] = .subwoofer
-                }
-            })
-    }
-
-    /// Which crossovers come off for the sweeps.
-    ///
-    /// Off is the default: each speaker is then corrected as it is, and the
-    /// crossover goes on top with an effect that is known exactly. One that
-    /// protects a tweeter or midrange driver stays on and offers no choice.
-    private var crossoverSection: some View {
-        formSection("CROSSOVERS ON THE SPEAKERS YOU SELECTED") {
-            note("Switched off while measuring, so each speaker is corrected over "
-                 + "everything it can play. You choose the crossover once that is known.")
-
-            ForEach(model.crossoverDisclosures) { disclosure in
-                let output = disclosure.outputIndex
-                let isProtected = model.isProtected(output)
-                let isKept = model.keepCrossoverOutputs.contains(output)
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 10) {
-                        Text(model.speakerName(output))
-                            .frame(width: 130, alignment: .leading)
-                        Text(disclosure.description)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 210, alignment: .leading)
-                        if isProtected {
-                            Label("Stays on to protect this driver",
-                                  systemImage: "lock.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Picker("", selection: Binding(
-                                get: { isKept },
-                                set: { keep in
-                                    if keep { model.keepCrossoverOutputs.insert(output) }
-                                    else { model.keepCrossoverOutputs.remove(output) }
-                                })) {
-                                Text("Turn it off").tag(false)
-                                Text("Keep it on").tag(true)
-                            }
-                            .labelsHidden()
-                            .pickerStyle(.segmented)
-                            .frame(width: 190)
-                            // It has to go on describing what was measured.
-                            .disabled(!model.run.positions.isEmpty)
-                        }
-                        Spacer()
-                    }
-                    .font(.system(size: 12))
-
-                    if !isProtected, !isKept,
-                       let caution = disclosure.bypassCaution(
-                           sweepStartHz: model.sweepStart(
-                               output,
-                               default: model.targetRoles[output] == .subwoofer ? 5 : 10)) {
-                        note(caution)
-                            .padding(.leading, 140)
-                    }
-                }
-            }
-        }
-    }
-
-    private var planSection: some View {
-        formSection("MEASUREMENT PLAN") {
-            HStack {
-                Text("Positions")
-                    .frame(width: 130, alignment: .leading)
-                Picker("", selection: $model.plannedPositions) {
-                    Text("Quick (3)").tag(3)
-                    Text("Recommended (5)").tag(5)
-                    Text("Wide (9)").tag(9)
-                    Text("Thorough (13)").tag(13)
-                    Text("Maximum (21)").tag(21)
-                }
-                .labelsHidden()
-                .frame(width: 200)
-                Spacer()
-            }
-            note("You can stop after any completed position.")
-        }
-    }
-
-    private var footer: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                ForEach(model.blockers, id: \.self) { blocker in
-                    Label(blocker, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                }
-            }
-            Spacer()
-            Button("Continue to Level Check") { model.step = .levelCheck }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!model.canContinue)
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-    }
-
-    // MARK: Helpers
-
-    private func formSection<Content: View>(_ title: String,
-                                            @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    /// Fixed label column so stacked rows line up regardless of content length.
-    private func labelled(_ label: String, _ value: String) -> some View {
-        HStack {
-            Text(label)
-                .frame(width: 130, alignment: .leading)
-            Text(value)
-                .foregroundStyle(.secondary)
-            Spacer()
-        }
-        .font(.system(size: 12))
-    }
-
-    private func warning(_ text: String) -> some View {
-        Label(text, systemImage: "exclamationmark.triangle.fill")
-            .font(.system(size: 11))
-            .foregroundStyle(.orange)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func note(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func chooseCalibration() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = []
-        panel.allowedFileTypes = ["txt", "cal", "csv"]
-        panel.message = "Choose a microphone calibration file"
-        if panel.runModal() == .OK, let url = panel.url {
-            model.loadCalibration(from: url)
-        }
-    }
-}
-
-/// The system sidebar material, blended with what is behind the window.
-///
-/// SwiftUI's `.regularMaterial` blends with the window's own content, so it
-/// reads as a flat grey panel. Real sidebar translucency - the desktop showing
-/// faintly through - needs `NSVisualEffectView` with behind-window blending,
-/// which is what the system's own sidebars use.
-private struct SidebarMaterial: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .sidebar
-        view.blendingMode = .behindWindow
-        // Dims with the window, as every other sidebar on the system does.
-        view.state = .followsWindowActiveState
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }

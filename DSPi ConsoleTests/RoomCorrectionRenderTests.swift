@@ -101,7 +101,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
     func testSetupStepRenders() throws {
         let model = makeModel()
         let image = try render(RoomCorrectionView(model: model),
-                               size: NSSize(width: 1080, height: 720),
+                               size: NSSize(width: 1180, height: 820),
                                name: "setup")
         try assertHasContent(image, "Setup step")
     }
@@ -113,7 +113,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
             let model = makeModel()
             model.step = step
             let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 720),
+                                   size: NSSize(width: 1180, height: 820),
                                    name: "step-\(step.title.lowercased())")
             try assertHasContent(image, step.title)
         }
@@ -130,7 +130,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
         model.calibrationName = "UMIK-1_90deg.txt"
 
         let image = try render(RoomCorrectionView(model: model),
-                               size: NSSize(width: 1080, height: 720),
+                               size: NSSize(width: 1180, height: 820),
                                name: "setup-populated")
         try assertHasContent(image, "Populated setup")
     }
@@ -143,7 +143,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
             let model = makeModel()
             model.selectedTargets = [0, 1]
             let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 720),
+                                   size: NSSize(width: 1180, height: 820),
                                    name: "setup-theme",
                                    appearance: appearance)
             try assertHasContent(image, "Setup in \(appearance.rawValue)")
@@ -158,7 +158,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
         model.mode = .inputChannels
         model.selectedTargets = [0, 1, 2]
         let image = try render(RoomCorrectionView(model: model),
-                               size: NSSize(width: 1080, height: 720),
+                               size: NSSize(width: 1180, height: 820),
                                name: "setup-input-domain")
         try assertHasContent(image, "Input domain")
     }
@@ -192,10 +192,14 @@ final class RoomCorrectionRenderTests: XCTestCase {
             // of warning inside a row, and it is where a layout gives out.
             if !bypassing { model.keepCrossoverOutputs = [0] }
 
-            let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 1000),
-                                   name: "setup-crossover-\(bypassing ? "off" : "on")")
-            try assertHasContent(image, "Crossover prompt (bypassing: \(bypassing))")
+            vm.selectedDevice = DSPiDevice(serial: "TESTDEVICE000000", locationID: 0x1D10_0000)
+            for (width, height) in [(1180.0, 1000.0), (900.0, 1000.0)] {
+                let image = try render(
+                    RoomCorrectionView(model: model),
+                    size: NSSize(width: width, height: height),
+                    name: "setup-crossover-\(bypassing ? "off" : "on")-\(Int(width))")
+                try assertHasContent(image, "Crossover prompt (bypassing: \(bypassing))")
+            }
         }
     }
 
@@ -221,10 +225,12 @@ final class RoomCorrectionRenderTests: XCTestCase {
             model.step = .levelCheck
             model.selectedTargets = [0, 1]
 
-            let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 720),
-                                   name: "levelcheck-\(name)")
-            try assertHasContent(image, "Level check (\(name))")
+            for (width, height) in [(1180.0, 820.0), (900.0, 620.0)] {
+                let image = try render(RoomCorrectionView(model: model),
+                                       size: NSSize(width: width, height: height),
+                                       name: "levelcheck-\(name)-\(Int(width))")
+                try assertHasContent(image, "Level check (\(name))")
+            }
         }
     }
 
@@ -272,7 +278,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
             model.selectedTargets = [0, 1]
 
             let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 720),
+                                   size: NSSize(width: 1180, height: 820),
                                    name: "measurements-\(populated ? "populated" : "empty")")
             try assertHasContent(image, "Measurements (populated: \(populated))")
         }
@@ -311,7 +317,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
             }
 
             let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 900),
+                                   size: NSSize(width: 1180, height: 820),
                                    name: "target-\(preset.displayName.lowercased())")
             try assertHasContent(image, "Target (\(preset.displayName))")
         }
@@ -354,7 +360,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
                        model.design.errorMessage ?? "nothing fitted")
 
         let image = try render(RoomCorrectionView(model: model),
-                               size: NSSize(width: 1080, height: 900),
+                               size: NSSize(width: 1180, height: 820),
                                name: "results")
         try assertHasContent(image, "Results")
     }
@@ -397,7 +403,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
             }
 
             let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 900),
+                                   size: NSSize(width: 1180, height: 820),
                                    name: "measurements-chart-\(count)")
             try assertHasContent(image, "Measurement chart (\(count) positions)")
         }
@@ -450,7 +456,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
         // very differently over a light background than a dark one.
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             let image = try render(RoomCorrectionView(model: model),
-                                   size: NSSize(width: 1080, height: 940),
+                                   size: NSSize(width: 1180, height: 820),
                                    name: "target-interactive",
                                    appearance: appearance)
             try assertHasContent(image, "Interactive target (\(appearance.rawValue))")
@@ -494,6 +500,58 @@ final class RoomCorrectionRenderTests: XCTestCase {
                                size: NSSize(width: 1080, height: 820),
                                name: "apply")
         try assertHasContent(image, "Apply")
+
+        // What follows a successful write, which no test can reach by pressing
+        // buttons: applied, then verified with one channel a little off.
+        let results = [0, 1].map { speaker in
+            let predicted = zip(model.design.curve(.powerAverage, channel: speaker),
+                                model.design.curve(.correction, channel: speaker)).map(+)
+            return VerificationResult(
+                speakerIndex: speaker,
+                measuredDb: predicted.enumerated().map { $1 + 1.2 * sin(Double($0) / 30) },
+                predictedDb: predicted,
+                targetDb: model.design.curve(.target, channel: speaker),
+                worstDeviationDb: 2.1, rmsDeviationDb: 0.9, levelErrorDb: Double(speaker) * 0.8)
+        }
+        // With a DSPi, or the page would rightly say it is not there.
+        let vm = model.vm
+        let before = (vm.selectedDevice, vm.channelData, vm.outputGainDB)
+        defer { (vm.selectedDevice, vm.channelData, vm.outputGainDB) = before }
+        vm.selectedDevice = DSPiDevice(serial: "TESTDEVICE000000", locationID: 0x1D10_0000)
+        model.captureGainBaselineIfNeeded()
+        for (name, results) in [("applied", []), ("verified", results)] {
+            model.applyRun.selected = [0, 1]
+            model.applyRun.stub(written: model.applyRun.plans(model), results: results,
+                                target: LevelMatchingWizardTests.Device(vm))
+            for (width, height) in [(900.0, 620.0), (1180.0, 820.0)] {
+                let image = try render(
+                    RoomCorrectionView(model: model),
+                    size: NSSize(width: width, height: height),
+                    name: "apply-\(name)-\(Int(width))")
+                try assertHasContent(image, "Apply (\(name))")
+            }
+        }
+
+        // What else can become of it, each undone before the next.
+        func draw(_ name: String, _ standing: RoomCorrectionApplyRun.Standing) throws {
+            XCTAssertEqual(model.applyRun.standing(model), standing, name)
+            for (width, height) in [(900.0, 620.0), (1180.0, 820.0)] {
+                let image = try render(RoomCorrectionView(model: model),
+                                       size: NSSize(width: width, height: height),
+                                       name: "apply-\(name)-\(Int(width))")
+                try assertHasContent(image, "Apply (\(name))")
+            }
+        }
+        vm.outputGainDB[0] += 1
+        try draw("replaced", .replaced)
+        vm.outputGainDB[0] -= 1
+        model.applyRun.comparison?.setBypassed(true)
+        try draw("bypassed", .bypassed)
+        model.applyRun.comparison?.setBypassed(false)
+        run.setPosition(2, enabled: false)
+        try draw("stale", .outOfDate)
+        (0..<3).forEach { _ in run.removePosition(at: 0) }
+        try draw("discarded", .outOfDate)
     }
 
     func testABassManagedPairRendersFromMeasurementsToApply() throws {
@@ -540,9 +598,10 @@ final class RoomCorrectionRenderTests: XCTestCase {
         XCTAssertEqual(levels.quiet.map(\.speakerIndex), [1])
         XCTAssertEqual(levels.setting(for: 1)?.matchDb ?? .infinity, 0, accuracy: 1e-9)
 
-        for step in [RoomCorrectionStep.setup, .measurements, .crossover, .results, .apply] {
+        for step in [RoomCorrectionStep.setup, .measurements, .crossover, .target, .results,
+                     .apply] {
             model.step = step
-            for size in [NSSize(width: 1080, height: 1300), NSSize(width: 900, height: 620)] {
+            for size in [NSSize(width: 1180, height: 820), NSSize(width: 900, height: 620)] {
                 let image = try render(RoomCorrectionView(model: model), size: size,
                                        name: "levels-\(step.title.lowercased())-\(Int(size.width))")
                 try assertHasContent(image, step.title)

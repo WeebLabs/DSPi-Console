@@ -11,9 +11,6 @@ struct RoomCorrectionMeasurementsView: View {
     @ObservedObject var model: RoomCorrectionModel
     @ObservedObject private var run: MeasurementRun
 
-    /// nil means "first speaker with data", so the chart populates itself
-    /// without the user having to choose before anything exists.
-    @State private var selectedSpeaker: Int?
     @State private var smoothing: RoomCorrectionCore.Smoothing = .variable
     @State private var confirmsDiscard = false
 
@@ -23,34 +20,29 @@ struct RoomCorrectionMeasurementsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    progressSection
-                    Divider()
-                    chartSection
-                    Divider()
-                    activeSection
-                    if !run.isRunning, case let quiet = model.quietChannels, !quiet.isEmpty {
-                        Divider()
-                        quietSection(quiet)
-                    }
-                    if !run.positions.isEmpty {
-                        Divider()
-                        capturedSection
-                    }
-                    if let message = run.errorMessage {
-                        Divider()
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(22)
+        RCPage(title: "Measurements",
+               subtitle: "Measure each position around the listening area, starting where you sit.") {
+            stage
+        } content: {
+            if let message = run.errorMessage { RCNotice(.warning, message) }
+            RCColumns(leadingWidth: 300) {
+                captureCard
+            } trailing: {
+                positionsCard
             }
-            Divider()
-            footer
+        } bar: {
+            Button("Back") { model.step = .levelCheck }
+                .disabled(run.isRunning)
+            Spacer()
+            Button(model.hasCrossoverStep ? "Continue to Crossover" : "Continue to Target") {
+                Task {
+                    await run.finish()
+                    model.step = model.hasCrossoverStep ? .crossover : .target
+                }
+            }
+            .rcProminent(run.readiness.isEnough)
+            .keyboardShortcut(run.readiness.isEnough ? .defaultAction : nil)
+            .disabled(run.isRunning || run.usablePositionCount == 0)
         }
         .confirmationDialog("Discard all \(run.positions.count) positions?",
                             isPresented: $confirmsDiscard) {
@@ -66,179 +58,137 @@ struct RoomCorrectionMeasurementsView: View {
         }
     }
 
-    // MARK: - Progress
+    // MARK: - Graph
 
-    private var progressSection: some View {
-        formSection("PROGRESS") {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("\(run.usablePositionCount)")
-                    .font(.system(size: 34, weight: .semibold, design: .rounded))
-                Text(run.usablePositionCount == 1 ? "position" : "positions")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                Text("of \(model.plannedPositions) planned")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.tertiary)
-                Spacer()
-            }
+    private var stage: some View {
+        let speakers = model.selectedTargets.sorted()
+        let all = MeasurementProgress.accumulate(positions: run.positions, speakers: speakers,
+                                                 grid: model.design.grid, smoothing: smoothing)
+        let channel = model.shownChannel(of: speakers)
+        let shown = all.first { $0.speakerIndex == channel }
+        let colour = channel.map(model.channelColor) ?? .accentColor
 
-            PositionTrack(captured: run.usablePositionCount,
-                          planned: model.plannedPositions)
-
-            Text(run.readiness.summary)
-                .font(.system(size: 11))
-                .foregroundStyle(run.readiness.isEnough ? .secondary : .secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    // MARK: - Chart
-
-    private var accumulations: [SpeakerAccumulation] {
-        MeasurementProgress.accumulate(positions: run.positions,
-                                       speakers: model.selectedTargets.sorted(),
-                                       grid: model.design.grid,
-                                       smoothing: smoothing)
-    }
-
-    private var chartSection: some View {
-        let all = accumulations
-        let shown = all.first { $0.speakerIndex == selectedSpeaker } ?? all.first
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("RESPONSE SO FAR")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-
-                // Both pickers stay put once measuring starts, so the controls
-                // do not move under the pointer between captures.
-                if all.count > 1 {
-                    Picker("", selection: Binding(
-                        get: { shown?.speakerIndex ?? all.first?.speakerIndex ?? 0 },
-                        set: { selectedSpeaker = $0 })) {
-                        ForEach(all) { entry in
-                            Text(model.targetName(entry.speakerIndex)).tag(entry.speakerIndex)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 150)
-                }
-
-                Picker("", selection: $smoothing) {
+        return RCStage(axis: FrequencyAxis(frequencies: model.design.grid.frequencies)) {
+            RCChannelPicker(model: model, channels: speakers, shown: channel)
+        } trailing: {
+            HStack(spacing: 14) {
+                if let shown { RCLegend(entries: legend(shown, colour: colour)) }
+                Picker("Smoothing", selection: $smoothing) {
                     ForEach(RoomCorrectionCore.Smoothing.allCases, id: \.self) { option in
-                        Text(option.displayName).tag(option)
+                        Text("\(option.displayName) smoothing").tag(option)
                     }
                 }
                 .labelsHidden()
-                .frame(width: 130)
-                .disabled(all.isEmpty)
+                .frame(width: 152)
+                .help("Smoothing affects only what is drawn. The correction is calculated from "
+                      + "the unsmoothed measurements.")
             }
-
+        } plot: {
             MeasurementProgressPlot(accumulation: shown,
-                                    frequencies: model.design.grid.frequencies)
-                .frame(height: 190)
-
-            if let shown {
-                Text(shown.statusLine)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                // Per speaker, not per position: a sweep can fail for one
-                // speaker at a position the other measured fine, and a single
-                // global count would overstate whichever is behind.
-                if all.count > 1, all.map(\.positionCount).min() != all.map(\.positionCount).max() {
-                    Text(all.map { "\(model.targetName($0.speakerIndex)): "
-                                 + "\($0.positionCount)" }.joined(separator: "   "))
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
+                                    frequencies: model.design.grid.frequencies,
+                                    zeroDb: model.graphZeroDb, colour: colour)
+                .overlay {
+                    if shown == nil {
+                        RCStageMessage(
+                            title: run.positions.isEmpty ? "Your room will appear here"
+                                               : "No usable measurement of this channel yet",
+                            detail: run.positions.isEmpty
+                                ? "Put the microphone where you sit and measure the first position."
+                                : "Retry it from the list below, or measure another position.")
+                    }
                 }
-            } else {
-                Text("Your first position will appear here. Smoothing affects only what "
-                     + "is drawn - the correction is calculated from the unsmoothed "
-                     + "measurements.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - The position being captured
+    private func legend(_ shown: SpeakerAccumulation, colour: Color) -> [RCLegend.Entry] {
+        guard shown.average != nil else { return [.init(label: "Position 1", colour: colour)] }
+        return [.init(label: "Positions", colour: .primary.opacity(0.35)),
+                .init(label: "Average",
+                      colour: colour)]
+    }
+
+    // MARK: - Capturing
 
     /// Always shown, not only while a capture runs: this is where the next
     /// position is named and weighted, so hiding it between captures would
     /// leave the user renaming positions afterwards from memory.
-    private var activeSection: some View {
-        formSection(run.isRunning ? "CURRENT POSITION" : "NEXT POSITION") {
-            HStack {
-                Text("Name")
-                    .frame(width: 130, alignment: .leading)
-                TextField("Position \(run.positions.count + 1)",
-                          text: $run.nextPositionName)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 220)
-                    .disabled(run.isRunning)
-                Spacer()
-            }
-            .font(.system(size: 12))
+    private var captureCard: some View {
+        RCCard(title: run.isRunning ? "Measuring" : "Next position") {
+            Text("\(run.usablePositionCount) of \(model.plannedPositions)")
+                .font(.rcValue)
+                .foregroundStyle(Color.rcSecondary)
+        } content: {
+            PositionTrack(captured: run.usablePositionCount, planned: model.plannedPositions)
 
-            HStack {
-                Text("Weight")
-                    .frame(width: 130, alignment: .leading)
-                Picker("", selection: $run.nextPositionWeight) {
+            field("Name") {
+                TextField("Position \(run.positions.count + 1)", text: $run.nextPositionName)
+                    .textFieldStyle(.roundedBorder)
+            }
+            field("Place") {
+                Picker("Place", selection: $run.nextPositionWeight) {
                     Text("Main listening seat").tag(3.0)
                     Text("Nearby seat").tag(2.0)
                     Text("Elsewhere in the room").tag(1.0)
                 }
                 .labelsHidden()
-                .frame(width: 220)
-                .disabled(run.isRunning)
-                Spacer()
+                .help("The main seat counts most in the correction.")
             }
-            .font(.system(size: 12))
 
             if run.isRunning {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 5) {
+                    ProgressView(value: run.positionProgress)
                     Text(run.activityDescription(targetName: model.targetName))
-                        .font(.system(size: 12))
-                    Spacer()
+                        .font(.rcCaption)
+                        .foregroundStyle(Color.rcSecondary)
                 }
-                ProgressView(value: run.positionProgress)
-                    .frame(maxWidth: 380)
+                Button("Stop") { run.cancel() }
+                    .controlSize(.regular)
+                    .padding(.leading, 50)
             } else {
-                Text("Move the microphone, then capture. Positions spread around the "
-                     + "listening area describe the room better than a tight cluster "
-                     + "at one seat.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Button(run.positions.isEmpty ? "Measure First Position"
+                                             : "Measure Next Position") {
+                    run.capture(model: model)
+                }
+                .rcProminent(!run.readiness.isEnough)
+                .controlSize(.regular)
+                .padding(.leading, 50)
+                .keyboardShortcut(run.readiness.isEnough ? nil : .defaultAction)
+                .disabled(!run.canCapture(model: model) || !model.canContinue)
+                if model.blockers.isEmpty {
+                    RCNote(run.readiness.summary)
+                } else {
+                    RCSetupBlocker(model: model)
+                }
             }
         }
+    }
+
+    private func field<Content: View>(_ title: String,
+                                      @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .foregroundStyle(Color.rcSecondary)
+                .frame(width: 42, alignment: .leading)
+            content().frame(maxWidth: .infinity)
+        }
+        .font(.rcBody)
+        .disabled(run.isRunning)
     }
 
     // MARK: - A channel that is much too quiet
 
     /// Said as soon as the first position shows it. The fix is a gain knob, and
     /// turning one makes everything measured before it wrong.
-    private func quietSection(_ channels: [ChannelLevels.QuietSpeaker]) -> some View {
-        formSection("CHANNEL LEVELS") {
-            ForEach(channels) { quiet in
-                Label(String(format: "%@ plays about %.0f dB quieter than the others.",
-                             model.targetName(quiet.speakerIndex), quiet.deficitDb),
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-            }
-            Text("If it has a volume or gain control, turn it up by a little more than "
-                 + "that and start again with the button below. Otherwise carry on, and the other "
-                 + "channels are turned down to match it.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    @ViewBuilder
+    private func quietNotice(_ channels: [ChannelLevels.QuietSpeaker]) -> some View {
+        if !channels.isEmpty {
+            RCNotice(.warning, channels.map {
+                String(format: "%@ plays about %.0f dB quieter than the others.",
+                       model.targetName($0.speakerIndex), $0.deficitDb)
+            }.joined(separator: " ")
+                + " If it has a volume or gain control, turn it up by a little more than that, "
+                + "then discard the measurements and start again. Otherwise carry on, and the "
+                + "other channels are turned down to match it.")
         }
     }
 
@@ -253,67 +203,84 @@ struct RoomCorrectionMeasurementsView: View {
 
     // MARK: - What has been captured
 
-    private var capturedSection: some View {
-        formSection("CAPTURED") {
-            ForEach(Array(run.positions.enumerated()), id: \.element.id) { index, position in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 10) {
-                        Toggle(isOn: Binding(
-                            get: { position.enabled },
-                            set: { run.setPosition(index, enabled: $0) })) {
-                            Text(position.name)
-                                .frame(width: 150, alignment: .leading)
-                        }
-                        .disabled(run.isRunning)
-
-                        Text(String(format: "weight %.0f", position.weight))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 80, alignment: .leading)
-
-                        if position.isComplete {
-                            Label("\(position.measurements.count) measured",
-                                  systemImage: "checkmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.green)
-                                .frame(width: 150, alignment: .leading)
-                        } else {
-                            Label("\(position.failures.count) failed",
-                                  systemImage: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.orange)
-                                .frame(width: 150, alignment: .leading)
-                        }
-
-                        Button("Remove") { run.removePosition(at: index) }
-                            .disabled(run.isRunning)
-                        Spacer()
-                    }
-
-                    // Name what failed and why: "3 failed" on its own tells the
-                    // user there is a problem without telling them anything
-                    // they can act on.
-                    ForEach(position.measurements.filter(needsAttention)) { measurement in
-                        HStack(spacing: 6) {
-                            Text(model.targetName(measurement.speakerIndex))
-                                .font(.system(size: 10, weight: .medium))
-                                .frame(width: 110, alignment: .leading)
-                            Text(measurement.verdict.messages.first ?? "Unusable capture.")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                            Button("Retry") { run.retry(measurement, in: index, model: model) }
-                                .controlSize(.small)
-                                .disabled(run.isRunning)
-                            Spacer()
-                        }
-                        .padding(.leading, 24)
-                    }
+    private var positionsCard: some View {
+        RCCard(title: "Measured positions") {
+            if !run.positions.isEmpty {
+                Button("Discard and Start Again") { startAgain() }
+                    .disabled(run.isRunning)
+            }
+        } content: {
+            if !run.isRunning { quietNotice(model.quietChannels) }
+            if run.positions.isEmpty {
+                RCNote("Nothing measured yet. Spread the positions around the listening area. A "
+                       + "tight cluster at one seat says less about the room.")
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(run.positions.enumerated()), id: \.element.id) { index, position in
+                    if index > 0 { RCDivider() }
+                    row(position, at: index)
                 }
             }
+        }
+    }
 
-            Button("Discard and Start Again") { startAgain() }
-                .controlSize(.small)
+    private func row(_ position: MeasurementSession.Position, at index: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Toggle(isOn: Binding(get: { position.enabled },
+                                     set: { run.setPosition(index, enabled: $0) })) {
+                    Text(position.name)
+                        .foregroundStyle(position.enabled ? Color.rcPrimary : Color.rcSecondary)
+                        .lineLimit(1)
+                        .padding(.leading, 4)
+                }
+                .help("Use this position in the correction")
                 .disabled(run.isRunning)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(place(position.weight))
+                    .foregroundStyle(Color.rcSecondary)
+                    .frame(width: 66, alignment: .leading)
+
+                Label(position.isComplete ? "\(position.measurements.count) measured"
+                                          : "\(position.failures.count) failed",
+                      systemImage: position.isComplete ? "checkmark.circle.fill"
+                                                       : "exclamationmark.triangle.fill")
+                    .labelStyle(StatusLabel(colour: position.isComplete ? .green : .orange))
+                    .frame(width: 92, alignment: .leading)
+
+                Button { run.removePosition(at: index) } label: {
+                    Image(systemName: "trash").frame(width: 18, height: 18, alignment: .trailing)
+                }
+                .buttonStyle(.borderless)
+                .help("Remove this position")
+                .accessibilityLabel("Remove \(position.name)")
+                .disabled(run.isRunning)
+            }
+
+            // Name what failed and why: "1 failed" on its own tells the user
+            // there is a problem without anything they can act on.
+            ForEach(position.measurements.filter(needsAttention)) { measurement in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    RCNote("\(model.targetName(measurement.speakerIndex)): "
+                           + (measurement.verdict.messages.first ?? "Unusable capture."))
+                    Spacer(minLength: 0)
+                    Button("Retry") { run.retry(measurement, in: index, model: model) }
+                        .disabled(!run.canCapture(model: model) || !model.canContinue)
+                }
+                .padding(.leading, 24)
+            }
+        }
+        .font(.rcBody)
+        .padding(.vertical, 4)
+        .frame(minHeight: RCMetrics.row)
+    }
+
+    private func place(_ weight: Double) -> String {
+        switch weight {
+        case 3...: return "Main seat"
+        case 2..<3: return "Nearby"
+        default: return "Elsewhere"
         }
     }
 
@@ -321,57 +288,17 @@ struct RoomCorrectionMeasurementsView: View {
     private func needsAttention(_ measurement: MeasurementSession.SpeakerMeasurement) -> Bool {
         !measurement.verdict.isUsable || measurement.quality.noiseMargin?.reliableFromHz() != nil
     }
+}
 
-    // MARK: - Footer
+/// A coloured mark beside ordinary text, so state is never colour alone.
+private struct StatusLabel: LabelStyle {
+    let colour: Color
 
-    private var footer: some View {
-        HStack(spacing: 12) {
-            Button("Back") { model.step = .levelCheck }
-                .disabled(run.isRunning)
-
-            if run.isRunning {
-                Button("Stop") { run.cancel() }
-            } else {
-                Button(run.positions.isEmpty ? "Capture First Position"
-                                             : "Capture Next Position") {
-                    run.capture(model: model)
-                }
-                .keyboardShortcut(run.readiness.isEnough ? nil : .defaultAction)
-                .disabled(!run.canCapture(model: model))
-            }
-            if let unsafe = model.unsafeSweeps.first {
-                Label(unsafe, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .lineLimit(2)
-            }
-            Spacer()
-
-            Button(model.hasCrossoverStep ? "Continue to Crossover"
-                                          : "Continue to Target") {
-                Task {
-                    await run.finish()
-                    model.step = model.hasCrossoverStep ? .crossover : .target
-                }
-            }
-            .keyboardShortcut(run.readiness.isEnough ? .defaultAction : nil)
-            .disabled(run.isRunning || run.usablePositionCount == 0)
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.icon.font(.system(size: 11)).foregroundStyle(colour)
+            configuration.title.foregroundStyle(Color.rcSecondary).lineLimit(1)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
-    }
-
-    // MARK: - Helpers
-
-    private func formSection<Content: View>(_ title: String,
-                                            @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title)
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(.secondary)
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -386,13 +313,15 @@ private struct PositionTrack: View {
     let planned: Int
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 3) {
             ForEach(0..<max(captured, planned), id: \.self) { index in
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(index < captured ? Color.accentColor
-                                           : Color.primary.opacity(0.12))
-                    .frame(width: 22, height: 6)
+                Capsule()
+                    .fill(index < captured ? Color.accentColor : Color.primary.opacity(0.12))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 5)
             }
         }
+        .animation(.easeOut(duration: 0.2), value: captured)
+        .accessibilityHidden(true)
     }
 }

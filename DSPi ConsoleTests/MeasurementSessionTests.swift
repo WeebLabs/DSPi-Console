@@ -106,6 +106,7 @@ final class MeasurementSessionTests: XCTestCase {
         var configuredPaths: [ForcedPath] = []
         var prepareError: Error?
         var configureError: Error?
+        var onConfigure: (() -> Void)?
         var lastMode: MeasurementMode?
         /// Every configure/release in the order it happened.
         ///
@@ -124,6 +125,7 @@ final class MeasurementSessionTests: XCTestCase {
         func configure(path: ForcedPath) async throws {
             if let configureError { throw configureError }
             configureCount += 1
+            onConfigure?()
             configuredPaths.append(path)
             log.append("configure \(path.targetOutput)")
         }
@@ -559,6 +561,20 @@ final class MeasurementSessionTests: XCTestCase {
         XCTAssertEqual(preparation.configureCount, 1)
         // The release is scheduled as the sweep unwinds; let it run.
         try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(preparation.releaseCount, 1)
+    }
+
+    func testAStopWhileThePathIsSetUpPlaysNothing() async throws {
+        try await session.begin(mode: .outputChannels, correctedChannels: [0])
+        preparation.onConfigure = { [session] in session?.cancel() }
+        do {
+            _ = try await session.measurePosition(
+                name: "Main", weight: 2.0,
+                plans: [try outputPlan(speaker: 0, drive: 0)],
+                microphone: microphone, microphoneChannel: 0, playbackDevice: speakers)
+            XCTFail("nothing may play after Stop")
+        } catch MeasurementSession.SessionError.cancelled {}
+        XCTAssertEqual(playback.playCount, 0)
         XCTAssertEqual(preparation.releaseCount, 1)
     }
 

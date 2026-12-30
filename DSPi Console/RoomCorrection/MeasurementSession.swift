@@ -101,7 +101,6 @@ final class MeasurementSession: ObservableObject {
     func begin(mode: MeasurementMode = .inputChannels,
                correctedChannels: [Int] = []) async throws {
         guard !state.isBusy else { return }
-        cancelled = false
         self.mode = mode
         state = .preparingDevice
         do {
@@ -430,6 +429,9 @@ final class MeasurementSession: ObservableObject {
                                 microphone: AudioDeviceInfo,
                                 microphoneChannel: Int,
                                 playbackDevice: AudioDeviceInfo) async throws -> [Float] {
+        // Stopped while the path was being set up, with nothing playing to stop.
+        if cancelled { throw SessionError.cancelled }
+
         // Capture first, always. Starting playback first would race the capture
         // and could clip the beginning of the sweep, and the pre-roll silence
         // is also where the noise floor is measured.
@@ -451,7 +453,8 @@ final class MeasurementSession: ObservableObject {
             // Stop the capture whatever went wrong, or the device stays open
             // and the next measurement fails for a misleading reason.
             _ = capture.stop()
-            throw error
+            // Playback reports a stop in its own words.
+            throw cancelled ? SessionError.cancelled : error
         }
 
         return capture.stop()

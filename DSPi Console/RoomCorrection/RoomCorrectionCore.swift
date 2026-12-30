@@ -297,8 +297,14 @@ extension RoomCorrectionCore {
         }
     }
 
-    struct Target {
+    struct Target: Equatable {
         var spec: dspi_rc_target_spec
+
+        static func == (a: Target, b: Target) -> Bool {
+            [\Target.tiltDbPerOctave, \.bassGainDb, \.bassTransitionHz, \.trebleGainDb,
+             \.trebleTransitionHz, \.shelfWidthOctaves, \.levelDb, \.lowCurtainHz,
+             \.highCurtainHz].allSatisfy { a[keyPath: $0] == b[keyPath: $0] }
+        }
 
         init(preset: TargetPreset = .natural) {
             var value = dspi_rc_target_spec()

@@ -33,19 +33,9 @@ struct FrequencyPlotScale {
         self.halfRange = Swift.max(0.5, halfRange)
     }
 
-    /// Centres on the data but holds the range fixed.
-    ///
-    /// For a plot that has to conform to a presentation standard the range is
-    /// not ours to choose - see `cea2034HalfRangeDb` - but where the data sits
-    /// inside it still is.
-    init(centring values: [Double], halfRange: Double) {
-        let finite = values.filter(\.isFinite)
-        if let low = finite.min(), let high = finite.max(), high >= low {
-            self.centre = (low + high) / 2
-        } else {
-            self.centre = 0
-        }
-        self.halfRange = Swift.max(0.5, halfRange)
+    /// The standard 50 dB window around the level every graph calls 0 dB.
+    init(zero: Double) {
+        self.init(centre: zero, halfRange: Self.cea2034HalfRangeDb)
     }
 
     /// CTA-2034-A presentation: **one decade of frequency occupies the same
@@ -95,7 +85,11 @@ struct FrequencyPlotScale {
 struct FrequencyAxis {
     let frequencies: [Double]
 
-    static let decades: [Double] = [20, 100, 1000, 10000]
+    /// Every line of a log grid, with the ones that carry a label.
+    static let grid: [Double] = [20, 30, 40, 50, 60, 70, 80, 90]
+        + [100, 200, 300, 400, 500, 600, 700, 800, 900]
+        + [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000]
+        + [10000, 20000]
 
     /// Decades of frequency the axis actually covers, which is what the
     /// CTA-2034-A aspect ratio is measured against.  Derived from the grid
@@ -106,7 +100,7 @@ struct FrequencyAxis {
               low > 0, high > low else { return 1 }
         return log10(high / low)
     }
-    static let labelled: [Double] = [100, 1000, 10000]
+    static let labelled: [Double] = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
 
     func x(forHz hz: Double, in width: CGFloat) -> CGFloat {
         guard let low = frequencies.first, let high = frequencies.last, high > low else {
@@ -129,67 +123,64 @@ struct FrequencyAxis {
     }
 }
 
-/// The background, gridlines and axis labels every plot here shares.
+/// The gridlines and axis labels every plot here shares.
+///
+/// Labels sit outside the plot's own frame, so no curve ever crosses one. The
+/// room for them comes from `RCStage`.
 struct FrequencyPlotBackground: View {
     let axis: FrequencyAxis
     let scale: FrequencyPlotScale
-    var showsDbLabels = true
 
     var body: some View {
         GeometryReader { geometry in
             let size = geometry.size
             ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.gray.opacity(0.12))
-
-                ForEach(FrequencyAxis.decades, id: \.self) { hz in
-                    let x = axis.x(forHz: hz, in: size.width)
-                    Path { path in
-                        path.move(to: CGPoint(x: x, y: 0))
-                        path.addLine(to: CGPoint(x: x, y: size.height))
+                Canvas { context, size in
+                    for hz in FrequencyAxis.grid {
+                        let x = axis.x(forHz: hz, in: size.width)
+                        let isLabelled = FrequencyAxis.labelled.contains(hz)
+                        context.fill(Path(CGRect(x: x - 0.5, y: 0, width: 1, height: size.height)),
+                                     with: .color(.primary.opacity(isLabelled ? 0.09 : 0.04)))
                     }
-                    .stroke(Color.primary.opacity(0.10), lineWidth: 1)
-                }
-
-                ForEach(scale.gridLines, id: \.self) { db in
-                    let y = scale.y(forDb: db, in: size.height)
-                    Path { path in
-                        path.move(to: CGPoint(x: 0, y: y))
-                        path.addLine(to: CGPoint(x: size.width, y: y))
+                    for db in scale.gridLines {
+                        let y = scale.y(forDb: db, in: size.height)
+                        context.fill(Path(CGRect(x: 0, y: y - 0.5, width: size.width, height: 1)),
+                                     with: .color(.primary.opacity(db == scale.centre ? 0.18 : 0.07)))
                     }
-                    .stroke(Color.primary.opacity(db == scale.centre ? 0.18 : 0.08),
-                            lineWidth: 1)
                 }
 
                 ForEach(FrequencyAxis.labelled, id: \.self) { hz in
-                    Text(FrequencyAxis.label(for: hz))
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .position(x: axis.x(forHz: hz, in: size.width) + 12,
-                                  y: size.height - 8)
+                    label(FrequencyAxis.label(for: hz))
+                        .position(x: axis.x(forHz: hz, in: size.width), y: size.height + 11)
                 }
-
-                if showsDbLabels {
-                    ForEach(scale.gridLines, id: \.self) { db in
-                        Text(String(format: "%+.0f", db - scale.centre))
-                            .font(.system(size: 9, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                            .position(x: 18, y: scale.y(forDb: db, in: size.height))
-                    }
+                ForEach(scale.gridLines, id: \.self) { db in
+                    label(db == scale.centre ? "0" : String(format: "%+.0f", db - scale.centre))
+                        .frame(width: 26, alignment: .trailing)
+                        .position(x: -19, y: scale.y(forDb: db, in: size.height))
                 }
             }
         }
+        .accessibilityHidden(true)
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10).monospacedDigit())
+            .foregroundStyle(Color.rcSecondary)
     }
 }
 
 extension FrequencyAxis {
     /// One curve as a path, dropping any run that does not match the axis.
+    ///
+    /// Runs off the plot rather than along its edge, so the caller clips it.
     func path(_ values: [Double], scale: FrequencyPlotScale, in size: CGSize) -> Path {
         Path { path in
             guard values.count == frequencies.count else { return }
             for (index, value) in values.enumerated() where value.isFinite {
+                let y = scale.y(forDb: value, in: size.height)
                 let point = CGPoint(x: x(forHz: frequencies[index], in: size.width),
-                                    y: scale.clampedY(forDb: value, in: size.height))
+                                    y: Swift.min(Swift.max(y, -size.height), 2 * size.height))
                 if path.isEmpty { path.move(to: point) } else { path.addLine(to: point) }
             }
         }
