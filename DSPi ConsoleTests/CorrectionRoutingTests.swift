@@ -92,7 +92,7 @@ final class CorrectionRoutingTests: XCTestCase {
         XCTAssertTrue(path.bypassCrossoversOn.isEmpty, "never bypassed by default")
     }
 
-    func testCrossoverBypassIsOnlyEverOptIn() {
+    func testTheForcedPathBypassesTheCrossoverWhenTold() {
         let path = bassManagedFiveOne().forcedPath(forOutput: 2, bypassCrossovers: true)
         XCTAssertEqual(path.bypassCrossoversOn, [2])
     }
@@ -108,10 +108,13 @@ final class CorrectionRoutingTests: XCTestCase {
         XCTAssertEqual(unwired.forcedPath(forOutput: 5).driveInput, 0)
     }
 
-    func testBassManagedSystemDefaultsToInputMode() {
-        // Both modes work now, but a bass-managed system is a system, and
-        // measuring it as one is what the user almost certainly wants.
-        XCTAssertEqual(bassManagedFiveOne().suggestedMode(), .inputChannels)
+    func testEverySystemDefaultsToOutputModeUnlessDriversAreSeparate() {
+        // Per output is what lets each speaker be corrected without its
+        // crossover and matched on its own. Separate drivers are the exception:
+        // one at a time would correct drivers rather than the speaker.
+        XCTAssertEqual(bassManagedFiveOne().suggestedMode(), .outputChannels)
+        XCTAssertEqual(bassManagedFiveOne().suggestedMode(hasSeparateDrivers: true),
+                       .inputChannels)
     }
 
     func testSevenOneIsFullyMeasurableByInput() {
@@ -284,7 +287,8 @@ final class CorrectionRoutingTests: XCTestCase {
             XCTAssertFalse(domain.displayName.isEmpty)
             XCTAssertFalse(domain.summary.isEmpty)
         }
-        XCTAssertTrue(MeasurementMode.inputChannels.summary.lowercased().contains("surround"))
+        XCTAssertTrue(MeasurementMode.outputChannels.summary.contains("surround"))
+        XCTAssertTrue(MeasurementMode.inputChannels.summary.contains("multi-way"))
     }
 
     func testAnEmptyMatrixStillAllowsOutputMode() {
@@ -318,33 +322,14 @@ private extension Array {
 
 extension CorrectionRoutingTests {
 
-    func testCrossoverDisclosureStatesBothConsequences() {
-        // The user is choosing whether to bypass a filter that may be
-        // protecting a driver. Both consequences have to be on the screen: the
-        // hardware risk, and that the correction will not match once the
-        // crossover comes back.
+    func testSwitchingOffAHighPassSaysWhatWillPlay() {
         let highPass = CrossoverDisclosure(outputIndex: 1,
-                                           description: "8th-order high-pass at 2.0 kHz",
+                                           description: "LR4 high-pass at 80 Hz",
                                            isHighPass: true,
-                                           cornerHz: 2000)
-        let consequences = highPass.bypassConsequences(sweepStartHz: 20)
-        XCTAssertEqual(consequences.count, 2)
-        XCTAssertTrue(consequences[0].contains("20 Hz"), consequences[0])
-        XCTAssertTrue(consequences[0].lowercased().contains("no high-pass protection"),
-                      consequences[0])
-        XCTAssertTrue(consequences[1].lowercased().contains("differ"), consequences[1])
-    }
-
-    func testLowPassDisclosureOmitsTheProtectionWarning() {
-        // A low-pass does not protect a driver from a sweep, so claiming it
-        // does would be crying wolf.
-        let lowPass = CrossoverDisclosure(outputIndex: 8,
-                                          description: "4th-order low-pass at 80 Hz",
-                                          isHighPass: false,
-                                          cornerHz: 80)
-        let consequences = lowPass.bypassConsequences(sweepStartHz: 20)
-        XCTAssertEqual(consequences.count, 1)
-        XCTAssertTrue(consequences[0].lowercased().contains("differ"))
+                                           cornerHz: 80)
+        let caution = highPass.bypassCaution(sweepStartHz: 40) ?? ""
+        XCTAssertTrue(caution.contains("40 Hz"), caution)
+        XCTAssertTrue(caution.lowercased().contains("tweeter"), caution)
     }
 
     // MARK: - Reading a crossover bank
@@ -380,8 +365,7 @@ extension CorrectionRoutingTests {
         XCTAssertEqual(disclosure?.isHighPass, true)
         XCTAssertEqual(disclosure?.cornerHz, 80)
         XCTAssertEqual(disclosure?.description, "LR4 high-pass at 80 Hz")
-        XCTAssertEqual(disclosure?.bypassConsequences(sweepStartHz: 20).count, 2,
-                       "the driver warning and the re-enable warning")
+        XCTAssertNotNil(disclosure?.bypassCaution(sweepStartHz: 20))
     }
 
     func testALowPassIsNotFlaggedAsProtective() {
@@ -392,8 +376,8 @@ extension CorrectionRoutingTests {
                                                   bands: [crossover(.bw2_lp, 100)])
         XCTAssertEqual(disclosure?.isHighPass, false)
         XCTAssertEqual(disclosure?.description, "BW2 low-pass at 100 Hz")
-        XCTAssertEqual(disclosure?.bypassConsequences(sweepStartHz: 20).count, 1,
-                       "only the high-pass case adds the driver warning")
+        XCTAssertNil(disclosure?.bypassCaution(sweepStartHz: 20),
+                     "only a high-pass is protecting anything")
     }
 
     func testABandPassOutputNamesBothCornersAndQuotesTheHighPass() {
@@ -408,7 +392,7 @@ extension CorrectionRoutingTests {
                        "both corners named, lowest first")
         XCTAssertEqual(disclosure?.isHighPass, true)
         XCTAssertEqual(disclosure?.cornerHz, 300)
-        XCTAssertEqual(disclosure?.bypassConsequences(sweepStartHz: 20).count, 2)
+        XCTAssertNotNil(disclosure?.bypassCaution(sweepStartHz: 20))
     }
 
     func testTheHighestHighPassGovernsTheWarning() {

@@ -71,6 +71,7 @@ enum RoomCorrectionStep: Int, CaseIterable, Identifiable {
     case setup
     case levelCheck
     case measurements
+    case crossover
     case target
     case results
     case apply
@@ -82,6 +83,7 @@ enum RoomCorrectionStep: Int, CaseIterable, Identifiable {
         case .setup: return "Setup"
         case .levelCheck: return "Level Check"
         case .measurements: return "Measurements"
+        case .crossover: return "Crossover"
         case .target: return "Target"
         case .results: return "Results"
         case .apply: return "Apply & Verify"
@@ -93,6 +95,7 @@ enum RoomCorrectionStep: Int, CaseIterable, Identifiable {
         case .setup: return "slider.horizontal.3"
         case .levelCheck: return "waveform.badge.exclamationmark"
         case .measurements: return "dot.radiowaves.left.and.right"
+        case .crossover: return "point.topleft.down.to.point.bottomright.curvepath"
         case .target: return "scribble.variable"
         case .results: return "chart.xyaxis.line"
         case .apply: return "checkmark.seal"
@@ -104,8 +107,9 @@ enum RoomCorrectionStep: Int, CaseIterable, Identifiable {
         case .setup: return "Microphone, channels, plan"
         case .levelCheck: return "Noise floor and level"
         case .measurements: return "Capture positions"
+        case .crossover: return "Where bass is handed over"
         case .target: return "Design the house curve"
-        case .results: return "Review the correction"
+        case .results: return "Correction and levels"
         case .apply: return "Write and verify"
         }
     }
@@ -159,12 +163,29 @@ final class RoomCorrectionModel: ObservableObject {
     @Published private(set) var baselineOutputGainDb: [Float] = []
     @Published private(set) var baselineInputPreampDb: [Float] = []
 
-    /// Outputs whose crossover the user has chosen to bypass while measuring.
+    /// Outputs whose crossover the user wants left on during the sweeps. Its
+    /// effect is taken off the measurement afterwards.
+    @Published var keepCrossoverOutputs: Set<Int> = []
+
+    /// Outputs the user says drive a tweeter or a midrange driver, which must
+    /// never be swept without a high-pass.
+    @Published var driverOutputs: Set<Int> = []
+
+    /// What to do about the crossover, or nil for whatever the wizard suggests.
+    @Published private(set) var crossoverChoice: CrossoverChoice?
+
+    /// Whether the correction should bring the channels to a common level.
     ///
-    /// Empty by default and never populated automatically: bypassing is only
-    /// ever the user's decision, because it is the one action here that can
-    /// destroy a driver.  See room_correction_measurement_modes.md.
-    @Published var bypassCrossoverOutputs: Set<Int> = []
+    /// Off for someone who has already matched levels by ear or with a meter
+    /// and does not want their balance touched.
+    @Published var matchChannelLevels = true
+
+    /// How much louder than matched the subwoofers should play.
+    @Published var subwooferLevelDb = 0.0
+
+    /// Crossover banks the current correction was calculated for. Held so Apply
+    /// writes those, whatever has been changed since.
+    private var calculatedCrossovers: [Int: ChannelApplyPlan.Crossover] = [:]
 
     let vm: DSPViewModel
 
@@ -193,7 +214,7 @@ final class RoomCorrectionModel: ObservableObject {
             capture: HALCaptureBackend(),
             playback: HALPlaybackBackend(),
             preparation: DSPiDevicePreparation(vm: vm, journal: MeasurementStateJournal())))
-        mode = routing.suggestedMode()
+        mode = suggestedMode
         // Default to everything measurable: the common case is "correct what I
         // have", and unticking is easier than hunting for what is usable.
         selectedTargets = Set(routing.plan(for: mode).targets.map(\.index))
@@ -204,14 +225,16 @@ final class RoomCorrectionModel: ObservableObject {
     /// the wrong channels.
     func modeChanged() {
         selectedTargets = Set(plan.targets.map(\.index))
-        // A bypass choice is made against a specific speaker.  Carrying one
-        // into a different mode, or onto a target that is no longer selected,
-        // would silently bypass a crossover nobody agreed to bypass.
-        bypassCrossoverOutputs = []
+        // These are about particular outputs, and an index names something else
+        // in the other mode.
+        keepCrossoverOutputs = []
+        driverOutputs = []
+        targetRoles = [:]
+        crossoverChoice = nil
     }
 
     func targetsChanged() {
-        bypassCrossoverOutputs.formIntersection(selectedTargets)
+        keepCrossoverOutputs.formIntersection(selectedTargets)
     }
 
     // MARK: Routing
@@ -242,36 +265,6 @@ final class RoomCorrectionModel: ObservableObject {
             let name = vm.channelNames[index] ?? ""
             return name.isEmpty ? "Input \(index + 1)" : name
         }
-    }
-
-    /// Whether the correction should bring the channels to a common level.
-    ///
-    /// On by default, because that is what calibration means and what every
-    /// comparable tool does. Off for someone who has already matched levels
-    /// with an SPL meter and does not want their trims touched.
-    @Published var matchChannelLevels = true
-
-    /// What the level pass found, and what to do about it.
-    ///
-    /// Nil until the pass has run. Without it the correction still applies, it
-    /// just leaves the existing balance alone.
-    var levelMatch: ChannelLevelMatch? {
-        let levels = levelCheck.channelLevels.filter { selectedTargets.contains($0.speakerIndex) }
-        guard matchChannelLevels, !levels.isEmpty else { return nil }
-        return ChannelLevelMatch(levels: levels, hasCalibration: calibration != nil)
-    }
-
-    /// The offset that brings one channel to the datum, or zero.
-    func levelMatchOffset(_ speaker: Int) -> Double {
-        levelMatch?.offset(for: speaker) ?? 0
-    }
-
-    /// The channels the level pass will step through, in order.
-    func levelTargets() -> [(speaker: Int, playbackChannel: Int,
-                             role: RoomCorrectionCore.SpeakerRole)] {
-        (try? speakerPlans())?.map {
-            ($0.speakerIndex, $0.playbackChannel, $0.role)
-        } ?? []
     }
 
     /// Records the pre-measurement gains, once per run.
@@ -307,68 +300,377 @@ final class RoomCorrectionModel: ObservableObject {
 
     // MARK: Crossovers
 
-    /// Where the sweep starts, for the warning about unprotected drivers.
-    ///
-    /// Sub targets sweep lower than full-range ones, so the figure quoted is
-    /// the lowest any selected target will actually reach.
-    var sweepStartHz: Double {
-        let roles = selectedTargets.map { targetRoles[$0] ?? .fullRange }
-        return roles.contains(.subwoofer) ? 10 : 20
+    /// Which steps this session has. A crossover is only a question when each
+    /// output is measured on its own and there is something to cross over to.
+    var steps: [RoomCorrectionStep] {
+        RoomCorrectionStep.allCases.filter { $0 != .crossover || hasCrossoverStep }
     }
 
-    /// Crossovers standing between the sweep and the selected outputs.
+    var hasCrossoverStep: Bool {
+        mode == .outputChannels
+            && (!selectedSubwoofers.isEmpty || !crossoverDisclosures.isEmpty)
+    }
+
+    var selectedSubwoofers: [Int] {
+        selectedTargets.filter { targetRoles[$0] == .subwoofer }.sorted()
+    }
+
+    var selectedSpeakers: [Int] {
+        selectedTargets.filter { targetRoles[$0] != .subwoofer }.sorted()
+    }
+
+    /// The crossover an output is running now.
+    func liveCrossover(_ output: Int) -> [FilterParams] {
+        vm.xoverData[vm.eqChannel(forOutput: output)] ?? []
+    }
+
+    /// Whether this output's crossover may never be switched off.
+    func isProtected(_ output: Int) -> Bool {
+        driverOutputs.contains(output)
+            || (targetRoles[output] != .subwoofer
+                && CrossoverPlan.protectsADriver(liveCrossover(output)))
+    }
+
+    var suggestedMode: MeasurementMode {
+        let outputs = 0..<vm.numOutputChannels
+        return routing.suggestedMode(hasSeparateDrivers: outputs.contains {
+            routing.isOutputUsable($0) && CrossoverPlan.protectsADriver(liveCrossover($0))
+        })
+    }
+
+    /// Crossovers on the selected outputs.
     ///
     /// Output mode only.  Input mode measures the system as configured, so
-    /// there the crossovers are part of what is being corrected rather than
-    /// something in the way.
+    /// there the crossovers are part of what is being corrected.
     var crossoverDisclosures: [CrossoverDisclosure] {
         guard mode == .outputChannels else { return [] }
-        let banks = Dictionary(uniqueKeysWithValues: selectedTargets.map { output in
-            (output, vm.xoverData[vm.eqChannel(forOutput: output)] ?? [])
+        let banks = Dictionary(uniqueKeysWithValues: selectedTargets.map {
+            ($0, liveCrossover($0))
         })
         return RoutingValidator.crossoverDisclosures(forOutputs: Array(selectedTargets),
                                                      crossoverBands: banks)
     }
 
-    /// Outputs measured without their crossover, for the results screen to
-    /// carry forward.  Only ever a subset of what was actually disclosed.
-    var bypassedForMeasurement: [CrossoverDisclosure] {
-        crossoverDisclosures.filter { bypassCrossoverOutputs.contains($0.outputIndex) }
+    /// Outputs measured with their crossover switched off.
+    var bypassedForMeasurement: Set<Int> {
+        Set(crossoverDisclosures.map(\.outputIndex)
+            .filter { !keepCrossoverOutputs.contains($0) && !isProtected($0) })
+    }
+
+    /// Outputs a new crossover can be written to: speakers that share an input
+    /// with a subwoofer, and those subwoofers. Taking the bass off a speaker
+    /// whose signal reaches no subwoofer would simply lose it.
+    var crossoverOutputs: [Int] {
+        guard mode == .outputChannels else { return [] }
+        let subFeeds = Set(selectedSubwoofers.flatMap(routing.inputsFeeding))
+        let speakers = selectedSpeakers.filter {
+            !isProtected($0) && !subFeeds.isDisjoint(with: routing.inputsFeeding($0))
+        }
+        let speakerFeeds = Set(speakers.flatMap(routing.inputsFeeding))
+        let subs = selectedSubwoofers.filter {
+            !speakerFeeds.isDisjoint(with: routing.inputsFeeding($0))
+        }
+        return (speakers + subs).sorted()
+    }
+
+    /// From where the measured speakers and subwoofers actually play well.
+    var crossoverSuggestion: CrossoverPlan.Suggestion? {
+        let outputs = crossoverOutputs
+        let frequencies = run.session.grid.frequencies
+        let speakers = outputs.filter { targetRoles[$0] != .subwoofer }
+        let subs = outputs.filter { targetRoles[$0] == .subwoofer }
+        let measured = speakers.compactMap { average($0) }
+        let bass = subs.compactMap { average($0) }
+        guard measured.count == speakers.count, bass.count == subs.count else { return nil }
+        return CrossoverPlan.suggest(
+            speakers: zip(speakers, measured).map { ($1, sweptFrom($0)) },
+            subwoofers: bass, frequencies: frequencies)
+    }
+
+    /// What will be used: the user's pick, or a crossover that is already
+    /// complete, or the suggestion.
+    var plannedCrossover: CrossoverChoice {
+        if let crossoverChoice { return crossoverChoice }
+        let outputs = crossoverOutputs
+        let isComplete = outputs.allSatisfy { output in
+            let bands = liveCrossover(output)
+            return targetRoles[output] == .subwoofer
+                ? CrossoverPlan.lowPassHz(bands) != nil
+                : CrossoverPlan.highPassHz(bands) != nil
+        }
+        guard !outputs.isEmpty, !isComplete, let suggestion = crossoverSuggestion else {
+            return .keep
+        }
+        return .set(hz: suggestion.hz)
+    }
+
+    func setCrossover(_ choice: CrossoverChoice) {
+        guard choice != crossoverChoice else { return }
+        crossoverChoice = choice
+        design.markStale()
+    }
+
+    /// The crossover bank an output will play through once this is applied.
+    func plannedCrossoverBank(_ output: Int) -> [FilterParams] {
+        let live = liveCrossover(output)
+        guard case .set(let hz) = plannedCrossover, crossoverOutputs.contains(output)
+        else { return live }
+        return CrossoverPlan.replacing(live, lowPass: targetRoles[output] == .subwoofer,
+                                       hz: hz) ?? live
+    }
+
+    // MARK: Measured so far
+
+    private var usablePositions: [MeasurementSession.Position] {
+        run.positions.filter(\.enabled)
+    }
+
+    private func measurements(of speaker: Int) -> [MeasurementSession.SpeakerMeasurement] {
+        usablePositions.flatMap(\.measurements).filter {
+            $0.speakerIndex == speaker && $0.verdict.isUsable
+                && $0.magnitudesDb.count == run.session.grid.pointCount
+        }
+    }
+
+    /// Plain power average, for judging a speaker's range before any fit.
+    private func average(_ speaker: Int) -> [Double]? {
+        let all = measurements(of: speaker).map(\.magnitudesDb)
+        guard let first = all.first else { return nil }
+        return first.indices.map { index in
+            10 * log10(all.reduce(0) { $0 + pow(10, $1[index] / 10) } / Double(all.count))
+        }
+    }
+
+    private func sweptFrom(_ speaker: Int) -> Double {
+        measurements(of: speaker).map(\.sweptFromHz).max() ?? 0
+    }
+
+    /// Where a channel plays and was measured, once its crossover is on.
+    func correctedRange(_ speaker: Int) -> ClosedRange<Double> {
+        var ranges: [ClosedRange<Double>] = [max(10, sweptFrom(speaker))...24000]
+        if mode == .outputChannels {
+            ranges.append(CrossoverPlan.correctedRange(plannedCrossoverBank(speaker)))
+            // Through a crossover that stayed on, only what it let through was
+            // measured, whatever replaces it.
+            if !bypassedForMeasurement.contains(speaker) {
+                ranges.append(CrossoverPlan.recoverableRange(liveCrossover(speaker)))
+            }
+        }
+        if targetRoles[speaker] == .subwoofer, let measured = average(speaker),
+           let bass = CrossoverPlan.subwooferRange(
+               measured, frequencies: run.session.grid.frequencies) {
+            ranges.append(bass)
+        }
+        // In order of importance, each applied only if it leaves something.
+        return ranges.dropFirst().reduce(ranges[0]) {
+            ChannelLevels.intersection([$0, $1]) ?? $0
+        }
+    }
+
+    /// Channels far enough below the rest that their volume is worth turning up.
+    /// Known from the first position, while starting again is still cheap.
+    ///
+    /// Speakers are compared as measured. What the filters will cost has to be
+    /// estimated for a subwoofer, since that decides whether it can keep up.
+    var quietChannels: [ChannelLevels.QuietSpeaker] {
+        guard matchChannelLevels else { return [] }
+        let frequencies = run.session.grid.frequencies
+        let shape = design.previewTargetCurve()
+        let channels = selectedTargets.sorted().compactMap { speaker in
+            average(speaker).map {
+                levelled(speaker, measuredDb: $0,
+                         correctionDb: [Double](repeating: 0, count: $0.count),
+                         limits: [correctedRange(speaker)], frequencies: frequencies)
+            }
+        }
+        func quiet(_ channels: [LevelledChannel]) -> [ChannelLevels.QuietSpeaker] {
+            ChannelLevels(channels: channels, shapeDb: shape, frequencies: frequencies).quiet
+        }
+        let corrected = channels.map { $0.flattened(to: shape, frequencies: frequencies) }
+        return quiet(channels.filter { !$0.isSubwoofer })
+            + quiet(corrected).filter { targetRoles[$0.speakerIndex] == .subwoofer }
+    }
+
+    // MARK: Levels
+
+    func livePreamp(_ input: Int) -> Float {
+        vm.preampDB.indices.contains(input) ? vm.preampDB[input] : 0
+    }
+
+    private func liveOutputGain(_ output: Int) -> Float {
+        vm.outputGainDB.indices.contains(output) ? vm.outputGainDB[output] : 0
+    }
+
+    private func matrixGain(_ input: Int, _ output: Int) -> Float {
+        vm.matrixGain.indices.contains(input)
+            && vm.matrixGain[input].indices.contains(output)
+            ? vm.matrixGain[input][output] : 0
+    }
+
+    private func mean(_ values: [Float]) -> Double {
+        values.isEmpty ? 0 : Double(values.reduce(0, +)) / Double(values.count)
+    }
+
+    /// Digital gain between the program signal and this channel, which the
+    /// sweeps went around or had removed.
+    ///
+    /// Gain on an input that reaches only subwoofers does not count. That is an
+    /// LFE channel, which is meant to carry 10 dB more than the others, and
+    /// matching must not take it away again.
+    func playbackGain(_ speaker: Int) -> Double {
+        let isSubwoofer = targetRoles[speaker] == .subwoofer
+        switch mode {
+        case .inputChannels:
+            let lfe = isSubwoofer
+                ? mean(routing.outputsFedBy(speaker).map { matrixGain(speaker, $0) }) : 0
+            return Double(baselineInputPreamp(speaker)) - lfe
+        case .outputChannels:
+            var feeds = routing.inputsFeeding(speaker)
+            if isSubwoofer {
+                let shared = Set(selectedSpeakers.flatMap(routing.inputsFeeding))
+                feeds = feeds.filter(shared.contains)
+            }
+            return Double(baselineOutputGain(speaker))
+                + mean(feeds.map { livePreamp($0) + matrixGain($0, speaker) })
+        }
+    }
+
+    /// A channel as level matching sees it, usable where every limit allows.
+    private func levelled(_ speaker: Int, measuredDb: [Double], correctionDb: [Double],
+                          limits: [ClosedRange<Double>],
+                          frequencies: [Double]) -> LevelledChannel {
+        let isSubwoofer = targetRoles[speaker] == .subwoofer
+        var limits = limits
+        if !isSubwoofer, let low = CrossoverPlan.lowLimit(
+            measuredDb, frequencies: frequencies, sweptFromHz: sweptFrom(speaker)) {
+            limits.append(low...24000)
+        }
+        return LevelledChannel(
+            speakerIndex: speaker,
+            isSubwoofer: isSubwoofer,
+            measuredDb: measuredDb,
+            correctionDb: correctionDb,
+            usableHz: ChannelLevels.intersection(limits) ?? limits[0],
+            playbackGainDb: playbackGain(speaker),
+            feeds: mode == .outputChannels
+                ? Set(routing.inputsFeeding(speaker)) : [speaker])
+    }
+
+    /// The gains that bring the given channels to one level, or keep the
+    /// balance they had when matching is switched off.
+    func levels(for channels: [Int]) -> ChannelLevels {
+        ChannelLevels(
+            channels: channels.map { speaker in
+                levelled(speaker,
+                         measuredDb: design.curve(.powerAverage, channel: speaker),
+                         correctionDb: design.curve(.correction, channel: speaker),
+                         limits: [design.correctedRanges[speaker] ?? 10...24000]
+                             + (targetRoles[speaker] == .subwoofer ? []
+                                : [design.nativeRange(channel: speaker)].compactMap { $0 }),
+                         frequencies: design.grid.frequencies)
+            },
+            shapeDb: design.previewTargetCurve(),
+            frequencies: design.grid.frequencies,
+            subwooferOffsetDb: subwooferLevelDb,
+            matching: matchChannelLevels)
+    }
+
+    // MARK: Calculating and applying
+
+    func calculate() {
+        let channels = selectedTargets.sorted()
+        design.recompute(from: run.session,
+                         channels: channels,
+                         sampleRateHz: sampleRateHz,
+                         platform: RoomCorrectionCore.Platform(platformName: vm.platformName),
+                         ranges: Dictionary(uniqueKeysWithValues: channels.map {
+                             ($0, correctedRange($0))
+                         }))
+        calculatedCrossovers = [:]
+        guard mode == .outputChannels else { return }
+        for output in crossoverOutputs {
+            calculatedCrossovers[output] = .init(channel: vm.eqChannel(forOutput: output),
+                                                 bands: plannedCrossoverBank(output))
+        }
+    }
+
+    /// The crossover that will be written, or nil when it is already there.
+    func crossoverToWrite(_ output: Int) -> ChannelApplyPlan.Crossover? {
+        calculatedCrossovers[output].flatMap {
+            $0.bands == liveCrossover(output) ? nil : $0
+        }
+    }
+
+    func applyPlans(for channels: [Int]) -> [ChannelApplyPlan] {
+        design.applyPlans(mode: mode,
+                          eqChannel: vm.eqChannel(forOutput:),
+                          baselineOutputGainDb: baselineOutputGain,
+                          baselinePreampDb: baselineInputPreamp,
+                          levels: levels(for: channels),
+                          crossover: crossoverToWrite)
     }
 
     // MARK: Plan
 
-    /// Turns the setup choices into the sweeps the session will run.
+    var sampleRateHz: Double {
+        vm.sampleRateHz > 0 ? Double(vm.sampleRateHz) : 48000
+    }
+
+    /// A sweep at the level the level check settled on.
+    func sweep(role: RoomCorrectionCore.SpeakerRole) throws -> RoomCorrectionCore.SweepSpec {
+        var sweep = try RoomCorrectionCore.SweepSpec(sampleRateHz: sampleRateHz, role: role)
+        sweep.durationSeconds = sweepSeconds
+        sweep.peakLevelDbfs = levelCheck.playbackLevelDbfs
+        return sweep
+    }
+
+    /// Where a sweep starts once the high-pass it would play through is off.
     ///
-    /// This is where the crossover decision stops being a UI state and becomes
-    /// something the device is told to do, so a target the user did not opt in
-    /// for cannot pick up a bypass.
+    /// Deep enough to see how the speaker rolls off, but not down to
+    /// frequencies the user had been keeping from it: excursion below a small
+    /// woofer's or a ported box's range is what damages them.
+    func sweepStart(_ output: Int, default start: Double) -> Double {
+        guard bypassedForMeasurement.contains(output),
+              let corner = CrossoverPlan.highPassHz(liveCrossover(output)) else { return start }
+        return max(start, corner / (targetRoles[output] == .subwoofer ? 1.41 : 2))
+    }
+
+    /// Turns the setup choices into the sweeps the session will run.
     func speakerPlans() throws -> [MeasurementSession.SpeakerPlan] {
-        let rate = vm.sampleRateHz > 0 ? Double(vm.sampleRateHz) : 48000
         let validator = routing
+        let bypassed = bypassedForMeasurement
+        let frequencies = run.session.grid.frequencies
 
         return try selectedTargets.sorted().map { index in
             let role = targetRoles[index] ?? .fullRange
-            var sweep = try RoomCorrectionCore.SweepSpec(sampleRateHz: rate, role: role)
-            sweep.durationSeconds = sweepSeconds
+            var sweep = try sweep(role: role)
 
             switch mode {
             case .inputChannels:
                 // The channel is measured exactly as it plays, crossovers and
                 // all, so there is nothing to force.
-                return MeasurementSession.SpeakerPlan(speakerIndex: index,
-                                                      playbackChannel: index,
-                                                      sweep: sweep,
-                                                      role: role)
+                let gain = Double(livePreamp(index))
+                return MeasurementSession.SpeakerPlan(
+                    speakerIndex: index,
+                    playbackChannel: index,
+                    sweep: sweep,
+                    role: role,
+                    compensationDb: frequencies.map { _ in gain })
             case .outputChannels:
-                let path = validator.forcedPath(
-                    forOutput: index,
-                    bypassCrossovers: bypassCrossoverOutputs.contains(index))
-                return MeasurementSession.SpeakerPlan(speakerIndex: index,
-                                                      playbackChannel: path.driveInput,
-                                                      sweep: sweep,
-                                                      role: role,
-                                                      forcedPath: path)
+                let path = validator.forcedPath(forOutput: index,
+                                                bypassCrossovers: bypassed.contains(index))
+                sweep.startHz = sweepStart(index, default: sweep.startHz)
+                let gain = Double(livePreamp(path.driveInput) + liveOutputGain(index))
+                let crossover = bypassed.contains(index)
+                    ? frequencies.map { _ in 0 }
+                    : CrossoverPlan.responseDb(liveCrossover(index), frequencies: frequencies)
+                return MeasurementSession.SpeakerPlan(
+                    speakerIndex: index,
+                    playbackChannel: path.driveInput,
+                    sweep: sweep,
+                    role: role,
+                    forcedPath: path,
+                    compensationDb: crossover.map { $0 + gain })
             }
         }
     }
@@ -433,7 +735,19 @@ final class RoomCorrectionModel: ObservableObject {
                            ? "Select at least one input channel to measure."
                            : "Select at least one speaker to measure.")
         }
-        return reasons
+        return reasons + unsafeSweeps
+    }
+
+    /// Drivers a sweep could destroy. Refused rather than warned about, and
+    /// checked again before anything plays, since the steps can be skipped.
+    var unsafeSweeps: [String] {
+        guard mode == .outputChannels else { return [] }
+        return driverOutputs.intersection(selectedTargets).sorted()
+            .filter { CrossoverPlan.highPassHz(liveCrossover($0)) == nil }
+            .map {
+                "\(speakerName($0)) is a tweeter or midrange driver with no high-pass "
+                    + "crossover. Add one first, or the sweep could damage it."
+            }
     }
 
     var canContinue: Bool { blockers.isEmpty }
@@ -472,7 +786,7 @@ struct RoomCorrectionView: View {
     //
     // A stack over a sidebar-material backing rather than a sidebar-styled
     // List. The main window uses a List because it has a long, changing set of
-    // channels; six fixed steps gain nothing from one, and a List renders
+    // channels; a handful of steps gain nothing from one, and a List renders
     // nothing at all in an offscreen NSHostingView, which would cost the whole
     // sidebar its render-test coverage.
     private var stepList: some View {
@@ -488,7 +802,7 @@ struct RoomCorrectionView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 10)
 
-            ForEach(RoomCorrectionStep.allCases) { step in
+            ForEach(model.steps) { step in
                 stepRow(step)
             }
 
@@ -564,6 +878,8 @@ struct RoomCorrectionView: View {
             RoomCorrectionLevelCheckView(model: model)
         case .measurements:
             RoomCorrectionMeasurementsView(model: model)
+        case .crossover:
+            RoomCorrectionCrossoverView(model: model)
         case .target:
             RoomCorrectionTargetView(model: model)
         case .results:
@@ -740,6 +1056,13 @@ struct RoomCorrectionSetupView: View {
             .pickerStyle(.segmented)
             .frame(maxWidth: 320)
             .onChange(of: model.mode) { _, _ in model.modeChanged() }
+            // The captures so far are filed under this mode's channel numbers.
+            .disabled(!model.run.positions.isEmpty)
+
+            if !model.run.positions.isEmpty {
+                note("Discard the measurements to change this, the speaker types or the "
+                     + "crossovers.")
+            }
 
             Text(model.mode.summary)
                 .font(.system(size: 11))
@@ -772,16 +1095,17 @@ struct RoomCorrectionSetupView: View {
                     }
                     .disabled(disabled)
 
-                    Picker("", selection: Binding(
-                        get: { model.targetRoles[index] ?? .fullRange },
-                        set: { model.targetRoles[index] = $0 })) {
-                        Text("Full range").tag(RoomCorrectionCore.SpeakerRole.fullRange)
-                        Text("Bass limited").tag(RoomCorrectionCore.SpeakerRole.bassLimited)
-                        Text("Subwoofer").tag(RoomCorrectionCore.SpeakerRole.subwoofer)
+                    Picker("", selection: kindBinding(index)) {
+                        ForEach(OutputKind.allCases.filter {
+                            $0 != .driver || model.mode == .outputChannels
+                        }, id: \.self) { kind in
+                            Text(kind.title).tag(kind)
+                        }
                     }
                     .labelsHidden()
-                    .frame(width: 120)
-                    .disabled(disabled)
+                    .frame(width: 160)
+                    // The type decided how far the sweep went.
+                    .disabled(disabled || !model.run.positions.isEmpty)
 
                     // Mapping a correction to the wrong channel is a silent
                     // failure, and this is the cheap defence against it.
@@ -819,71 +1143,108 @@ struct RoomCorrectionSetupView: View {
                  + "the result."
                  + (model.mode == .inputChannels
                     ? " Crossovers are never touched."
-                    : " Crossovers stay on unless you turn one off below."))
+                    : " Crossovers are off only while measuring, and are put back "
+                      + "afterwards."))
+
+            if !model.selectedSubwoofers.isEmpty {
+                note("If the subwoofer has its own low-pass filter, turn it off or up as "
+                     + "far as it goes. Set its volume a little louder than you want, since "
+                     + "it is turned down to match the speakers. Then leave it alone until "
+                     + "you have finished.")
+            }
         }
     }
 
-    /// Asks about crossovers rather than deciding.
-    ///
-    /// Bypassing one is the only action in this window that can destroy
-    /// hardware, and leaving one on is the only one that can produce a
-    /// correction demanding output in a band the crossover removes.  Neither is
-    /// safe to assume, so both are put to the user with their consequences.
-    @ViewBuilder
-    private var crossoverSection: some View {
-        let disclosures = model.crossoverDisclosures
-        if !disclosures.isEmpty {
-            formSection("CROSSOVERS ON THE SPEAKERS YOU SELECTED") {
-                note("Measuring an output drives it directly, so whatever crossover is "
-                     + "on it shapes the sweep. Leave it on to measure the speaker as "
-                     + "it plays, or turn it off to measure the driver alone.")
+    /// What an output feeds, in the terms a user would answer in.
+    private enum OutputKind: CaseIterable {
+        case fullRange, bassLimited, subwoofer, driver
 
-                ForEach(disclosures) { disclosure in
-                    let bypassing = model.bypassCrossoverOutputs.contains(disclosure.outputIndex)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 10) {
-                            Text(model.speakerName(disclosure.outputIndex))
-                                .frame(width: 130, alignment: .leading)
-                            Text(disclosure.description)
+        var title: String {
+            switch self {
+            case .fullRange: return "Full range"
+            case .bassLimited: return "Bass limited"
+            case .subwoofer: return "Subwoofer"
+            case .driver: return "Tweeter or midrange"
+            }
+        }
+    }
+
+    private func kindBinding(_ index: Int) -> Binding<OutputKind> {
+        Binding(
+            get: {
+                if model.driverOutputs.contains(index) { return .driver }
+                switch model.targetRoles[index] ?? .fullRange {
+                case .fullRange: return .fullRange
+                case .bassLimited: return .bassLimited
+                case .subwoofer: return .subwoofer
+                }
+            },
+            set: { kind in
+                if kind == .driver { model.driverOutputs.insert(index) }
+                else { model.driverOutputs.remove(index) }
+                switch kind {
+                case .fullRange: model.targetRoles[index] = .fullRange
+                case .bassLimited, .driver: model.targetRoles[index] = .bassLimited
+                case .subwoofer: model.targetRoles[index] = .subwoofer
+                }
+            })
+    }
+
+    /// Which crossovers come off for the sweeps.
+    ///
+    /// Off is the default: each speaker is then corrected as it is, and the
+    /// crossover goes on top with an effect that is known exactly. One that
+    /// protects a tweeter or midrange driver stays on and offers no choice.
+    private var crossoverSection: some View {
+        formSection("CROSSOVERS ON THE SPEAKERS YOU SELECTED") {
+            note("Switched off while measuring, so each speaker is corrected over "
+                 + "everything it can play. You choose the crossover once that is known.")
+
+            ForEach(model.crossoverDisclosures) { disclosure in
+                let output = disclosure.outputIndex
+                let isProtected = model.isProtected(output)
+                let isKept = model.keepCrossoverOutputs.contains(output)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 10) {
+                        Text(model.speakerName(output))
+                            .frame(width: 130, alignment: .leading)
+                        Text(disclosure.description)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 210, alignment: .leading)
+                        if isProtected {
+                            Label("Stays on to protect this driver",
+                                  systemImage: "lock.fill")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 210, alignment: .leading)
+                        } else {
                             Picker("", selection: Binding(
-                                get: { bypassing },
-                                set: { shouldBypass in
-                                    if shouldBypass {
-                                        model.bypassCrossoverOutputs.insert(disclosure.outputIndex)
-                                    } else {
-                                        model.bypassCrossoverOutputs.remove(disclosure.outputIndex)
-                                    }
+                                get: { isKept },
+                                set: { keep in
+                                    if keep { model.keepCrossoverOutputs.insert(output) }
+                                    else { model.keepCrossoverOutputs.remove(output) }
                                 })) {
-                                Text("Keep it on").tag(false)
-                                Text("Turn it off").tag(true)
+                                Text("Turn it off").tag(false)
+                                Text("Keep it on").tag(true)
                             }
                             .labelsHidden()
                             .pickerStyle(.segmented)
                             .frame(width: 190)
-                            Spacer()
+                            // It has to go on describing what was measured.
+                            .disabled(!model.run.positions.isEmpty)
                         }
-                        .font(.system(size: 12))
-
-                        if bypassing {
-                            ForEach(disclosure.bypassConsequences(
-                                sweepStartHz: model.sweepStartHz), id: \.self) { consequence in
-                                if disclosure.isHighPass {
-                                    warning(consequence)
-                                } else {
-                                    note(consequence)
-                                }
-                            }
-                            .padding(.leading, 140)
-                        }
+                        Spacer()
                     }
-                }
+                    .font(.system(size: 12))
 
-                if model.bypassCrossoverOutputs.isEmpty {
-                    note("Keeping a crossover on is the safe default. The correction then "
-                         + "describes the speaker as you actually listen to it.")
+                    if !isProtected, !isKept,
+                       let caution = disclosure.bypassCaution(
+                           sweepStartHz: model.sweepStart(
+                               output,
+                               default: model.targetRoles[output] == .subwoofer ? 5 : 10)) {
+                        note(caution)
+                            .padding(.leading, 140)
+                    }
                 }
             }
         }

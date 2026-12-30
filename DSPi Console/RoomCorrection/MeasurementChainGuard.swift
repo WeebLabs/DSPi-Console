@@ -122,6 +122,15 @@ final class MeasurementChainGuard: ObservableObject {
         return nil
     }
 
+    /// Looks again after a violation, clearing it if everything is back where
+    /// it was. The baseline does not move, so nothing already measured becomes
+    /// comparable with something it should not be.
+    @discardableResult
+    func recheck(currentUID: String?) -> Violation? {
+        violation = nil
+        return check(currentUID: currentUID)
+    }
+
     // MARK: - CoreAudio
 
     /// The input scope's master volume, where the device has one.

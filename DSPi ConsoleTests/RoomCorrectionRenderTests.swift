@@ -190,7 +190,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
             model.selectedTargets = [0, 1]
             // The expanded state is the one that matters: it is several lines
             // of warning inside a row, and it is where a layout gives out.
-            if bypassing { model.bypassCrossoverOutputs = [0] }
+            if !bypassing { model.keepCrossoverOutputs = [0] }
 
             let image = try render(RoomCorrectionView(model: model),
                                    size: NSSize(width: 1080, height: 1000),
@@ -504,6 +504,60 @@ final class RoomCorrectionRenderTests: XCTestCase {
                                size: NSSize(width: 1080, height: 820),
                                name: "apply")
         try assertHasContent(image, "Apply")
+    }
+
+    func testABassManagedPairRendersFromMeasurementsToApply() throws {
+        // Every step that says something about levels or the crossover, with
+        // the most to say: a quiet speaker, a subwoofer and a new crossover.
+        let vm = DSPViewModel(usb: USBDevice(autoConnect: false, monitor: false))
+        vm.outputEnabled = Array(repeating: true, count: 9)
+        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 9),
+                                 count: MAX_MATRIX_INPUTS)
+        for input in 0..<2 {
+            vm.matrixRouting[input][input] = true
+            vm.matrixRouting[input][8] = true
+        }
+        let run = MeasurementRun(session: MeasurementSession(capture: SilentCapture(),
+                                                             playback: SilentPlayback(),
+                                                             preparation: NoPreparation()))
+        let model = RoomCorrectionModel(vm: vm, catalog: Self.sharedModel.catalog, run: run)
+        model.mode = .outputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1, 8]
+        model.targetRoles[8] = .subwoofer
+
+        func magnitudes(_ output: Int, _ hz: Double) -> Double {
+            let mode = 7 * exp(-pow(log2(hz / 58) * 5, 2))
+            if output == 8 {
+                return 82 + mode - 12 * log2(1 + pow(hz / 190, 4)) - 8 * log2(1 + pow(22 / hz, 4))
+            }
+            return (output == 1 ? 70 : 75) + mode - 6 * log2(1 + pow(48 / hz, 4))
+        }
+        run.session.stubPositions((0..<3).map { index in
+            .init(name: "Position \(index + 1)", measurements: [0, 1, 8].map { output in
+                MeasurementSession.SpeakerMeasurement(
+                    speakerIndex: output,
+                    magnitudesDb: run.session.grid.frequencies.map { magnitudes(output, $0) },
+                    quality: CaptureQuality(), verdict: .pass, latencySeconds: 0.01)
+            }, weight: 1)
+        })
+        XCTAssertEqual(model.quietChannels.map(\.speakerIndex), [1])
+        model.calculate()
+        XCTAssertEqual(model.design.fittedChannels, [0, 1, 8], model.design.errorMessage ?? "")
+        // It measures 10 dB above the speaker it has to match, so holding the
+        // speakers back would mean its filters threw that level away.
+        let levels = model.levels(for: [0, 1, 8])
+        XCTAssertEqual(levels.quiet.map(\.speakerIndex), [1])
+        XCTAssertEqual(levels.setting(for: 1)?.matchDb ?? .infinity, 0, accuracy: 1e-9)
+
+        for step in [RoomCorrectionStep.setup, .measurements, .crossover, .results, .apply] {
+            model.step = step
+            for size in [NSSize(width: 1080, height: 1300), NSSize(width: 900, height: 620)] {
+                let image = try render(RoomCorrectionView(model: model), size: size,
+                                       name: "levels-\(step.title.lowercased())-\(Int(size.width))")
+                try assertHasContent(image, step.title)
+            }
+        }
     }
 
     func testWindowMinimumSizeStillRenders() throws {

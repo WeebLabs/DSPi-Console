@@ -2,7 +2,7 @@
 
 Status: agreed design
 
-Last updated: 2026-07-28
+Last updated: 2026-12-29
 
 Authoritative detail for what a measurement session drives, what it bypasses,
 and what it leaves alone. Section 4.3 of `automated_room_correction_spec.md`
@@ -32,8 +32,8 @@ Drive one input channel. Measure the complete acoustic result of that program
 channel, across however many drivers reproduce it. Correct that input's PEQ
 bank.
 
-This is what 3.1, 5.1 and 7.1 need, and it is the right mode for a multi-way
-speaker. Bass management splits front left into a high-passed L speaker and a
+This is the right mode for a multi-way speaker with a DSPi output per driver,
+and for correcting a bass-managed channel as one system. Bass management splits front left into a high-passed L speaker and a
 low-passed subwoofer; driving input L and measuring both together is exactly
 the response that channel's correction should be built from. Fan-out is the
 point, not an obstacle.
@@ -45,8 +45,10 @@ An input is measurable whenever it reaches something audible.
 Force a known path from one input to one target output, and measure that
 speaker alone. Correct that output's PEQ bank.
 
-This is for individual speakers, and for systems where outputs feed different
-things: speakers on one pair and headphones on another, where an input-side
+This is the suggested mode whenever each output feeds one complete speaker or
+subwoofer, surround layouts included, because levels and the crossover can then
+be set from what each one can do alone. It also suits systems where outputs feed
+different things: speakers on one pair and headphones on another, where an input-side
 correction would leak across both.
 
 A multi-way speaker cannot be meaningfully corrected in this mode, because it
@@ -62,7 +64,7 @@ property of the mode, not a defect.
 | Matrix routing | untouched | forced: one input to one output |
 | Matrix gain and invert | untouched | forced to unity, non-inverted |
 | Output PEQ of the measured channel | **untouched** | bypassed |
-| Crossovers | untouched | untouched by default, see section 5 |
+| Crossovers | untouched | off while measuring, see section 5 |
 | Output trim and delay | untouched | untouched |
 | Loudness, leveller, psybass, crossfeed, upmixer | disabled | disabled |
 
@@ -77,29 +79,21 @@ In output mode the output PEQ is bypassed, because the correction *replaces*
 that bank. What was measured without is precisely what is being substituted
 for, so the two are consistent.
 
-### Why crossovers are not bypassed automatically
+### Why crossovers come off in output mode
 
-The same reasoning that permits bypassing output PEQ forbids bypassing
-crossovers: **we replace the PEQ, we do not replace the crossover.** A crossover
-is restored untouched after the session, so a measurement taken without it
-describes a response the speaker will not produce, and the correction may
-demand output in a band the crossover removes.
+An earlier version of this document kept them on, because a crossover is
+restored after the session and a response measured without it is not what the
+speaker will play. That objection no longer holds: the crossover is a known
+filter, so its effect is added exactly afterwards, both when choosing the range
+to correct and when verifying.
 
-There is a safety argument as well, and it is the more serious one. The DSPi
-provides four crossover bands per output with slopes to eighth order, so active
-multi-way is a first-class use case. Bypassing an eighth-order high-pass at
-2 kHz and sweeping from 20 Hz at measurement level will very likely destroy the
-tweeter behind it.
+Measuring without it shows what each speaker can really do, which is what a
+crossover frequency has to be chosen from, and lets a subwoofer be matched to
+the speakers where both play.
 
-The decisive observation is that an automatic bypass is **inert exactly when it
-is justified and consequential exactly when it is not**. A user genuinely
-measuring individual full-range speakers has no crossovers on those outputs, so
-bypassing them changes nothing. The setting only has an observable effect in the
-two cases where its premise is false: a multi-way system, where it can destroy a
-driver, and a bass-managed one, where it produces an incorrect correction.
-
-So the choice belongs to the user, informed, rather than to the app by
-assumption. See section 5.
+The safety argument stands. Sweeping a tweeter without its high-pass can
+destroy it, so an output marked **Tweeter or midrange** keeps its crossover, and
+a full-range sweep through one that has no crossover is refused.
 
 ## 4. Stepping through outputs
 
@@ -118,21 +112,22 @@ no reason to hold several paths open, and one at a time buys three things:
 The cost is reprogramming one matrix cell between sweeps, which is a handful of
 USB writes against a sweep of several seconds.
 
-## 5. The crossover prompt
+## 5. Crossovers at Setup and afterwards
 
-Shown at Setup once outputs are chosen, never mid-measurement.
+At Setup, output mode only:
 
-- Appears only if a selected output has an active crossover.
-- Names each one specifically: "Output 2 has an 8th-order high-pass at 2 kHz."
-- Is per-output rather than all-or-nothing, since a user may have a full-range
-  main and a crossed subwoofer.
-- Defaults to keeping the crossover. The app never bypasses one by default.
+- Shown only if a selected output has an active crossover, and names each one:
+  "LR4 high-pass at 80 Hz".
+- The choice is per output and defaults to **Turn it off**.
+- A driver output shows a lock instead of a choice.
+- Turning off a high-pass states where the sweep starts, and says to keep it on
+  if the output drives a tweeter or a midrange driver.
+- Mode, speaker types and crossover choices lock once a position exists, since
+  they describe what was measured.
 
-If the user chooses to bypass, the prompt states both consequences plainly:
-
-- the sweep will play full range through that driver at measurement level;
-- the correction will be derived from a response that differs from what they
-  will hear, unless they leave the crossover off afterwards.
+After Measurements, the Crossover step offers to keep the user's crossovers or
+set one frequency for the speakers and subwoofer, with a suggestion taken from
+where each plays well. Nothing is written until Apply.
 
 ## 6. Level check
 
@@ -151,13 +146,8 @@ After a session, tell the user what was restored.
 For output mode, also report anything that was active during the measurement and
 affected the result, so they can decide whether to change it and measure again.
 
-If a crossover was bypassed at the user's request, the Results screen says so
-explicitly: that the output had a crossover, that the user chose to disable it
-for the measurement, and that the corrected response will differ once that
-crossover is re-enabled.
-
-Note that native-bandwidth detection will have seen the un-crossed rolloff,
-which changes where boost is permitted, so the effect is not only cosmetic.
+Results says which crossover an output will play through, because its graph is
+drawn without it. Apply lists every crossover that will change.
 
 ## 8. Consequences for state handling
 

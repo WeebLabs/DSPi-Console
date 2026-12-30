@@ -13,17 +13,10 @@ struct VerificationResult: Identifiable, Equatable {
     let worstDeviationDb: Double
     /// Root mean square of the same difference, which is the fairer summary.
     let rmsDeviationDb: Double
-    /// True when this channel was measured with its crossover switched off, so
-    /// the prediction describes a configuration nobody is listening to.
-    let crossoverWasBypassed: Bool
-    /// In-band spectral level from the *raw* measurement, for comparing
-    /// channels against each other.
-    ///
-    /// Taken before `measuredDb` is referenced to the prediction, since that
-    /// referencing deliberately removes the absolute level the shape comparison
-    /// does not want and this one entirely depends on.
-    let bandLevelDb: Double
-    let role: RoomCorrectionCore.SpeakerRole
+    /// How much louder the channel measured than predicted, over the band its
+    /// level was matched in. A shift every channel shares means nothing: only
+    /// the differences between channels do.
+    let levelErrorDb: Double
 
     var id: Int { speakerIndex }
 
@@ -34,11 +27,7 @@ struct VerificationResult: Identifiable, Equatable {
     var agreesWithPrediction: Bool { rmsDeviationDb <= 3.0 }
 
     var summary: String {
-        if crossoverWasBypassed {
-            return "Measured with the crossover back on, so it will not match a "
-                 + "prediction made without it."
-        }
-        return agreesWithPrediction
+        agreesWithPrediction
             ? String(format: "Measured response matches the prediction to %.1f dB RMS.",
                      rmsDeviationDb)
             : String(format: "Measured response differs from the prediction by %.1f dB "
@@ -47,14 +36,13 @@ struct VerificationResult: Identifiable, Equatable {
     }
 }
 
-/// Whether the channels came out at the same level.
+/// Whether the channels came out at the levels they were matched to.
 ///
-/// Compared to each other in one back-to-back pass rather than against the
-/// levels recorded earlier. Drift that would ruin an absolute comparison -
-/// temperature, a nudged microphone, an altered gain - is common to every
-/// channel in a single pass and cancels, which is what makes a tight tolerance
-/// defensible here where the same figure against a twenty-minute-old
-/// measurement would fail routinely.
+/// Each is compared with its own prediction at the same microphone position,
+/// and then with the others. Whatever every channel shares - the volume, the
+/// microphone's gain, the temperature - drops out, and so does what makes a
+/// subwoofer or a crossed-over speaker read differently from a full-range one,
+/// since the prediction includes it.
 struct LevelAgreement: Equatable {
 
     struct Deviation: Identifiable, Equatable {
@@ -66,17 +54,13 @@ struct LevelAgreement: Equatable {
     /// Each channel against the median, for naming the outlier and for the
     /// residual offsets.
     let deviations: [Deviation]
-    /// The spread between the loudest and quietest comparable channel.
+    /// The spread between the loudest and quietest channel.
     ///
     /// The headline figure, because the spec's tolerance is on the
     /// channel-to-channel difference. Deviation from the median would halve it:
     /// two channels 1 dB apart each sit 0.5 dB from their own median and would
     /// pass a 0.5 dB test while being audibly unbalanced against each other.
     let worstDeviationDb: Double
-    /// Channels left out, and why: a subwoofer is on its own datum, and a
-    /// channel measured without its crossover cannot be compared with one that
-    /// has its crossover on.
-    let excluded: [Int]
 
     static let passWithinDb = 0.5
     /// Above this a residual pass would be chasing something physical rather
@@ -87,12 +71,8 @@ struct LevelAgreement: Equatable {
     var isRetryable: Bool { !passes && worstDeviationDb < Self.retryableBelowDb }
 
     init(results: [VerificationResult]) {
-        let comparable = results.filter { !$0.crossoverWasBypassed && $0.role != .subwoofer }
-        excluded = results.filter { $0.crossoverWasBypassed || $0.role == .subwoofer }
-            .map(\.speakerIndex)
-
-        guard comparable.count >= 2 else {
-            deviations = comparable.map { .init(speakerIndex: $0.speakerIndex,
+        guard results.count >= 2 else {
+            deviations = results.map { .init(speakerIndex: $0.speakerIndex,
                                                 deviationDb: 0) }
             worstDeviationDb = 0
             return
@@ -100,14 +80,14 @@ struct LevelAgreement: Equatable {
 
         // Against the median, so one stray channel is reported as the outlier
         // rather than shifting the reference and implicating every other one.
-        let sorted = comparable.map(\.bandLevelDb).sorted()
+        let sorted = results.map(\.levelErrorDb).sorted()
         let median = sorted.count % 2 == 1
             ? sorted[sorted.count / 2]
             : (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
 
-        deviations = comparable
+        deviations = results
             .map { .init(speakerIndex: $0.speakerIndex,
-                         deviationDb: $0.bandLevelDb - median) }
+                         deviationDb: $0.levelErrorDb - median) }
             .sorted { $0.speakerIndex < $1.speakerIndex }
         worstDeviationDb = (sorted.last ?? 0) - (sorted.first ?? 0)
     }
@@ -124,8 +104,8 @@ struct LevelAgreement: Equatable {
 
     var summary: String {
         if deviations.count < 2 {
-            return "Only one channel could be compared, so there is no level "
-                 + "agreement to report."
+            return "Only one channel was measured, so there is no level agreement to "
+                 + "report."
         }
         if passes {
             return String(format: "Channels agree to %.2f dB, within the %.1f dB "
@@ -137,7 +117,8 @@ struct LevelAgreement: Equatable {
         }
         return String(format: "Channels differ by up to %.2f dB, which is more than a "
                       + "residual adjustment should be asked to fix. Check that nothing "
-                      + "moved and that each sweep played through the speaker it was "
+                      + "moved, that the microphone is back at the first position, and "
+                      + "that each sweep played through the speaker it was "
                       + "meant to.", worstDeviationDb)
     }
 }
@@ -165,8 +146,6 @@ final class CorrectionVerifier: ObservableObject {
     @Published private(set) var results: [VerificationResult] = []
     /// Whether the channels came out level with each other.
     @Published private(set) var levelAgreement: LevelAgreement?
-    /// True once a residual pass has been used, so it is offered only once.
-    @Published private(set) var residualApplied = false
 
     private let session: MeasurementSession
     private let design: CorrectionDesign
@@ -182,8 +161,7 @@ final class CorrectionVerifier: ObservableObject {
     /// path is what was assumed. Repeating the whole campaign would be a second
     /// measurement, and the correction is not recalculated from it.
     func verify(plans: [ChannelApplyPlan],
-                model: RoomCorrectionModel,
-                bypassedCrossovers: Set<Int>) async {
+                model: RoomCorrectionModel) async {
         guard !state.isBusy else { return }
         guard let microphone = model.microphone,
               let playbackDevice = model.playbackDevice else {
@@ -196,7 +174,12 @@ final class CorrectionVerifier: ObservableObject {
         }
 
         results = []
+        levelAgreement = nil
         var collected: [VerificationResult] = []
+        // A gain that moved before this started is common to every channel and
+        // drops out. One that moves partway through does not.
+        let chain = model.levelCheck.chainGuard
+        let wasSteady = chain.recheck(currentUID: microphone.uid) == nil
 
         do {
             // Nothing is flattened: the filters being live is the point.
@@ -217,26 +200,25 @@ final class CorrectionVerifier: ObservableObject {
                 guard let measured = session.positions.last?.measurements
                     .first(where: { $0.speakerIndex == speaker }),
                       measured.verdict.isUsable else {
-                    state = .failed("The verification sweep of "
-                                    + "\(model.targetName(speaker)) was not usable.")
-                    await session.end()
+                    await finish(.failed("The verification sweep of "
+                                         + "\(model.targetName(speaker)) was not usable."))
                     return
                 }
 
-                collected.append(compare(speaker: speaker,
-                                         measured: measured.magnitudesDb,
-                                         role: model.targetRoles[speaker] ?? .fullRange,
-                                         crossoverWasBypassed:
-                                            bypassedCrossovers.contains(speaker)))
+                collected.append(compare(plan: plan, measured: measured.magnitudesDb))
             }
 
-            await session.end()
+            if wasSteady, let violation = chain.check(currentUID: microphone.uid) {
+                await finish(.failed(violation.explanation
+                                     + " Put it back and verify again."))
+                return
+            }
+
             results = collected
             levelAgreement = LevelAgreement(results: collected)
-            state = .finished
+            await finish(.finished)
         } catch {
-            await session.end()
-            state = .failed(error.localizedDescription)
+            await finish(.failed(error.localizedDescription))
         }
     }
 
@@ -245,10 +227,8 @@ final class CorrectionVerifier: ObservableObject {
     /// A sweep that isolates the channel but leaves the correction running.
     private func verificationPlan(for speaker: Int,
                                   model: RoomCorrectionModel) throws -> MeasurementSession.SpeakerPlan {
-        let rate = model.vm.sampleRateHz > 0 ? Double(model.vm.sampleRateHz) : 48000
         let role = model.targetRoles[speaker] ?? .fullRange
-        var sweep = try RoomCorrectionCore.SweepSpec(sampleRateHz: rate, role: role)
-        sweep.durationSeconds = model.sweepSeconds
+        let sweep = try model.sweep(role: role)
 
         switch model.mode {
         case .inputChannels:
@@ -258,11 +238,18 @@ final class CorrectionVerifier: ObservableObject {
                                                   role: role)
         case .outputChannels:
             let path = model.routing.verificationPath(forOutput: speaker)
+            // The prediction starts from a measurement without the crossover, so
+            // its effect comes off here too. The planned gain stays in: it is
+            // part of what is being checked.
+            let crossover = CrossoverPlan.responseDb(model.liveCrossover(speaker),
+                                                     frequencies: session.grid.frequencies)
+            let drive = Double(model.livePreamp(path.driveInput))
             return MeasurementSession.SpeakerPlan(speakerIndex: speaker,
                                                   playbackChannel: path.driveInput,
                                                   sweep: sweep,
                                                   role: role,
-                                                  forcedPath: path)
+                                                  forcedPath: path,
+                                                  compensationDb: crossover.map { $0 + drive })
         }
     }
 
@@ -280,22 +267,22 @@ final class CorrectionVerifier: ObservableObject {
 
     private static let scratchName = "Verification"
 
-    /// Records that the one permitted residual adjustment has been used.
-    func markResidualApplied() { residualApplied = true }
+    /// Taken away again afterwards, or the measurements list would offer it as
+    /// a position to correct from.
+    private func finish(_ outcome: State) async {
+        await session.end()
+        if let index = session.positions.firstIndex(where: { $0.name == Self.scratchName }) {
+            session.removePosition(at: index)
+        }
+        state = outcome
+    }
 
-    private func compare(speaker: Int,
-                         measured: [Double],
-                         role: RoomCorrectionCore.SpeakerRole,
-                         crossoverWasBypassed: Bool) -> VerificationResult {
-        let predicted = predictedCurve(for: speaker)
+    private func compare(plan: ChannelApplyPlan,
+                         measured: [Double]) -> VerificationResult {
+        let speaker = plan.speakerIndex
+        let predicted = predictedCurve(for: plan)
         let target = design.curve(.target, channel: speaker)
         let weight = design.curve(.maskWeight, channel: speaker)
-
-        // From the raw measurement, before any referencing: the level
-        // comparison is the one thing here that depends on absolute level.
-        let band = LevelCheckController.band(for: role)
-        let bandLevel = (try? RoomCorrectionCore.bandLevel(measured, grid: design.grid,
-                                                          band: band)) ?? 0
 
         guard measured.count == predicted.count, !measured.isEmpty else {
             return VerificationResult(speakerIndex: speaker,
@@ -304,50 +291,71 @@ final class CorrectionVerifier: ObservableObject {
                                       targetDb: target,
                                       worstDeviationDb: 0,
                                       rmsDeviationDb: 0,
-                                      crossoverWasBypassed: crossoverWasBypassed,
-                                      bandLevelDb: bandLevel,
-                                      role: role)
+                                      levelErrorDb: 0)
         }
 
-        // Both referenced to their own means: the comparison is about whether
-        // the shape came out as modelled, and an absolute level difference
-        // between two sessions says nothing about that.
-        let measuredMean = measured.reduce(0, +) / Double(measured.count)
-        let predictedMean = predicted.reduce(0, +) / Double(predicted.count)
+        let frequencies = design.grid.frequencies
+        let shape = design.previewTargetCurve()
+        func level(_ curve: [Double]) -> Double {
+            ChannelLevels.level(curve, relativeTo: shape.isEmpty ? nil : shape,
+                                frequencies: frequencies, band: plan.levelBandHz)
+        }
 
+        // Weighted by the correction mask and kept to the corrected range, so
+        // neither the speaker's roll-off nor what the crossover removes counts
+        // as a failure to match or shifts the reference.
+        let corrected = design.correctedRanges[speaker] ?? 10...24000
+        let weights = measured.indices.map { index -> Double in
+            guard corrected.contains(frequencies[index]) else { return 0 }
+            let value = weight.indices.contains(index) ? weight[index] : 1
+            return value > 0.01 ? value : 0
+        }
+        let total = weights.reduce(0, +)
+        func mean(_ curve: [Double]) -> Double {
+            total > 0 ? zip(curve, weights).map(*).reduce(0, +) / total : 0
+        }
+
+        // The shape comparison is about whether the filters did what was
+        // modelled, so the difference in level is taken out of it first.
+        let offset = mean(predicted) - mean(measured)
+        let aligned = measured.map { $0 + offset }
         var worst = 0.0
         var sumSquares = 0.0
-        var totalWeight = 0.0
-        for index in measured.indices {
-            // Weighted by the correction mask, so the roll-off outside the
-            // corrected band is not counted as a failure to match.
-            let bandWeight = weight.indices.contains(index) ? weight[index] : 1
-            guard bandWeight > 0.01 else { continue }
-            let difference = (measured[index] - measuredMean)
-                - (predicted[index] - predictedMean)
+        for index in measured.indices where weights[index] > 0 {
+            let difference = aligned[index] - predicted[index]
             worst = max(worst, abs(difference))
-            sumSquares += bandWeight * difference * difference
-            totalWeight += bandWeight
+            sumSquares += weights[index] * difference * difference
         }
 
+        // Placed over the target for the plot, which is drawn at the level the
+        // fit chose rather than at the one the gains produce.
+        let drawn = Double(plan.compensatedGainDb) - plan.trimDb - plan.residualDb
         return VerificationResult(
             speakerIndex: speaker,
-            measuredDb: measured.map { $0 - measuredMean + predictedMean },
-            predictedDb: predicted,
+            measuredDb: aligned.map { $0 - drawn },
+            predictedDb: predicted.map { $0 - drawn },
             targetDb: target,
             worstDeviationDb: worst,
-            rmsDeviationDb: totalWeight > 0 ? sqrt(sumSquares / totalWeight) : 0,
-            crossoverWasBypassed: crossoverWasBypassed,
-            bandLevelDb: bandLevel,
-            role: role)
+            rmsDeviationDb: total > 0 ? sqrt(sumSquares / total) : 0,
+            levelErrorDb: level(measured) - level(predicted))
     }
 
-    /// Measured plus correction, which is what the fit predicts will be heard.
-    private func predictedCurve(for speaker: Int) -> [Double] {
-        let measured = design.curve(.powerAverage, channel: speaker)
+    /// What this sweep should show: the first position as it was measured, plus
+    /// the filters and the gain that were written.
+    ///
+    /// The first position rather than the average of all of them, because that
+    /// is where the microphone is put back. One position and the average differ
+    /// by more in the bass than the tolerance being checked.
+    private func predictedCurve(for plan: ChannelApplyPlan) -> [Double] {
+        let speaker = plan.speakerIndex
+        let first = session.positions
+            .first { $0.enabled && $0.name != Self.scratchName }?.measurements
+            .first { $0.speakerIndex == speaker && $0.verdict.isUsable }?.magnitudesDb
+        let measured = first ?? design.curve(.powerAverage, channel: speaker)
         let correction = design.curve(.correction, channel: speaker)
         guard measured.count == correction.count else { return [] }
-        return zip(measured, correction).map(+)
+        // The bands carry the correction without its trim, and the gain has it.
+        let gain = Double(plan.compensatedGainDb) - plan.trimDb - plan.residualDb
+        return zip(measured, correction).map { $0 + $1 + gain }
     }
 }
-

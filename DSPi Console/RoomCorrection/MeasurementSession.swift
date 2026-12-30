@@ -42,6 +42,8 @@ final class MeasurementSession: ObservableObject {
         let quality: CaptureQuality
         let verdict: QualityVerdict
         let latencySeconds: Double
+        /// Nothing below this was played, so nothing below it was measured.
+        var sweptFromHz: Double = 0
     }
 
     /// All speakers measured at one microphone position.
@@ -144,17 +146,23 @@ final class MeasurementSession: ObservableObject {
         let role: RoomCorrectionCore.SpeakerRole
         /// The temporary configuration this sweep needs. Output mode only.
         let forcedPath: ForcedPath?
+        /// Known gain of the digital path during this sweep, on the session's
+        /// grid. Taken off the measurement, so sweeps made at different gain
+        /// settings, or through a crossover, stay comparable.
+        let compensationDb: [Double]
 
         init(speakerIndex: Int,
              playbackChannel: Int,
              sweep: RoomCorrectionCore.SweepSpec,
              role: RoomCorrectionCore.SpeakerRole,
-             forcedPath: ForcedPath? = nil) {
+             forcedPath: ForcedPath? = nil,
+             compensationDb: [Double] = []) {
             self.speakerIndex = speakerIndex
             self.playbackChannel = playbackChannel
             self.sweep = sweep
             self.role = role
             self.forcedPath = forcedPath
+            self.compensationDb = compensationDb
         }
     }
 
@@ -253,6 +261,10 @@ final class MeasurementSession: ObservableObject {
     }
 
     // MARK: - Position management
+
+    func removeAllPositions() {
+        positions = []
+    }
 
     func removePosition(at index: Int) {
         guard positions.indices.contains(index) else { return }
@@ -397,13 +409,17 @@ final class MeasurementSession: ObservableObject {
             if let calibration {
                 try? calibration.apply(to: &magnitudes, frequencies: grid.frequencies)
             }
+            if plan.compensationDb.count == magnitudes.count {
+                magnitudes = zip(magnitudes, plan.compensationDb).map(-)
+            }
         }
 
         return SpeakerMeasurement(speakerIndex: plan.speakerIndex,
                                   magnitudesDb: magnitudes,
                                   quality: quality,
                                   verdict: verdict,
-                                  latencySeconds: latency)
+                                  latencySeconds: latency,
+                                  sweptFromHz: plan.sweep.startHz)
     }
 }
 

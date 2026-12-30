@@ -27,6 +27,9 @@ final class MeasurementRun: ObservableObject {
     /// rather than per position.
     private var started = false
 
+    /// The microphone everything captured so far was measured with.
+    private var measuredWith: String?
+
     private var sessionChanges: AnyCancellable?
 
     init(session: MeasurementSession) {
@@ -106,6 +109,7 @@ final class MeasurementRun: ObservableObject {
             && model.microphone != nil
             && model.playbackDevice != nil
             && !model.selectedTargets.isEmpty
+            && model.unsafeSweeps.isEmpty
     }
 
     func capture(model: RoomCorrectionModel) {
@@ -137,6 +141,18 @@ final class MeasurementRun: ObservableObject {
             currentPositionName = nil
         }
 
+        if let problem = model.levelCheck.chainProblem(
+            before: microphone, hasMeasurements: !positions.isEmpty) {
+            errorMessage = problem
+            return
+        }
+        if positions.isEmpty { measuredWith = microphone.uid }
+        guard measuredWith == nil || measuredWith == microphone.uid else {
+            errorMessage = "The positions so far were measured with a different "
+                + "microphone. Choose it again, or discard them and start again."
+            return
+        }
+
         do {
             let plans = try model.speakerPlans()
             speakersInPosition = plans.count
@@ -145,14 +161,7 @@ final class MeasurementRun: ObservableObject {
             // Prepared once for the whole run, not per position: preparing
             // again would re-snapshot a device that is already modified, and
             // the snapshot is what the user gets back at the end.
-            if !started {
-                // Before the device is touched: this is the gain structure the
-                // correction will be calculated against.
-                model.captureGainBaselineIfNeeded()
-                try await session.begin(mode: model.mode,
-                                        correctedChannels: Array(model.selectedTargets))
-                started = true
-            }
+            try await prepare(model: model)
 
             try await session.measurePosition(name: name,
                                               weight: weight,
@@ -161,6 +170,11 @@ final class MeasurementRun: ObservableObject {
                                               microphoneChannel: model.microphoneChannel,
                                               playbackDevice: playbackDevice,
                                               calibration: model.calibration)
+            if let problem = model.levelCheck.chainProblem(after: microphone) {
+                session.removePosition(at: positions.count - 1)
+                errorMessage = problem
+                return
+            }
             speakersDone = speakersInPosition
             nextPositionName = ""
             // The first position is the listening seat; the rest are not, and
@@ -172,27 +186,64 @@ final class MeasurementRun: ObservableObject {
         }
     }
 
+    private func prepare(model: RoomCorrectionModel) async throws {
+        guard !started else { return }
+        // Before the device is touched: this is the gain structure the
+        // correction will be calculated against.
+        model.captureGainBaselineIfNeeded()
+        try await session.begin(mode: model.mode,
+                                correctedChannels: Array(model.selectedTargets))
+        started = true
+    }
+
+    /// Throws away everything measured, for a user who has just changed
+    /// something that makes it wrong - an amplifier's gain, usually.
+    func startAgain(model: RoomCorrectionModel) async {
+        guard !isRunning else { return }
+        await finish()
+        session.removeAllPositions()
+        measuredWith = nil
+        model.clearGainBaseline()
+        model.levelCheck.chainGuard.stop()
+        errorMessage = nil
+        nextPositionName = ""
+        nextPositionWeight = 3.0
+    }
+
     func retry(_ failure: MeasurementSession.SpeakerMeasurement,
                in positionIndex: Int,
                model: RoomCorrectionModel) {
-        guard !isRunning,
+        guard canCapture(model: model),
               let microphone = model.microphone,
               let playbackDevice = model.playbackDevice,
               let plan = try? model.speakerPlans()
                   .first(where: { $0.speakerIndex == failure.speakerIndex })
         else { return }
 
+        if let problem = model.levelCheck.chainProblem(before: microphone,
+                                                       hasMeasurements: true) {
+            errorMessage = problem
+            return
+        }
+
         Task {
             isRunning = true
             errorMessage = nil
             defer { isRunning = false }
             do {
+                // The device is handed back whenever this step is left, so a
+                // retry may be the first thing to need it again.
+                try await prepare(model: model)
                 try await session.remeasure(speaker: plan,
                                             inPosition: positionIndex,
                                             microphone: microphone,
                                             microphoneChannel: model.microphoneChannel,
                                             playbackDevice: playbackDevice,
                                             calibration: model.calibration)
+                if let problem = model.levelCheck.chainProblem(after: microphone) {
+                    session.removePosition(at: positionIndex)
+                    errorMessage = problem
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }

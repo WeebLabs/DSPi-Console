@@ -346,42 +346,7 @@ final class LevelCheckControllerTests: XCTestCase {
         XCTAssertEqual(controller.stage, .ready)
     }
 
-    // MARK: - Channel levels
-
-    func testSpectralLevelIsIndependentOfBandWidth() {
-        // The property the comparison rests on: the same signal read over a
-        // narrow band and a wide one gives the same level per octave, so a
-        // subwoofer is not penalised for covering less ground.
-        let samples = [Float](repeating: 0.1, count: 4800)
-        let narrow = LevelCheckController.spectralLevel(of: samples, band: 20...80)
-        let wide = LevelCheckController.spectralLevel(of: samples, band: 200...4000)
-
-        // Two octaves against about 4.3, so the wider band is divided by more.
-        XCTAssertLessThan(wide, narrow)
-        // And the difference is exactly the ratio of the widths: the wider band
-        // is divided by more octaves, so it reads lower by that ratio.
-        let expected = 10 * log10(log2(4000.0 / 200) / log2(80.0 / 20))
-        XCTAssertEqual(narrow - wide, expected, accuracy: 0.001)
-    }
-
-    func testSpectralLevelTracksAmplitude() {
-        let quiet = [Float](repeating: 0.05, count: 4800)
-        let loud = [Float](repeating: 0.1, count: 4800)
-        let band: ClosedRange<Double> = 200...4000
-        XCTAssertEqual(LevelCheckController.spectralLevel(of: loud, band: band)
-                        - LevelCheckController.spectralLevel(of: quiet, band: band),
-                       6.02, accuracy: 0.05)
-    }
-
-    func testASubwooferIsMeasuredOverItsOwnBand() {
-        // It has no output in the full-range band, so measuring it there would
-        // read whatever leaked rather than what it produces.
-        XCTAssertEqual(LevelCheckController.band(for: .subwoofer), 20...80)
-        XCTAssertEqual(LevelCheckController.band(for: .fullRange),
-                       ChannelLevelMatch.fullRangeBand)
-        XCTAssertEqual(LevelCheckController.band(for: .bassLimited),
-                       ChannelLevelMatch.fullRangeBand)
-    }
+    // MARK: - The band, and keeping the chain still
 
     func testTheStimulusIsLimitedToTheBandBeingMeasured() {
         // Leakage is not harmless: energy below 200 Hz in a midband stimulus
@@ -422,97 +387,51 @@ final class LevelCheckControllerTests: XCTestCase {
         }
     }
 
-    func testTheChannelPassRefusesWithoutANoiseFloor() async {
-        // Without one there is nothing to judge signal to noise against, and
-        // the level figures would be reported with no idea whether the room was
-        // quiet enough for them to mean anything.
-        let controller = makeController()
-        let levels = await controller.measureChannelLevels(
-            [(speaker: 0, playbackChannel: 0, role: .fullRange)],
-            microphone: microphone, micChannel: 0,
-            playbackDevice: dspi, sampleRate: 48000)
-
-        XCTAssertTrue(levels.isEmpty)
-        XCTAssertEqual(playback.playCount, 0, "nothing should have been played")
-    }
-
-    func testTheChannelPassMeasuresEveryChannel() async {
-        let controller = makeController()
-        capture.samples = noise(rms: 0.0003)
-        await controller.measureNoiseFloor(microphone: microphone, channel: 0)
-        capture.samples = noise(rms: 0.05)
-
-        let levels = await controller.measureChannelLevels(
-            [(speaker: 0, playbackChannel: 0, role: .fullRange),
-             (speaker: 1, playbackChannel: 1, role: .fullRange),
-             (speaker: 8, playbackChannel: 0, role: .subwoofer)],
-            microphone: microphone, micChannel: 0,
-            playbackDevice: dspi, sampleRate: 48000)
-
-        XCTAssertEqual(levels.map(\.speakerIndex), [0, 1, 8])
-        XCTAssertEqual(playback.playCount, 3)
-        XCTAssertEqual(controller.stage, .channelsMeasured)
-        // The subwoofer carries its own band, which is what makes its level
-        // comparable to the others despite covering different frequencies.
-        XCTAssertEqual(levels.last?.bandHz, 20...80)
-        XCTAssertEqual(levels.first?.bandHz, ChannelLevelMatch.fullRangeBand)
-    }
-
-    func testADropoutDuringTheChannelPassAbandonsIt() async {
-        // Half a set of levels is worse than none: matching from it would trim
-        // some channels against a datum the rest never contributed to.
-        let controller = makeController()
-        capture.samples = noise(rms: 0.0003)
-        await controller.measureNoiseFloor(microphone: microphone, channel: 0)
-        capture.samples = noise(rms: 0.05)
-        playback.underrunCount = 1
-
-        let levels = await controller.measureChannelLevels(
-            [(speaker: 0, playbackChannel: 0, role: .fullRange),
-             (speaker: 1, playbackChannel: 1, role: .fullRange)],
-            microphone: microphone, micChannel: 0,
-            playbackDevice: dspi, sampleRate: 48000)
-
-        XCTAssertTrue(levels.isEmpty)
-        XCTAssertTrue(controller.channelLevels.isEmpty)
-        XCTAssertNotNil(controller.errorMessage)
-    }
-
-    func testAGainChangeMidPassAbandonsTheLevels() async {
-        // The rule the whole relative comparison rests on. Channels measured
-        // either side of a gain change are on different scales, and matching
-        // from them would be confidently wrong rather than merely imprecise.
+    /// A controller watching a microphone whose gain the test can move.
+    private func watchedController(_ volume: @escaping () -> Float?) -> LevelCheckController {
         let sentry = MeasurementChainGuard()
-        var volume: Float? = 0.5
-        sentry.readVolume = { _ in volume }
+        sentry.readVolume = { _ in volume() }
         sentry.readSampleRate = { _ in 48000 }
-
         capture = FakeCapture()
         playback = FakePlayback()
-        let controller = LevelCheckController(capture: capture, playback: playback,
-                                              chainGuard: sentry)
-        controller.sleep = { _ in }
+        return LevelCheckController(
+            capture: capture, playback: playback, chainGuard: sentry,
+            microphoneGain: MicrophoneGain(control: RecordingGainControl(
+                read: { volume() ?? 0 }, write: { _ in })))
+    }
 
-        capture.samples = noise(rms: 0.0003)
-        await controller.measureNoiseFloor(microphone: microphone, channel: 0)
-        capture.samples = noise(rms: 0.05)
+    func testAGainChangeBetweenPositionsBlocksTheNextOne() {
+        // Channels measured either side of a gain change are on different
+        // scales, and matching from them would be confidently wrong.
+        var volume: Float = 1
+        let controller = watchedController { volume }
+        XCTAssertNil(controller.chainProblem(before: microphone, hasMeasurements: false))
+        XCTAssertNil(controller.chainProblem(after: microphone))
 
-        // The user reaches for the gain knob after the floor is taken.
-        volume = 0.9
+        volume = 0.6
+        XCTAssertTrue(controller.chainProblem(before: microphone, hasMeasurements: true)?
+            .contains("input gain") ?? false)
 
-        let levels = await controller.measureChannelLevels(
-            [(speaker: 0, playbackChannel: 0, role: .fullRange),
-             (speaker: 1, playbackChannel: 1, role: .fullRange)],
-            microphone: microphone, micChannel: 0,
-            playbackDevice: dspi, sampleRate: 48000)
+        volume = 1
+        XCTAssertNil(controller.chainProblem(before: microphone, hasMeasurements: true),
+                     "putting it back is enough")
+    }
 
-        XCTAssertTrue(levels.isEmpty)
-        XCTAssertEqual(playback.playCount, 0,
-                       "the change is caught before anything is played")
-        XCTAssertTrue(controller.errorMessage?.contains("input gain") ?? false,
-                      controller.errorMessage ?? "no message")
-        XCTAssertTrue(controller.errorMessage?.contains("measure again") ?? false,
-                      controller.errorMessage ?? "no message")
+    func testAGainChangeDuringAPositionIsCaughtAfterwards() {
+        var volume: Float = 1
+        let controller = watchedController { volume }
+        XCTAssertNil(controller.chainProblem(before: microphone, hasMeasurements: false))
+        volume = 0.6
+        XCTAssertNotNil(controller.chainProblem(after: microphone))
+    }
+
+    func testAGainChangeBeforeAnythingIsMeasuredIsTheNewBaseline() {
+        var volume: Float = 1
+        let controller = watchedController { volume }
+        XCTAssertNil(controller.chainProblem(before: microphone, hasMeasurements: false))
+        volume = 0.6
+        XCTAssertNil(controller.chainProblem(before: microphone, hasMeasurements: false))
+        XCTAssertNil(controller.chainProblem(after: microphone))
     }
 
     func testTheMicrophoneIsHeldBeforeTheChainBaselineIsTaken() async {
@@ -560,31 +479,6 @@ final class LevelCheckControllerTests: XCTestCase {
         func decibels(_ device: AudioObjectID, forScalar scalar: Float) -> Double? { 0 }
         func muted(_ device: AudioObjectID) -> Bool? { false }
         func setMuted(_ device: AudioObjectID, _ muted: Bool) -> Bool { true }
-    }
-
-    func testAnUnchangedChainLetsThePassRun() async {
-        // The guard must not be so eager that it blocks an honest session.
-        let sentry = MeasurementChainGuard()
-        sentry.readVolume = { _ in 0.5 }
-        sentry.readSampleRate = { _ in 48000 }
-
-        capture = FakeCapture()
-        playback = FakePlayback()
-        let controller = LevelCheckController(capture: capture, playback: playback,
-                                              chainGuard: sentry)
-        controller.sleep = { _ in }
-
-        capture.samples = noise(rms: 0.0003)
-        await controller.measureNoiseFloor(microphone: microphone, channel: 0)
-        capture.samples = noise(rms: 0.05)
-
-        let levels = await controller.measureChannelLevels(
-            [(speaker: 0, playbackChannel: 0, role: .fullRange)],
-            microphone: microphone, micChannel: 0,
-            playbackDevice: dspi, sampleRate: 48000)
-
-        XCTAssertEqual(levels.count, 1)
-        XCTAssertNil(controller.errorMessage)
     }
 
     // MARK: - The test signal itself

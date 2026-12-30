@@ -276,7 +276,7 @@ final class DevicePreparationTests: XCTestCase {
         XCTAssertTrue(vm.matrixRouting[1][0])
     }
 
-    func testCrossoversAreUntouchedUnlessExplicitlyBypassed() async throws {
+    func testOnlyTheCrossoversThePathNamesAreBypassed() async throws {
         vm = makeViewModel()
         var lowPass = FilterParams()
         lowPass.type = .lr4_lp
@@ -292,8 +292,7 @@ final class DevicePreparationTests: XCTestCase {
                              bypassInputBank: 0, bypassOutputBank: 0,
                              bypassCrossoversOn: []))
         XCTAssertFalse(vm.xoverData[channel]?[0].bypass ?? true,
-                       "a crossover may be protecting a driver and is never bypassed "
-                       + "without the user asking")
+                       "one that may be protecting a driver stays on")
 
         await preparation.releasePath()
 
@@ -302,11 +301,35 @@ final class DevicePreparationTests: XCTestCase {
                              bypassInputBank: 0, bypassOutputBank: 0,
                              bypassCrossoversOn: [0]))
         XCTAssertTrue(vm.xoverData[channel]?[0].bypass ?? false,
-                      "an explicit opt-in must actually take effect")
+                      "one the path names must actually come off")
 
         await preparation.releasePath()
         XCTAssertFalse(vm.xoverData[channel]?[0].bypass ?? true,
                        "and must come back afterwards")
+    }
+
+    func testAVerificationPathKeepsTheCorrectionAndIsTakenDownAgain() async throws {
+        // It used to be forgotten, so the next output was verified through the
+        // previous one's routing.
+        vm = makeViewModel()
+        preparation = makePreparation()
+        preparation.adopt(MeasurementStateSnapshot(capturing: vm))
+
+        var path = ForcedPath(driveInput: 0, targetOutput: 0,
+                              bypassInputBank: 0, bypassOutputBank: 0,
+                              bypassCrossoversOn: [])
+        path.keepsCorrectionOn = true
+        try await preparation.configure(path: path)
+
+        XCTAssertFalse(vm.matrixRouting[0][8])
+        XCTAssertTrue(vm.channelData[0]?[0].bypass ?? false, "the input's EQ comes off")
+        XCTAssertFalse(vm.channelData[vm.eqChannel(forOutput: 0)]?[0].bypass ?? true,
+                       "the correction stays on")
+
+        await preparation.releasePath()
+        XCTAssertTrue(vm.matrixRouting[0][8])
+        XCTAssertEqual(vm.matrixGain[0][8], -6)
+        XCTAssertFalse(vm.channelData[0]?[0].bypass ?? true)
     }
 
     func testConfiguringASecondPathTakesTheFirstDown() async throws {

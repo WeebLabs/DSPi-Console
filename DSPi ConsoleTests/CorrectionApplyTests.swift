@@ -61,6 +61,23 @@ final class CorrectionApplyTests: XCTestCase {
         }
 
         func readInputPreamp(channel: Int) -> Float? { inputPreamp[channel] }
+
+        var crossovers: [Int: [FilterParams]] = [:]
+        var corruptsCrossover = false
+
+        func writeCrossoverBand(channel: Int, localBand: Int, params: FilterParams) {
+            log.append("write xover ch\(channel) band\(localBand)")
+            var stored = params
+            if corruptsCrossover, params.type != .flat {
+                stored.freq *= 2
+                corruptsCrossover = false
+            }
+            crossovers[channel]?[localBand] = stored
+        }
+
+        func readCrossoverBand(channel: Int, localBand: Int) -> FilterParams? {
+            crossovers[channel]?[localBand]
+        }
     }
 
     private var device: FakeDevice!
@@ -95,9 +112,9 @@ final class CorrectionApplyTests: XCTestCase {
 
     private func plan(speaker: Int, channel: Int,
                       trim: Double = 0,
-                      levelChange: Double = -3,
-                      levelMatch: Double = 0,
-                      datum: Double? = nil,
+                      match: Double = 0,
+                      bypass: Double = 0,
+                      crossover: ChannelApplyPlan.Crossover? = nil,
                       combinedPeak: Double = -0.5,
                       preamp: Bool = false,
                       originalGain: Float = -2) -> ChannelApplyPlan {
@@ -111,13 +128,12 @@ final class CorrectionApplyTests: XCTestCase {
                                     : .outputGain(output: speaker),
                                 bands: bands,
                                 trimDb: trim,
-                                levelChangeDb: levelChange,
-                                levelMatchDb: levelMatch,
-                                // Alone unless told otherwise, so the datum is
-                                // this channel's own level change.
-                                commonDatumDb: datum ?? min(0, levelChange),
+                                matchDb: match,
+                                bypassDb: bypass,
+                                levelBandHz: 200...4000,
                                 combinedPeakDb: combinedPeak,
-                                originalGainDb: originalGain)
+                                originalGainDb: originalGain,
+                                crossover: crossover)
     }
 
     private func applier(serial: String? = "DEVICE-A",
@@ -145,17 +161,76 @@ final class CorrectionApplyTests: XCTestCase {
         XCTAssertEqual(device.bands[2]?[2].type, .flat)
     }
 
-    func testASingleChannelGetsExactlyItsTrim() async {
-        // With one channel there is nothing to balance against, so the datum is
-        // its own level change and the two cancel. What is left is the trim -
-        // the headroom the designed correction takes - which is the whole of
-        // what the device needs and is what REW would call the preamp.
+    func testTheGainIsTheTrimPlusTheMatch() async {
         let applier = applier()
         await applier.apply([plan(speaker: 0, channel: 2,
-                                  trim: -8, levelChange: -3, originalGain: -2)])
+                                  trim: -8, match: -3, originalGain: -2)])
 
         XCTAssertEqual(applier.state, .applied)
-        XCTAssertEqual(device.outputGain[0] ?? 999, -10, accuracy: 0.001)
+        XCTAssertEqual(device.outputGain[0] ?? 999, -13, accuracy: 0.001)
+    }
+
+    func testAnAdjustmentMovesBothSidesOfTheComparison() {
+        let one = plan(speaker: 0, channel: 2, trim: -8, match: -3, bypass: -5)
+        let nudged = one.nudged(by: -0.5)
+        XCTAssertEqual(nudged.compensatedGainDb, one.compensatedGainDb - 0.5, accuracy: 1e-5)
+        XCTAssertEqual(nudged.bypassedGainDb, one.bypassedGainDb - 0.5, accuracy: 1e-5)
+        XCTAssertEqual(nudged.matchDb, one.matchDb,
+                       "the match is what was designed, and stays so")
+    }
+
+    // MARK: - The crossover
+
+    private var highPass: FilterParams {
+        var band = FilterParams()
+        band.type = .lr4_hp
+        band.freq = 80
+        return band
+    }
+
+    private func crossover(_ band: FilterParams) -> ChannelApplyPlan.Crossover {
+        .init(channel: 2, bands: [band] + Array(repeating: FilterParams(), count: 3))
+    }
+
+    func testTheCrossoverIsWrittenBeforeTheFilters() async {
+        device.crossovers[2] = Array(repeating: FilterParams(), count: 4)
+        let applier = applier()
+        await applier.apply([plan(speaker: 0, channel: 2, crossover: crossover(highPass))])
+
+        XCTAssertEqual(applier.state, .applied)
+        XCTAssertEqual(device.crossovers[2]?[0].type, .lr4_hp)
+        XCTAssertLessThan(device.log.firstIndex(of: "write xover ch2 band0") ?? .max,
+                          device.log.firstIndex(of: "write ch2 band0") ?? .min)
+    }
+
+    func testACrossoverThatReadsBackWrongPutsEverythingBack() async {
+        var old = FilterParams()
+        old.type = .bw2_hp
+        old.freq = 60
+        device.crossovers[2] = [old] + Array(repeating: FilterParams(), count: 3)
+        device.corruptsCrossover = true
+        let before = device.bands[2]
+
+        let applier = applier()
+        await applier.apply([plan(speaker: 0, channel: 2, crossover: crossover(highPass))])
+
+        guard case .rolledBack(let reason) = applier.state else {
+            return XCTFail("expected a rollback, got \(applier.state)")
+        }
+        XCTAssertTrue(reason.contains("crossover"), reason)
+        XCTAssertEqual(device.crossovers[2]?[0], old)
+        XCTAssertEqual(device.bands[2], before)
+        XCTAssertEqual(device.outputGain[0], -2)
+    }
+
+    func testAnUnreadableCrossoverIsRefusedBeforeAnythingIsWritten() async {
+        // The fake holds no crossover bank for this channel.
+        let applier = applier()
+        await applier.apply([plan(speaker: 0, channel: 2, crossover: crossover(highPass))])
+        guard case .refused = applier.state else {
+            return XCTFail("expected a refusal, got \(applier.state)")
+        }
+        XCTAssertTrue(device.log.isEmpty, "\(device.log)")
     }
 
     func testTheTrimReachesTheDevice() async {
@@ -163,82 +238,10 @@ final class CorrectionApplyTests: XCTestCase {
         // runs that much hotter than anything the fit gated or the user saw.
         let applier = applier()
         await applier.apply([plan(speaker: 0, channel: 2,
-                                  trim: -12, levelChange: -3, originalGain: 0)])
+                                  trim: -12, originalGain: 0)])
 
         XCTAssertEqual(applier.state, .applied)
         XCTAssertEqual(device.outputGain[0] ?? 999, -12, accuracy: 0.001)
-    }
-
-    func testTheDestinationGainIsNeverPositive() async {
-        // The rule the whole scheme exists to keep. A correction that takes a
-        // lot of level does not get it back by turning the input up.
-        for levelChange in [-24.0, -12.0, -3.0, 0.0, 2.0] {
-            for trim in [0.0, -6.0, -18.3] {
-                let single = plan(speaker: 0, channel: 2,
-                                  trim: trim, levelChange: levelChange,
-                                  originalGain: 0)
-                XCTAssertLessThanOrEqual(
-                    single.compensatedGainDb, 0,
-                    "level change \(levelChange), trim \(trim)")
-            }
-        }
-    }
-
-    func testBalancePreservedWithoutRaisingAnything() async {
-        // Section 7.5 asks that applying a correction not silently rebalance
-        // the system. Only the differences between channels carry that, so
-        // both come down rather than the gentler one going up.
-        let deep = plan(speaker: 0, channel: 2, trim: -4, levelChange: -10,
-                        datum: -10, originalGain: 0)
-        let gentle = plan(speaker: 1, channel: 3, trim: -4, levelChange: -2,
-                          datum: -10, originalGain: 0)
-
-        // Each channel ends up at the datum: its cuts take levelChange, the
-        // gain gives back the difference.
-        XCTAssertEqual(Double(deep.compensatedGainDb) + deep.levelChangeDb,
-                       Double(gentle.compensatedGainDb) + gentle.levelChangeDb,
-                       accuracy: 0.001)
-        XCTAssertLessThanOrEqual(deep.compensatedGainDb, 0)
-        XCTAssertLessThanOrEqual(gentle.compensatedGainDb, 0)
-    }
-
-    func testTheDatumIsTheDeepestChannel() {
-        let settled = ChannelApplyPlan.balanced([
-            plan(speaker: 0, channel: 2, levelChange: -2),
-            plan(speaker: 1, channel: 3, levelChange: -11),
-            plan(speaker: 2, channel: 4, levelChange: -5),
-        ])
-        XCTAssertEqual(settled.map(\.commonDatumDb), [-11, -11, -11])
-        // The channel that needed the most gets exactly its trim; nothing is
-        // asked to go above unity to keep up with it.
-        XCTAssertEqual(settled[1].compensatedGainDb,
-                       settled[1].originalGainDb + Float(settled[1].trimDb),
-                       accuracy: 0.001)
-    }
-
-    func testACorrectionThatNetsLouderStillCannotRaiseTheDatum() {
-        // Clamped at unity, or a bypassed flat bank would carry boost.
-        let settled = ChannelApplyPlan.balanced([
-            plan(speaker: 0, channel: 2, levelChange: 3),
-            plan(speaker: 1, channel: 3, levelChange: 5),
-        ])
-        XCTAssertEqual(settled.map(\.commonDatumDb), [0, 0])
-        for one in settled { XCTAssertLessThanOrEqual(one.compensatedGainDb, 0) }
-    }
-
-    func testRebalancingIsRecomputable() {
-        // The gain is derived, so settling a different subset settles a
-        // different datum rather than compounding the last one.
-        let all = ChannelApplyPlan.balanced([
-            plan(speaker: 0, channel: 2, levelChange: -2),
-            plan(speaker: 1, channel: 3, levelChange: -11),
-        ])
-        let withoutTheDeepOne = ChannelApplyPlan.balanced([all[0]])
-        XCTAssertEqual(withoutTheDeepOne[0].commonDatumDb, -2)
-        XCTAssertEqual(withoutTheDeepOne[0].compensatedGainDb,
-                       withoutTheDeepOne[0].originalGainDb
-                           + Float(withoutTheDeepOne[0].trimDb),
-                       accuracy: 0.001)
     }
 
     func testTheAttenuatingStepIsWrittenFirst() async {
@@ -246,7 +249,7 @@ final class CorrectionApplyTests: XCTestCase {
         // gain comes down puts the whole boost on the output in between.
         let applier = applier()
         await applier.apply([plan(speaker: 0, channel: 2,
-                                  trim: -18, levelChange: -3, originalGain: 0)])
+                                  trim: -18, originalGain: 0)])
 
         XCTAssertEqual(applier.state, .applied)
         let gain = device.log.firstIndex(of: "write gain out0")
@@ -262,7 +265,7 @@ final class CorrectionApplyTests: XCTestCase {
         device.bands[0] = Array(repeating: FilterParams(), count: 10)
         let applier = applier()
         await applier.apply([plan(speaker: 0, channel: 0,
-                                  trim: -6, levelChange: -3,
+                                  trim: -6,
                                   preamp: true, originalGain: 0)])
 
         XCTAssertEqual(applier.state, .applied)
@@ -297,28 +300,14 @@ final class CorrectionApplyTests: XCTestCase {
         // only one landed, so they are summed into the gain that gets written.
         let applier = applier()
         await applier.apply([plan(speaker: 0, channel: 2,
-                                  trim: -5, levelChange: -3, levelMatch: -1.5,
+                                  trim: -5, match: -1.5,
                                   originalGain: -2)])
 
         XCTAssertEqual(applier.state, .applied)
-        // -2 baseline, -5 of trim, +3 given back, -3 to the datum, -1.5 match.
+        // -2 baseline, -5 of trim, -1.5 of match.
         XCTAssertEqual(device.outputGain[0] ?? 999, -8.5, accuracy: 0.001)
         XCTAssertEqual(device.log.filter { $0 == "write gain out0" }.count, 1,
                        "one write, not two: \(device.log)")
-    }
-
-    func testBypassingIsLevelMatchedToTheCorrection() {
-        // The corrected channel averages the datum above its baseline, so a
-        // flat bank at that same gain sounds as loud. Anything else turns the
-        // comparison into a loudness test.
-        let one = plan(speaker: 0, channel: 2, trim: -5, levelChange: -3,
-                       levelMatch: -1.5, originalGain: -2)
-        XCTAssertEqual(one.bypassedGainDb,
-                       one.originalGainDb + Float(one.commonDatumDb + one.levelMatchDb),
-                       accuracy: 0.001)
-        // Corrected mean = gain + levelChange. Bypassed mean = bypassed gain.
-        XCTAssertEqual(Double(one.compensatedGainDb) + one.levelChangeDb - one.trimDb,
-                       Double(one.bypassedGainDb), accuracy: 0.001)
     }
 
     // MARK: - Comparison
@@ -329,7 +318,7 @@ final class CorrectionApplyTests: XCTestCase {
     }
 
     func testBypassingClearsTheBandsAndDropsTheLevel() async {
-        let one = plan(speaker: 0, channel: 2, trim: -5, levelChange: -3,
+        let one = plan(speaker: 0, channel: 2, trim: -5,
                        originalGain: -2)
         let applier = applier()
         await applier.apply([one])
@@ -348,7 +337,7 @@ final class CorrectionApplyTests: XCTestCase {
     }
 
     func testEngagingPutsTheCorrectionBack() async {
-        let one = plan(speaker: 0, channel: 2, trim: -5, levelChange: -3,
+        let one = plan(speaker: 0, channel: 2, trim: -5,
                        originalGain: -2)
         let applier = applier()
         await applier.apply([one])
@@ -362,24 +351,6 @@ final class CorrectionApplyTests: XCTestCase {
         XCTAssertEqual(device.bands[2]?[1].freq, 180)
         XCTAssertEqual(device.outputGain[0] ?? 999, one.compensatedGainDb,
                        accuracy: 0.001)
-    }
-
-    func testTheTwoSidesOfTheComparisonAreTheSameLoudness() {
-        // Corrected sits at its gain plus the level its own filters average to,
-        // which is the level change less the trim the gain already carries.
-        // Bypassed is flat at its gain. They must land in the same place, or
-        // the louder side wins for the wrong reason.
-        for levelChange in [-14.0, -6.0, -1.0] {
-            for trim in [0.0, -9.0] {
-                let one = plan(speaker: 0, channel: 2, trim: trim,
-                               levelChange: levelChange, levelMatch: -2,
-                               originalGain: -3)
-                let corrected = Double(one.compensatedGainDb)
-                    + (one.levelChangeDb - one.trimDb)
-                XCTAssertEqual(corrected, Double(one.bypassedGainDb), accuracy: 1e-6,
-                               "level change \(levelChange), trim \(trim)")
-            }
-        }
     }
 
     func testComparingRefusesADifferentDevice() async {

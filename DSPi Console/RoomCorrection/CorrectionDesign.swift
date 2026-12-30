@@ -79,6 +79,8 @@ final class CorrectionDesign: ObservableObject {
 
     /// The fit per channel index, once computed.
     @Published private(set) var fits: [Int: RoomCorrectionCore.Fit] = [:]
+    /// Where each fit was allowed to act.
+    private(set) var correctedRanges: [Int: ClosedRange<Double>] = [:]
     @Published private(set) var isFitting = false
     @Published private(set) var errorMessage: String?
 
@@ -206,15 +208,22 @@ final class CorrectionDesign: ObservableObject {
         isStale = true
     }
 
+    /// For a change made outside the target, such as a different crossover.
+    func markStale() { invalidate() }
+
     /// Build a fit for every channel that has usable measurements.
     ///
     /// Channels with nothing usable are skipped rather than fitted to noise:
     /// a correction derived from a failed measurement is worse than no
     /// correction, because it is applied with the same confidence.
+    ///
+    /// `ranges` limits a channel to what it will play once its crossover is on,
+    /// so filters are not spent where it is silent.
     func recompute(from session: MeasurementSession,
                    channels: [Int],
                    sampleRateHz: Double,
-                   platform: RoomCorrectionCore.Platform) {
+                   platform: RoomCorrectionCore.Platform,
+                   ranges: [Int: ClosedRange<Double>] = [:]) {
         isFitting = true
         errorMessage = nil
         defer { isFitting = false }
@@ -225,6 +234,7 @@ final class CorrectionDesign: ObservableObject {
         grid = session.grid
 
         var built: [Int: RoomCorrectionCore.Fit] = [:]
+        var corrected: [Int: ClosedRange<Double>] = [:]
         var failures: [String] = []
 
         for channel in channels {
@@ -234,7 +244,11 @@ final class CorrectionDesign: ObservableObject {
                                               platform: platform)
                 guard fit.positionCount > 0 else { continue }
 
-                try fit.setTarget(target)
+                let range = correctedRange(within: ranges[channel])
+                var limited = target
+                limited.lowCurtainHz = range.lowerBound
+                limited.highCurtainHz = range.upperBound
+                try fit.setTarget(limited)
                 for anchor in anchors {
                     try fit.addTargetAnchor(freqHz: anchor.freqHz, gainDb: anchor.gainDb)
                 }
@@ -248,11 +262,13 @@ final class CorrectionDesign: ObservableObject {
                     }
                 }
                 built[channel] = fit
+                corrected[channel] = range
             } catch {
                 failures.append("Channel \(channel + 1): \(error.localizedDescription)")
             }
         }
 
+        correctedRanges = corrected
         fits = built
         if !failures.isEmpty {
             errorMessage = failures.joined(separator: "\n")
@@ -264,6 +280,15 @@ final class CorrectionDesign: ObservableObject {
                          + "one position."
         }
         isStale = false
+    }
+
+    /// The user's own limits, narrowed to what the channel plays. The user's
+    /// win outright if the two do not meet.
+    private func correctedRange(within range: ClosedRange<Double>?) -> ClosedRange<Double> {
+        let chosen = target.lowCurtainHz...max(target.lowCurtainHz * 1.01,
+                                               target.highCurtainHz)
+        guard let range else { return chosen }
+        return ChannelLevels.intersection([chosen, range]) ?? chosen
     }
 
     // MARK: - Reading back
@@ -309,6 +334,14 @@ final class CorrectionDesign: ObservableObject {
     func filters(channel: Int) -> [FilterParams] {
         guard let fit = fits[channel] else { return [] }
         return (try? fit.filters) ?? []
+    }
+
+    /// Where a speaker's own response holds up, by the core's estimate.
+    func nativeRange(channel: Int) -> ClosedRange<Double>? {
+        guard let band = try? fits[channel]?.nativeBand, band.lowHz < band.highHz else {
+            return nil
+        }
+        return band.lowHz...band.highHz
     }
 
     func trimDb(channel: Int) -> Double {

@@ -28,20 +28,30 @@ struct ChannelApplyPlan: Identifiable, Equatable {
     /// too, or the device runs that much hotter than anything the user was
     /// shown.
     let trimDb: Double
-    /// Level the correction removes, weighted over the correction band.
-    let levelChangeDb: Double
-    /// Offset that brings this channel to the common datum, from the level
-    /// pass. Zero when level matching was not run or not needed.
-    let levelMatchDb: Double
-    /// The level every corrected channel is brought to, shared by all of them.
-    ///
-    /// Set by `balanced(_:)` across the channels being applied, not by any one
-    /// channel. See there for why it is the deepest channel's level change.
-    let commonDatumDb: Double
+    /// What matching the channels adds on top of the trim. Never positive, so
+    /// the correction's peak stays under the ceiling the fit kept it to. See
+    /// `ChannelLevels`.
+    let matchDb: Double
+    /// The same for a flat bank, making bypass as loud as the correction.
+    let bypassDb: Double
+    /// The one small adjustment verification may ask for. Kept apart from the
+    /// match so a second verification still compares against what was designed
+    /// rather than against the adjustment itself.
+    var residualDb: Double = 0
+    /// The band this channel's loudness is judged over, for verification.
+    let levelBandHz: ClosedRange<Double>
     /// Peak of the designed correction, which the fit holds at the combined
     /// ceiling. Only used to work out how hot the filter block itself runs.
     let combinedPeakDb: Double
     let originalGainDb: Float
+    /// The output's crossover bank as it should end up, or nil to leave it.
+    var crossover: Crossover? = nil
+
+    struct Crossover: Equatable {
+        /// The output's channel, whose crossover bank is separate from its PEQ.
+        let channel: Int
+        let bands: [FilterParams]
+    }
 
     var id: Int { speakerIndex }
 
@@ -61,28 +71,15 @@ struct ChannelApplyPlan: Identifiable, Equatable {
     /// still leave the device wrong if only one of them landed.
     ///
     /// Derived rather than stored so it cannot disagree with the terms it is
-    /// made of - `balanced(_:)` changes the datum, and a stored gain would go
-    /// stale the moment the user changed which channels to apply.
-    var compensatedGainDb: Float {
-        originalGainDb + Float(trimDb - levelChangeDb + commonDatumDb + levelMatchDb)
-    }
+    /// made of.
+    var compensatedGainDb: Float { originalGainDb + Float(trimDb + matchDb + residualDb) }
 
-    /// The gain that makes a flat bank sound as loud as the correction does.
-    ///
-    /// The corrected channel averages `commonDatumDb` above its baseline, so
-    /// this is simply that - which is the whole point of choosing one datum for
-    /// every channel. Bypassing at this gain gives a comparison of shape rather
-    /// than of loudness.
-    var bypassedGainDb: Float {
-        originalGainDb + Float(commonDatumDb + levelMatchDb)
-    }
+    /// The gain that makes a flat bank sound as loud as the correction does, so
+    /// bypassing gives a comparison of shape rather than of loudness.
+    var bypassedGainDb: Float { originalGainDb + Float(bypassDb + residualDb) }
 
     /// Everything the gain moves by, which is what actually gets written.
     var compensationDb: Float { compensatedGainDb - originalGainDb }
-
-    /// The part of the move that belongs to the correction: the headroom it
-    /// takes, less the level its cuts removed, brought to the shared datum.
-    var correctionLevelDb: Float { Float(trimDb - levelChangeDb + commonDatumDb) }
 
     /// How far above its input the filter block itself peaks.
     ///
@@ -136,6 +133,10 @@ protocol CorrectionApplyTarget: AnyObject {
     func readOutputGain(output: Int) -> Float?
     func writeInputPreamp(channel: Int, db: Float)
     func readInputPreamp(channel: Int) -> Float?
+
+    /// `localBand` counts within the output's four crossover bands.
+    func writeCrossoverBand(channel: Int, localBand: Int, params: FilterParams)
+    func readCrossoverBand(channel: Int, localBand: Int) -> FilterParams?
 }
 
 @MainActor
@@ -286,6 +287,7 @@ final class CorrectionApplier: ObservableObject {
         let plan: ChannelApplyPlan
         let bands: [FilterParams]
         let gainDb: Float
+        let crossover: ChannelApplyPlan.Crossover?
     }
 
     private func captureSnapshot(of plans: [ChannelApplyPlan]) -> [Snapshot]? {
@@ -298,12 +300,31 @@ final class CorrectionApplier: ObservableObject {
                 bands.append(value)
             }
             guard let gain = readGain(plan.destination) else { return nil }
-            captured.append(Snapshot(plan: plan, bands: bands, gainDb: gain))
+            var crossover: ChannelApplyPlan.Crossover?
+            if let planned = plan.crossover {
+                let live = planned.bands.indices.compactMap {
+                    target.readCrossoverBand(channel: planned.channel, localBand: $0)
+                }
+                guard live.count == planned.bands.count else { return nil }
+                crossover = .init(channel: planned.channel, bands: live)
+            }
+            captured.append(Snapshot(plan: plan, bands: bands, gainDb: gain,
+                                     crossover: crossover))
         }
         return captured
     }
 
+    private func writeCrossover(_ crossover: ChannelApplyPlan.Crossover?) {
+        guard let crossover else { return }
+        for (band, params) in crossover.bands.enumerated() {
+            target.writeCrossoverBand(channel: crossover.channel, localBand: band,
+                                      params: params)
+        }
+    }
+
     private func write(_ plan: ChannelApplyPlan) {
+        // Ahead of the filters, which were designed for what it lets through.
+        writeCrossover(plan.crossover)
         target.writeBank(plan.bands,
                          to: plan.destinationChannel,
                          destination: plan.destination,
@@ -330,6 +351,22 @@ final class CorrectionApplier: ObservableObject {
             return String(format: "The level compensation read back as %.2f dB after "
                           + "writing %.2f dB.", gain, plan.compensatedGainDb)
         }
+        guard let crossover = plan.crossover else { return nil }
+        for (band, expected) in crossover.bands.enumerated() {
+            guard let actual = target.readCrossoverBand(channel: crossover.channel,
+                                                        localBand: band) else {
+                return "The crossover could not be read back from the device."
+            }
+            // Type, corner and bypass are all a crossover band has. The device
+            // is free to normalise the Q and gain it ignores.
+            let isOff = expected.type == .flat && actual.type == .flat
+            let isSame = actual.type == expected.type && actual.bypass == expected.bypass
+                && abs(actual.freq - expected.freq) <= max(tolerance, expected.freq * 0.001)
+            if !isOff && !isSame {
+                return "The crossover read back as \(describe(actual)) after writing "
+                     + "\(describe(expected))."
+            }
+        }
         return nil
     }
 
@@ -340,6 +377,7 @@ final class CorrectionApplier: ObservableObject {
                              destination: entry.plan.destination,
                              gainDb: entry.gainDb,
                              from: entry.plan.compensatedGainDb)
+            writeCrossover(entry.crossover)
         }
     }
 
@@ -382,121 +420,53 @@ extension CorrectionDesign {
     /// changes. Unused bands are cleared to Off rather than left alone: the
     /// correction replaces the bank, and a surviving band from the user's
     /// previous EQ would sit underneath it unannounced.
-    /// `baselineOutputGainDb` and `baselinePreampDb` must be the gains the
-    /// measurement was taken with, not the device's current values. The
-    /// compensation is an offset from that state, and after one apply the
-    /// device already carries it - so feeding the live value back in makes
-    /// every re-apply compound the last.
+    /// `baselineOutputGainDb` and `baselinePreampDb` must be the gains from
+    /// before the first apply, not the device's current values: what is added
+    /// to them is an offset from that state, so feeding the live value back in
+    /// makes every re-apply compound the last.
     func applyPlans(mode: MeasurementMode,
                     eqChannel: (Int) -> Int,
                     baselineOutputGainDb: (Int) -> Float,
                     baselinePreampDb: (Int) -> Float,
-                    levelMatchDb: (Int) -> Double = { _ in 0 }) -> [ChannelApplyPlan] {
-        let built: [ChannelApplyPlan] = fittedChannels.compactMap { speaker in
-            guard let fit = fits[speaker] else { return nil }
+                    levels: ChannelLevels,
+                    crossover: (Int) -> ChannelApplyPlan.Crossover? = { _ in nil })
+        -> [ChannelApplyPlan] {
+        fittedChannels.compactMap { speaker in
+            guard let fit = fits[speaker],
+                  let level = levels.setting(for: speaker) else { return nil }
 
             var bands = (try? fit.filters) ?? []
             guard bands.count <= Self.bandsPerBank else { return nil }
             while bands.count < Self.bandsPerBank { bands.append(FilterParams()) }
 
-            let trim = (try? fit.trimDb) ?? 0
-            let levelChange = (try? fit.levelChangeDb) ?? 0
-            let peak = (try? fit.metrics.maxCombinedCorrectionDb) ?? 0
-            let levelMatch = levelMatchDb(speaker)
-
-            switch mode {
-            case .outputChannels:
-                let original = baselineOutputGainDb(speaker)
-                return ChannelApplyPlan(
-                    speakerIndex: speaker,
-                    destinationChannel: eqChannel(speaker),
-                    destination: .outputGain(output: speaker),
-                    bands: bands,
-                    trimDb: trim,
-                    levelChangeDb: levelChange,
-                    levelMatchDb: levelMatch,
-                    commonDatumDb: 0,
-                    combinedPeakDb: peak,
-                    originalGainDb: original)
-            case .inputChannels:
-                let original = baselinePreampDb(speaker)
-                return ChannelApplyPlan(
-                    speakerIndex: speaker,
-                    destinationChannel: speaker,
-                    destination: .inputPreamp(channel: speaker),
-                    bands: bands,
-                    trimDb: trim,
-                    levelChangeDb: levelChange,
-                    levelMatchDb: levelMatch,
-                    commonDatumDb: 0,
-                    combinedPeakDb: peak,
-                    originalGainDb: original)
-            }
+            let onOutput = mode == .outputChannels
+            return ChannelApplyPlan(
+                speakerIndex: speaker,
+                destinationChannel: onOutput ? eqChannel(speaker) : speaker,
+                destination: onOutput ? .outputGain(output: speaker)
+                                      : .inputPreamp(channel: speaker),
+                bands: bands,
+                trimDb: (try? fit.trimDb) ?? 0,
+                matchDb: level.matchDb,
+                bypassDb: level.bypassDb,
+                levelBandHz: level.bandHz,
+                combinedPeakDb: (try? fit.metrics.maxCombinedCorrectionDb) ?? 0,
+                originalGainDb: onOutput ? baselineOutputGainDb(speaker)
+                                         : baselinePreampDb(speaker),
+                crossover: onOutput ? crossover(speaker) : nil)
         }
-        return ChannelApplyPlan.balanced(built)
     }
 }
 
 extension ChannelApplyPlan {
-    /// The same plan with its level-match offset moved.
+    /// The same plan with its level moved.
     ///
-    /// Used by the residual pass after verification, where the filters are
+    /// Used by the one adjustment after verification, where the filters are
     /// already right and only the measured level needs closing.
     func nudged(by offsetDb: Double) -> ChannelApplyPlan {
-        ChannelApplyPlan(speakerIndex: speakerIndex,
-                         destinationChannel: destinationChannel,
-                         destination: destination,
-                         bands: bands,
-                         trimDb: trimDb,
-                         levelChangeDb: levelChangeDb,
-                         levelMatchDb: levelMatchDb + offsetDb,
-                         commonDatumDb: commonDatumDb,
-                         combinedPeakDb: combinedPeakDb,
-                         originalGainDb: originalGainDb)
-    }
-
-    /// Settles the shared datum across the channels that are actually going to
-    /// be written.
-    ///
-    /// Each channel's gain is `trim - levelChange + datum + levelMatch`. The
-    /// three moving parts do different jobs:
-    ///
-    /// - `trim` puts the designed correction on the device rather than the
-    ///   untrimmed cascade the bands describe;
-    /// - `-levelChange` gives back the broadband level this channel's cuts
-    ///   removed, so a channel that needed deep cuts does not emerge quieter
-    ///   than one that needed gentle ones (spec section 7.5);
-    /// - `datum` then lowers every channel by the same amount.
-    ///
-    /// Only the differences between channels carry the balance, so the datum is
-    /// free, and choosing the deepest channel's level change spends that
-    /// freedom on never asking a destination gain to go positive. The channel
-    /// that needed the most gets exactly its own trim; every other channel gets
-    /// less. That also keeps the applied peak at or under the combined ceiling
-    /// on every channel, which giving the level back outright does not: a
-    /// correction's peak is always above its average, and the difference was
-    /// landing on the output as clipping.
-    ///
-    /// Recomputable: the gain is derived, so calling this again with a
-    /// different subset simply settles a different datum.
-    static func balanced(_ plans: [ChannelApplyPlan]) -> [ChannelApplyPlan] {
-        guard let deepest = plans.map(\.levelChangeDb).min() else { return plans }
-        // Clamped so a correction that nets out louder cannot raise the datum
-        // above unity, which would put boost on a bypassed, flat bank.
-        let datum = min(0, deepest)
-        return plans.map { plan in
-            ChannelApplyPlan(
-                speakerIndex: plan.speakerIndex,
-                destinationChannel: plan.destinationChannel,
-                destination: plan.destination,
-                bands: plan.bands,
-                trimDb: plan.trimDb,
-                levelChangeDb: plan.levelChangeDb,
-                levelMatchDb: plan.levelMatchDb,
-                commonDatumDb: datum,
-                combinedPeakDb: plan.combinedPeakDb,
-                originalGainDb: plan.originalGainDb)
-        }
+        var plan = self
+        plan.residualDb += offsetDb
+        return plan
     }
 }
 
@@ -528,10 +498,19 @@ extension DSPViewModel: CorrectionApplyTarget {
     }
 
     func writeInputPreamp(channel: Int, db: Float) {
-        setPreampChannel(channel: channel, db: db)
+        // Each channel has its own match, which the L/R link would overwrite.
+        setPreampChannel(channel: channel, db: db, mirrored: false)
     }
 
     func readInputPreamp(channel: Int) -> Float? {
         devicePreampDB(channel: channel)
+    }
+
+    func writeCrossoverBand(channel: Int, localBand: Int, params: FilterParams) {
+        setCrossoverBand(ch: channel, localBand: localBand, p: params)
+    }
+
+    func readCrossoverBand(channel: Int, localBand: Int) -> FilterParams? {
+        deviceFilter(ch: channel, band: DSPViewModel.crossoverWireBand(localBand))
     }
 }

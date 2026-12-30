@@ -179,6 +179,10 @@ final class DSPiDevicePreparation: DevicePreparing {
         // are never live at once.
         await releasePath()
 
+        // Recorded before the first write, so whatever goes wrong from here the
+        // path is known to need taking down.
+        activePath = path
+
         // Disconnect every route the driven input has, then connect only the
         // one we want. Working from the snapshot rather than live state means a
         // half-applied previous path cannot leave a stray route behind.
@@ -211,20 +215,13 @@ final class DSPiDevicePreparation: DevicePreparing {
         // irrelevant. The target output's bank is bypassed because the
         // correction replaces it outright - except when verifying, where the
         // filters being live is the thing under test.
-        guard path.bypassesBanks else {
-            try await settle()
-            return
-        }
         setBankBypassed(true, channel: path.bypassInputBank)
-        setBankBypassed(true, channel: vm.eqChannel(forOutput: path.bypassOutputBank))
-
-        // Only ever non-empty when the user explicitly opted in, having been
-        // told what it means.
+        if !path.keepsCorrectionOn {
+            setBankBypassed(true, channel: vm.eqChannel(forOutput: path.bypassOutputBank))
+        }
         for output in path.bypassCrossoversOn {
             setCrossoverBypassed(true, output: output)
         }
-
-        activePath = path
         try await settle()
     }
 
@@ -236,7 +233,9 @@ final class DSPiDevicePreparation: DevicePreparing {
         restoreMatrix(snapshot, forInput: path.driveInput, andOutput: path.targetOutput)
 
         restoreBank(snapshot, channel: path.bypassInputBank)
-        restoreBank(snapshot, channel: vm.eqChannel(forOutput: path.bypassOutputBank))
+        if !path.keepsCorrectionOn {
+            restoreBank(snapshot, channel: vm.eqChannel(forOutput: path.bypassOutputBank))
+        }
 
         for output in path.bypassCrossoversOn {
             restoreCrossover(snapshot, output: output)

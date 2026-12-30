@@ -324,7 +324,7 @@ struct RoomCorrectionTargetView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            Button("Back") { model.step = .measurements }
+            Button("Back") { model.step = model.hasCrossoverStep ? .crossover : .measurements }
             if design.isFitting {
                 ProgressView().controlSize(.small)
                 Text("Calculating.")
@@ -337,7 +337,7 @@ struct RoomCorrectionTargetView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             } else if design.isStale && !design.fits.isEmpty {
-                Text("The target has changed since this was calculated.")
+                Text("Something has changed since this was calculated.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -351,12 +351,7 @@ struct RoomCorrectionTargetView: View {
     }
 
     private func recompute() {
-        design.recompute(from: model.run.session,
-                         channels: model.selectedTargets.sorted(),
-                         sampleRateHz: model.vm.sampleRateHz > 0
-                            ? Double(model.vm.sampleRateHz) : 48000,
-                         platform: RoomCorrectionCore.Platform(
-                            platformName: model.vm.platformName))
+        model.calculate()
         if !design.fits.isEmpty { model.step = .results }
     }
 

@@ -5,31 +5,24 @@ import XCTest
 ///
 /// The sweep itself is the measurement path, already covered elsewhere. What is
 /// specific here is the judgement: whether the measured response agreeing with
-/// the prediction is decided on shape rather than level, and whether a channel
-/// that cannot honestly be compared says so instead of failing.
+/// the prediction is decided on shape rather than level, and whether the
+/// channels came out level with each other.
 final class CorrectionVerifyTests: XCTestCase {
 
-    private func result(worst: Double, rms: Double,
-                        crossoverBypassed: Bool = false) -> VerificationResult {
+    private func result(worst: Double, rms: Double) -> VerificationResult {
         VerificationResult(speakerIndex: 0,
                            measuredDb: [], predictedDb: [], targetDb: [],
                            worstDeviationDb: worst,
                            rmsDeviationDb: rms,
-                           crossoverWasBypassed: crossoverBypassed,
-                           bandLevelDb: 70,
-                           role: .fullRange)
+                           levelErrorDb: 0)
     }
 
-    private func levelled(_ speaker: Int, _ bandLevel: Double,
-                          role: RoomCorrectionCore.SpeakerRole = .fullRange,
-                          crossoverBypassed: Bool = false) -> VerificationResult {
+    private func levelled(_ speaker: Int, _ error: Double) -> VerificationResult {
         VerificationResult(speakerIndex: speaker,
                            measuredDb: [], predictedDb: [], targetDb: [],
                            worstDeviationDb: 0,
                            rmsDeviationDb: 0.5,
-                           crossoverWasBypassed: crossoverBypassed,
-                           bandLevelDb: bandLevel,
-                           role: role)
+                           levelErrorDb: error)
     }
 
     func testACloseMatchAgreesWithThePrediction() {
@@ -54,16 +47,6 @@ final class CorrectionVerifyTests: XCTestCase {
         let value = result(worst: 9, rms: 1.2)
         XCTAssertTrue(value.agreesWithPrediction,
                       "a single bad bin must not fail an otherwise good match")
-    }
-
-    func testABypassedCrossoverIsExplainedRatherThanFailed() {
-        // Verification measures the real configuration with the crossover back
-        // on, so it cannot match a prediction made without it. Reporting that
-        // as a failure would blame the user for a choice the app offered them.
-        let value = result(worst: 14, rms: 8, crossoverBypassed: true)
-        XCTAssertTrue(value.summary.contains("crossover"), value.summary)
-        XCTAssertFalse(value.summary.contains("routing"),
-                       "it must not send the user chasing a routing problem")
     }
 
     func testTheBoundaryIsInclusive() {
@@ -112,30 +95,18 @@ final class CorrectionVerifyTests: XCTestCase {
         XCTAssertEqual(large.map(\.speakerIndex), [3])
     }
 
-    func testASubwooferIsExcludedFromTheComparison() {
-        // It sits on its own datum, so comparing its level with the mains would
-        // report a difference that is not an error.
-        let agreement = LevelAgreement(results: [levelled(0, 70), levelled(1, 70),
-                                                levelled(8, 55, role: .subwoofer)])
+    func testAShiftEveryChannelSharesIsNotADisagreement() {
+        // Turning the volume down between applying and verifying moves every
+        // channel by the same amount, which says nothing about their balance.
+        let agreement = LevelAgreement(results: [levelled(0, -20), levelled(1, -20.2),
+                                                levelled(8, -19.9)])
         XCTAssertTrue(agreement.passes)
-        XCTAssertEqual(agreement.excluded, [8])
-        XCTAssertFalse(agreement.deviations.contains { $0.speakerIndex == 8 })
+        XCTAssertEqual(agreement.deviations.count, 3, "the subwoofer counts too")
     }
 
-    func testABypassedCrossoverChannelIsExcluded() {
-        // It was measured without its crossover and is now heard with it, so it
-        // cannot be compared against a channel that never had one bypassed.
-        let agreement = LevelAgreement(results: [levelled(0, 70), levelled(1, 70),
-                                                levelled(2, 62,
-                                                         crossoverBypassed: true)])
-        XCTAssertTrue(agreement.passes)
-        XCTAssertEqual(agreement.excluded, [2])
-    }
-
-    func testASingleComparableChannelReportsNoDisagreement() {
+    func testASingleChannelReportsNoDisagreement() {
         // Nothing to compare against is not a failure.
-        let agreement = LevelAgreement(results: [levelled(0, 70),
-                                                levelled(8, 50, role: .subwoofer)])
+        let agreement = LevelAgreement(results: [levelled(0, 3)])
         XCTAssertTrue(agreement.passes)
         XCTAssertEqual(agreement.worstDeviationDb, 0, accuracy: 1e-9)
         XCTAssertTrue(agreement.summary.contains("no level agreement"), agreement.summary)

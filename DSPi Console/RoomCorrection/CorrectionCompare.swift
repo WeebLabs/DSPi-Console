@@ -10,7 +10,8 @@ import Foundation
 /// So both halves are written together. Bypassed means a flat bank at
 /// `bypassedGainDb`, which is the level the corrected channel averages to;
 /// corrected means the plan's bands at `compensatedGainDb`. The two states have
-/// the same broadband level by construction, and differ only in shape.
+/// the same broadband level by construction, and differ only in shape. The
+/// crossover stays as it is in both.
 ///
 /// Nothing here touches flash, and nothing here is the rollback path - it
 /// restores the correction, not the user's original EQ. `CorrectionApplier`

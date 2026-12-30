@@ -41,6 +41,11 @@ final class AudioDeviceCatalog: ObservableObject {
         if startListening { startHotPlugListener() }
     }
 
+    /// A fixed list, for tests that need devices without CoreAudio.
+    init(devices: [AudioDeviceInfo]) {
+        self.devices = devices
+    }
+
     deinit { stopHotPlugListener() }
 
     var inputDevices: [AudioDeviceInfo] { devices.filter(\.hasInput) }

@@ -97,15 +97,15 @@ What is measured and where the filters go are **one decision, not two**. The ful
 
 **Output mode** forces a known path from one input to one target output at unity gain, non-inverted, with nothing else routed, and measures that speaker alone. It bypasses the driven input's PEQ and the target output's PEQ, and steps through outputs one at a time. This is for individual speakers, and for systems where outputs feed different things, such as speakers on one pair and headphones on another.
 
-The two modes treat output PEQ differently for a reason worth stating: **we replace the output PEQ, we do not replace the crossover.** Bypassing the PEQ bank in output mode is consistent because the correction overwrites that bank. A crossover is restored untouched afterwards, so measuring without one would describe a response the speaker never produces.
+Output PEQ is bypassed in output mode because the correction overwrites that bank, and kept in input mode because it is still there when the user listens.
 
-Crossovers are therefore **never bypassed automatically**. An automatic bypass would be inert exactly when it is justified, since a user measuring genuinely full-range speakers has no crossovers to bypass, and consequential exactly when it is not: it can destroy a tweeter behind an eighth-order high-pass, or produce a correction that demands output in a band the crossover removes. Where a selected output has an active crossover, Setup names it and offers the choice, defaulting to keeping it.
+Crossovers are **off while measuring in output mode** by default, and put back afterwards. Their effect is a known filter, so it is added exactly when choosing the range to correct and when verifying, and measuring without them shows what a crossover frequency should be. An output marked as a tweeter or midrange driver keeps its crossover, and a full-range sweep through one that has none is refused. The user chooses the crossover after measuring.
 
 Two constraints apply to both modes. Outputs disabled in the matrix render silence. And only channels the configured CoreAudio mode can address are drivable, so a device configured for stereo cannot be measured as 7.1 however the matrix is wired.
 
 The upmixer is a warning rather than a refusal in either mode. It derives channels downstream of the input EQ, so a correction on one input also changes what is derived from it.
 
-Crossovers, output routing, speaker amplifiers, and the room remain part of the measured system in both modes.
+Speaker amplifiers and the room are part of the measured system in both modes. Crossovers and output routing are too in input mode.
 
 ## 5. User experience
 
@@ -238,7 +238,7 @@ Default sweep plan:
 | Bass limited | 20 Hz–20 kHz | 10 Hz–22 kHz | 8 s |
 | Subwoofer | 10 Hz–500 Hz | 5 Hz–1 kHz | 12 s |
 
-The actual upper limit must remain below the Nyquist limit of the configured CoreAudio mode. Sweep ranges are advanced settings. Crossovers remain active during every sweep. Sweeps are played once each; repeated sweeps at one position are separate captures and are never coherently averaged without explicit alignment.
+The actual upper limit must remain below the Nyquist limit of the configured CoreAudio mode. Sweep ranges are advanced settings. Crossovers follow section 4.3. Sweeps are played once each; repeated sweeps at one position are separate captures and are never coherently averaged without explicit alignment.
 
 The sweep is authored at the device's configured rate so CoreAudio performs no rate conversion on the way out. Verify that before the first sweep and abort with a clear explanation if it cannot be satisfied, rather than measuring against a reference the device did not actually emit.
 
@@ -606,7 +606,7 @@ The destination gain sits outside the PEQ bank, which makes a level-matched comp
 
 The compensation must be applied at the destination, not merely somewhere convenient. Trimming an output to offset a correction that lives on an input leaves the two on opposite sides of the matrix, so any routing that is not one-to-one would carry the correction and its compensation to different places. Since the input destination is only offered when routing is one-to-one (section 4.3), matching the compensation to the destination keeps the pair inseparable and makes rollback exact.
 
-This is distinct from, and should not be confused with, **automatic channel level matching**, which sets the channels to equal measured level and is a change to system calibration rather than a preservation of it. Automatic level matching remains a separate, opt-in, post-version-1 discussion. Preserving what the user already had is not optional, because the alternative is changing it by accident.
+This is distinct from, and should not be confused with, **automatic channel level matching**, which sets the channels to equal measured level and is a change to system calibration rather than a preservation of it. Level matching is on by default and specified in `room_correction_level_calibration.md`; with it switched off, the balance is preserved as described here. Preserving what the user already had is not optional, because the alternative is changing it by accident.
 
 The same argument applies to delay, but with the opposite conclusion for version 1: magnitude correction does not alter arrival times, so leaving delay untouched genuinely preserves the existing state. Per-channel distance and delay should be measured, retained, and displayed, but not applied.
 
@@ -623,7 +623,7 @@ Before level check, create a session snapshot containing at least:
 - loudness, leveller, psychoacoustic bass, crossfeed, upmixer, and other nonlinear/dynamic or channel-deriving processing that can affect a measurement;
 - active preset identity, device identity, and the configured CoreAudio mode.
 
-Room measurement requires a linear, stable signal path. Temporarily disable dynamic processing anywhere between the host playback stream and the physical output. Always preserve crossovers and protection filters.
+Room measurement requires a linear, stable signal path. Temporarily disable dynamic processing anywhere between the host playback stream and the physical output. Crossovers follow section 4.3; a crossover protecting a driver always stays on.
 
 **Host playback traverses the input chain, so the input PEQ banks must be flattened during measurement as well as the output banks.** This is a change forced by the move away from device-side generation: the old generator injected after the matrix and could never see input EQ, so bypassing the output banks alone was sufficient. It no longer is. Measuring through a live input bank would fold the user's existing tone controls into the measured response and the correction would then fight them. Flatten both ends for the duration of the session and restore both, regardless of which end the correction will eventually land on.
 

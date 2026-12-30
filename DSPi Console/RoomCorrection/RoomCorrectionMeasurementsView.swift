@@ -15,6 +15,7 @@ struct RoomCorrectionMeasurementsView: View {
     /// without the user having to choose before anything exists.
     @State private var selectedSpeaker: Int?
     @State private var smoothing: RoomCorrectionCore.Smoothing = .variable
+    @State private var confirmsDiscard = false
 
     init(model: RoomCorrectionModel) {
         self.model = model
@@ -30,6 +31,10 @@ struct RoomCorrectionMeasurementsView: View {
                     chartSection
                     Divider()
                     activeSection
+                    if !run.isRunning, case let quiet = model.quietChannels, !quiet.isEmpty {
+                        Divider()
+                        quietSection(quiet)
+                    }
                     if !run.positions.isEmpty {
                         Divider()
                         capturedSection
@@ -46,6 +51,12 @@ struct RoomCorrectionMeasurementsView: View {
             }
             Divider()
             footer
+        }
+        .confirmationDialog("Discard all \(run.positions.count) positions?",
+                            isPresented: $confirmsDiscard) {
+            Button("Discard", role: .destructive) { discard() }
+        } message: {
+            Text("They cannot be brought back.")
         }
         .onDisappear {
             // Leaving the step must not leave the device rewired. Restoring is
@@ -209,6 +220,37 @@ struct RoomCorrectionMeasurementsView: View {
         }
     }
 
+    // MARK: - A channel that is much too quiet
+
+    /// Said as soon as the first position shows it. The fix is a gain knob, and
+    /// turning one makes everything measured before it wrong.
+    private func quietSection(_ channels: [ChannelLevels.QuietSpeaker]) -> some View {
+        formSection("CHANNEL LEVELS") {
+            ForEach(channels) { quiet in
+                Label(String(format: "%@ plays about %.0f dB quieter than the others.",
+                             model.targetName(quiet.speakerIndex), quiet.deficitDb),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+            }
+            Text("If it has a volume or gain control, turn it up by a little more than "
+                 + "that and start again with the button below. Otherwise carry on, and the other "
+                 + "channels are turned down to match it.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// One position is a minute's work. More than that is worth asking about.
+    private func startAgain() {
+        if run.positions.count > 1 { confirmsDiscard = true } else { discard() }
+    }
+
+    private func discard() {
+        Task { await run.startAgain(model: model) }
+    }
+
     // MARK: - What has been captured
 
     private var capturedSection: some View {
@@ -268,6 +310,10 @@ struct RoomCorrectionMeasurementsView: View {
                     }
                 }
             }
+
+            Button("Discard and Start Again") { startAgain() }
+                .controlSize(.small)
+                .disabled(run.isRunning)
         }
     }
 
@@ -288,12 +334,19 @@ struct RoomCorrectionMeasurementsView: View {
                 .keyboardShortcut(run.readiness.isEnough ? nil : .defaultAction)
                 .disabled(!run.canCapture(model: model))
             }
+            if let unsafe = model.unsafeSweeps.first {
+                Label(unsafe, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            }
             Spacer()
 
-            Button("Continue to Target") {
+            Button(model.hasCrossoverStep ? "Continue to Crossover"
+                                          : "Continue to Target") {
                 Task {
                     await run.finish()
-                    model.step = .target
+                    model.step = model.hasCrossoverStep ? .crossover : .target
                 }
             }
             .keyboardShortcut(run.readiness.isEnough ? .defaultAction : nil)

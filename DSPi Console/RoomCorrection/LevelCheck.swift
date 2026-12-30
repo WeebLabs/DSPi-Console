@@ -21,22 +21,14 @@ final class LevelCheckController: ObservableObject {
         case ready
         case playingTone
         case done
-        /// Stepping through every channel to record its level.
-        case measuringChannels
-        case channelsMeasured
 
-        var isBusy: Bool {
-            self == .measuringNoiseFloor || self == .playingTone
-                || self == .measuringChannels
-        }
+        var isBusy: Bool { self == .measuringNoiseFloor || self == .playingTone }
     }
 
     @Published private(set) var stage: Stage = .idle
     @Published private(set) var noiseFloorDbfs: Double?
     @Published private(set) var result: LevelCheckResult?
     @Published private(set) var errorMessage: String?
-    /// One entry per channel, once the level pass has run.
-    @Published private(set) var channelLevels: [ChannelLevel] = []
 
     /// Live input peak, for the meter. Updated while a capture is running.
     @Published private(set) var inputPeakDbfs: Double = -120
@@ -58,7 +50,7 @@ final class LevelCheckController: ObservableObject {
     private let playback: AudioPlaybackBackend
     private let thresholds: QualityThresholds
 
-    /// Watches for the measurement chain moving underneath a level pass.
+    /// Watches for the measurement chain moving underneath a session.
     ///
     /// Injected so a test can drive a gain change, which CoreAudio gives no way
     /// to fake, and so the guard's own rules stay testable separately.
@@ -145,8 +137,7 @@ final class LevelCheckController: ObservableObject {
         // chain looked like, or the guard reports our own write as drift.
         // Mirrored onto this controller rather than read off the gain object,
         // which is a separate observable the view would not be watching.
-        microphoneGainOutcome = microphoneGain.hold(device: microphone.id)
-        chainGuard.start(device: microphone.id, uid: microphone.uid)
+        pin(microphone)
 
         do {
             try capture.start(device: microphone, channelIndex: channel)
@@ -248,113 +239,35 @@ final class LevelCheckController: ObservableObject {
         if noiseFloorDbfs != nil { stage = .ready }
     }
 
-    // MARK: - Channel levels
+    // MARK: - Keeping the chain still
 
-    /// Measures every channel's in-band spectral level at the main position.
-    ///
-    /// The stimulus is limited to each channel's comparison band, so the
-    /// captured RMS *is* the in-band level and no spectrum estimate is needed.
-    /// Dividing by the band's width in octaves makes the figure independent of
-    /// how wide that band is, which is what lets a subwoofer be compared
-    /// against a midband channel at all.
-    func measureChannelLevels(_ targets: [(speaker: Int,
-                                           playbackChannel: Int,
-                                           role: RoomCorrectionCore.SpeakerRole)],
-                              microphone: AudioDeviceInfo,
-                              micChannel: Int,
-                              playbackDevice: AudioDeviceInfo,
-                              sampleRate: Double) async -> [ChannelLevel] {
-        guard !stage.isBusy, noiseFloorDbfs != nil else { return [] }
-
-        // Checked before anything is played as well as from the listeners: a
-        // listener installed a moment after a change would miss it entirely,
-        // and a level set measured across a gain change is worse than none.
-        if let violation = chainGuard.check(currentUID: microphone.uid) {
-            fail(violation.explanation + " Restore it and measure again.")
-            return []
-        }
-
-        stage = .measuringChannels
-        errorMessage = nil
-        channelLevels = []
-
-        var measured: [ChannelLevel] = []
-        for target in targets {
-            let band = Self.band(for: target.role)
-            let tone = Self.toneSamples(seconds: toneSeconds,
-                                        sampleRate: sampleRate,
-                                        levelDbfs: playbackLevelDbfs,
-                                        band: band)
-            do {
-                try capture.start(device: microphone, channelIndex: micChannel)
-                startMetering()
-                try playback.play(samples: tone,
-                                  device: playbackDevice,
-                                  channelIndex: target.playbackChannel) { _ in }
-                try await sleep(toneSeconds + 0.4)
-                playback.stop()
-                stopMetering()
-                let recorded = capture.stop()
-
-                guard !recorded.isEmpty else {
-                    fail("No audio came back while measuring the level of channel "
-                         + "\(target.speaker + 1).")
-                    return []
-                }
-                if playback.underrunCount > 0 || capture.overloadCount > 0 {
-                    fail("Audio dropped out while measuring channel "
-                         + "\(target.speaker + 1). Close other audio applications "
-                         + "and try again.")
-                    return []
-                }
-
-                // Re-checked per channel: a pass over eight channels takes
-                // long enough for someone to reach for a knob partway through,
-                // and the channels measured either side of that are on
-                // different scales.
-                if let violation = chainGuard.check(currentUID: microphone.uid) {
-                    fail(violation.explanation + " Restore it and measure again.")
-                    return []
-                }
-
-                measured.append(ChannelLevel(
-                    speakerIndex: target.speaker,
-                    levelDb: Self.spectralLevel(of: recorded, band: band),
-                    role: target.role,
-                    bandHz: band))
-            } catch {
-                playback.stop()
-                _ = capture.stop()
-                fail(error.localizedDescription)
-                return []
-            }
-        }
-
-        channelLevels = measured
-        stage = .channelsMeasured
-        return measured
+    private func pin(_ microphone: AudioDeviceInfo) {
+        microphoneGainOutcome = microphoneGain.hold(device: microphone.id)
+        chainGuard.start(device: microphone.id, uid: microphone.uid)
     }
 
-    /// The band a channel is compared over.
+    /// Whether what is about to be measured can be compared with what already
+    /// was. Channel levels come from the sweeps, so a microphone gain that
+    /// moves between two of them is a wrong level rather than a rough one.
     ///
-    /// A subwoofer cannot be compared in the full-range band, having no output
-    /// there, so it is measured over its own passband instead. The figures stay
-    /// comparable because the level is per octave.
-    static func band(for role: RoomCorrectionCore.SpeakerRole) -> ClosedRange<Double> {
-        role == .subwoofer ? 20...80 : ChannelLevelMatch.fullRangeBand
+    /// With nothing measured yet there is nothing to be consistent with, so a
+    /// change is simply taken as the new starting point.
+    func chainProblem(before microphone: AudioDeviceInfo, hasMeasurements: Bool) -> String? {
+        let moved = chainGuard.recheck(currentUID: microphone.uid)
+        guard hasMeasurements, chainGuard.isWatching else {
+            if moved != nil || !chainGuard.isWatching { pin(microphone) }
+            return nil
+        }
+        return moved.map {
+            $0.explanation + " Put it back, or discard the measurements and start again."
+        }
     }
 
-    /// In-band level per octave, in dB relative to full scale.
-    ///
-    /// The width division is what makes the figure band-independent: without it
-    /// a narrow-band subwoofer would read quiet purely for covering less
-    /// ground.
-    static func spectralLevel(of samples: [Float],
-                              band: ClosedRange<Double>) -> Double {
-        let total = MeasurementQualityAnalyzer.dbfs(MeasurementQualityAnalyzer.rms(samples))
-        let octaves = log2(band.upperBound / band.lowerBound)
-        guard octaves > 0 else { return total }
-        return total - 10 * log10(octaves)
+    /// Whether the chain moved during the measurement that just finished.
+    func chainProblem(after microphone: AudioDeviceInfo) -> String? {
+        chainGuard.check(currentUID: microphone.uid).map {
+            $0.explanation + " Put it back and measure this position again."
+        }
     }
 
     // MARK: - Internals

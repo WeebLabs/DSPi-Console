@@ -37,11 +37,11 @@ enum MeasurementMode: String, CaseIterable, Codable {
         case .inputChannels:
             return "Measure each program channel through your whole speaker system, "
                  + "including bass management, and correct the input. Use this for "
-                 + "surround layouts and multi-way speakers."
+                 + "active multi-way speakers whose drivers have their own outputs."
         case .outputChannels:
-            return "Measure each speaker on its own through a temporary direct path, "
-                 + "and correct that output. Use this for individual speakers, or when "
-                 + "outputs feed different things such as speakers and headphones."
+            return "Measure each speaker and subwoofer on its own through a temporary "
+                 + "direct path, and correct that output. Use this whenever each output "
+                 + "feeds one complete speaker, including surround layouts."
         }
     }
 }
@@ -119,23 +119,24 @@ struct ForcedPath: Equatable {
     let bypassInputBank: Int
     /// Output PEQ bank to bypass. Safe because the correction replaces it.
     let bypassOutputBank: Int
-    /// Crossovers the user chose to bypass. Empty unless they opted in.
+    /// Outputs whose crossover is off for the sweep. Never one that protects a
+    /// tweeter or midrange driver.
     let bypassCrossoversOn: [Int]
 
-    /// False when the path is being built to *hear* the correction rather than
+    /// True when the path is being built to *hear* the correction rather than
     /// to measure the room through it.
     ///
-    /// Verification has to run with the filters live - that is the whole point
-    /// of it - so it isolates one output exactly as a measurement does but
-    /// leaves both PEQ banks alone.
-    var bypassesBanks: Bool = true
+    /// Verification has to run with the corrected bank live - that is the whole
+    /// point of it. The driven input's bank still comes off, since the
+    /// prediction being checked knows nothing about it.
+    var keepsCorrectionOn: Bool = false
 }
 
 extension RoutingValidator {
     /// The same isolation as a measurement sweep, with the filters left on.
     func verificationPath(forOutput output: Int) -> ForcedPath {
         var path = forcedPath(forOutput: output)
-        path.bypassesBanks = false
+        path.keepsCorrectionOn = true
         return path
     }
 }
@@ -278,16 +279,12 @@ struct RoutingValidator {
 
     /// Which mode to offer first.
     ///
-    /// Input mode whenever a system looks multichannel or bass-managed, since
-    /// that is the case output mode cannot serve. A plain stereo pair can use
-    /// either, and per-speaker is the more familiar model there.
-    func suggestedMode() -> MeasurementMode {
-        let inputs = inputPlan()
-        guard inputs.isUsable else { return .outputChannels }
-
-        let hasFanout = inputs.targets.contains { $0.excitedOutputs.count > 1 }
-        if hasFanout { return .inputChannels }
-        return inputs.targets.count > 2 ? .inputChannels : .outputChannels
+    /// Per output, because that is what lets each speaker and subwoofer be
+    /// corrected without its crossover and matched on its own. The exception is
+    /// a speaker whose drivers have their own outputs: correcting those one at a
+    /// time would correct drivers rather than the speaker.
+    func suggestedMode(hasSeparateDrivers: Bool = false) -> MeasurementMode {
+        hasSeparateDrivers && inputPlan().isUsable ? .inputChannels : .outputChannels
     }
 }
 
@@ -311,11 +308,9 @@ extension RoutingValidator {
 
 /// A crossover the user should be told about before measuring.
 ///
-/// Room correction never bypasses one by default. An automatic bypass would be
-/// inert exactly when justified, since a user measuring genuinely full-range
-/// speakers has no crossovers, and consequential exactly when it is not: it can
-/// destroy a driver behind a protection filter, or produce a correction that
-/// demands output in a band the crossover removes.
+/// Switched off for the sweep by default, so each speaker is corrected as it is
+/// and the crossover goes on top. The exception is one that protects a tweeter
+/// or midrange driver, which stays on whatever the user picks.
 struct CrossoverDisclosure: Identifiable, Equatable {
     let outputIndex: Int
     /// Human-readable, e.g. "8th-order high-pass at 2.0 kHz".
@@ -364,19 +359,13 @@ struct CrossoverDisclosure: Identifiable, Equatable {
         return "\(family)\(band.type.crossoverOrder) \(shape) at \(corner)"
     }
 
-    /// What bypassing this one would mean, stated so the user can decide.
-    func bypassConsequences(sweepStartHz: Double) -> [String] {
-        var consequences: [String] = []
-        if isHighPass {
-            consequences.append(String(
-                format: "The sweep will play from %.0f Hz through this driver at "
-                      + "measurement level, with no high-pass protection.",
-                sweepStartHz))
-        }
-        consequences.append("The correction will be derived from this speaker without "
-                            + "its crossover. Once the crossover is switched back on, "
-                            + "the corrected response will differ from what was measured.")
-        return consequences
+    /// What switching this one off means for the speaker, or nil when it does
+    /// not expose the speaker to anything it was being spared.
+    func bypassCaution(sweepStartHz: Double) -> String? {
+        guard isHighPass else { return nil }
+        return String(format: "The sweep plays from %.0f Hz through this speaker without "
+                      + "its high-pass. Keep it on if this output drives a tweeter or a "
+                      + "midrange driver.", sweepStartHz)
     }
 }
 

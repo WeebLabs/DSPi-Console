@@ -57,6 +57,16 @@ final class MeasurementChainGuardTests: XCTestCase {
         XCTAssertNil(sentry.check(currentUID: "UMIK-1"))
     }
 
+    func testPuttingAChangeBackClearsItAgainstTheOriginalBaseline() {
+        let sentry = guardWith(volume: 0.5, rate: 48000)
+        moveVolume(0.8)
+        XCTAssertNotNil(sentry.recheck(currentUID: "UMIK-1"))
+        XCTAssertNotNil(sentry.recheck(currentUID: "UMIK-1"), "asking twice does not excuse it")
+        moveVolume(0.5)
+        XCTAssertNil(sentry.recheck(currentUID: "UMIK-1"))
+        XCTAssertNil(sentry.violation)
+    }
+
     // MARK: - Changes that invalidate the session
 
     func testAGainChangeIsCaught() {

@@ -32,10 +32,8 @@ struct RoomCorrectionResultsView: View {
                         responseSection
                         Divider()
                         verdictSection
-                        if !crossoverNotes.isEmpty {
-                            Divider()
-                            crossoverSection
-                        }
+                        Divider()
+                        levelsSection
                         Divider()
                         filtersSection
                         Divider()
@@ -105,6 +103,13 @@ struct RoomCorrectionResultsView: View {
                 }
                 Spacer()
             }
+
+            if let crossover = crossoverText {
+                Text("Drawn without the crossover this output plays through: \(crossover).")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -172,41 +177,134 @@ struct RoomCorrectionResultsView: View {
         }
     }
 
-    // MARK: - Crossovers
+    private var crossoverText: String? {
+        guard model.mode == .outputChannels else { return nil }
+        return CrossoverDisclosure.read(outputIndex: channel,
+                                        bands: model.plannedCrossoverBank(channel))?
+            .description
+    }
 
-    /// What was measured without a crossover, and what that means for the result.
-    ///
-    /// The user agreed to this in Setup, but by now they have run a whole
-    /// measurement and are looking at a curve. Not repeating it here would let
-    /// them judge the result against a configuration they are not going to
-    /// listen to.
-    private var crossoverNotes: [CrossoverDisclosure] { model.bypassedForMeasurement }
+    // MARK: - Levels
 
-    private var crossoverSection: some View {
-        formSection("MEASURED WITHOUT A CROSSOVER") {
-            ForEach(crossoverNotes) { note in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(model.speakerName(note.outputIndex))
-                            .font(.system(size: 12, weight: .medium))
-                        Text(note.description)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    Text("You chose to switch this crossover off for the measurement, so "
-                         + "the correction above describes the driver without it. Once "
-                         + "the crossover is switched back on, the response you actually "
-                         + "hear will differ from what is shown here.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, 24)
-                }
+    private var levelsSection: some View {
+        // Settled once. It reads every channel's curves back from the core.
+        let levels = model.levels(for: design.fittedChannels)
+        return formSection("CHANNEL LEVELS") {
+            Toggle("Make every channel play at the same level",
+                   isOn: $model.matchChannelLevels)
+                .font(.system(size: 12))
+
+            if model.matchChannelLevels {
+                if levels.settings.contains(where: \.isSubwoofer) { subwooferLevel }
+                levelTable(levels)
+                levelNotes(levels)
+            } else {
+                Text("Your own balance between the channels is kept. Only the level the "
+                     + "filters take away is given back.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private var subwooferLevel: some View {
+        HStack(spacing: 10) {
+            Text("Subwoofer level")
+                .frame(width: 130, alignment: .leading)
+            Slider(value: $model.subwooferLevelDb, in: -10...10, step: 0.5)
+                .frame(width: 240)
+            Text(model.subwooferLevelDb == 0
+                 ? "matched" : String(format: "%+.1f dB", model.subwooferLevelDb))
+                .font(.system(size: 11, design: .monospaced))
+                .frame(width: 70, alignment: .trailing)
+            Button("Reset") { model.subwooferLevelDb = 0 }
+                .controlSize(.small)
+                .disabled(model.subwooferLevelDb == 0)
+            Spacer()
+        }
+        .font(.system(size: 12))
+    }
+
+    private func levelTable(_ levels: ChannelLevels) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                Text("CHANNEL").frame(width: 130, alignment: .leading)
+                Text("FILTERS").frame(width: 80, alignment: .trailing)
+                Text("MATCH").frame(width: 80, alignment: .trailing)
+                Text("GAIN CHANGE").frame(width: 100, alignment: .trailing)
+                Text("COMPARED OVER").frame(width: 200, alignment: .leading)
+                    .padding(.leading, 24)
+                Spacer()
+            }
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.secondary)
+
+            ForEach(levels.settings) { setting in
+                let trim = design.trimDb(channel: setting.speakerIndex)
+                HStack(spacing: 0) {
+                    Text(model.targetName(setting.speakerIndex))
+                        .frame(width: 130, alignment: .leading)
+                    Text(String(format: "%.1f dB", trim))
+                        .frame(width: 80, alignment: .trailing)
+                        .foregroundStyle(.secondary)
+                    Text(String(format: "%.1f dB", setting.matchDb))
+                        .frame(width: 80, alignment: .trailing)
+                        .foregroundStyle(.secondary)
+                    Text(String(format: "%.1f dB", trim + setting.matchDb))
+                        .frame(width: 100, alignment: .trailing)
+                    Text(comparedOver(setting))
+                        .frame(width: 200, alignment: .leading)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 24)
+                    Spacer()
+                }
+                .font(.system(size: 11, design: .monospaced))
+            }
+        }
+    }
+
+    private func comparedOver(_ setting: ChannelLevels.Setting) -> String {
+        switch setting.basis {
+        case .overlap(let band): return range(band)
+        case .midrange, .preserved: return range(setting.bandHz)
+        case .acrossBands: return "its own range"
+        }
+    }
+
+    private func range(_ band: ClosedRange<Double>) -> String {
+        String(format: "%.0f to %.0f Hz", band.lowerBound, band.upperBound)
+    }
+
+    @ViewBuilder
+    private func levelNotes(_ levels: ChannelLevels) -> some View {
+        ForEach(levels.quiet) { quiet in
+            warning(String(format: "%@ is %.1f dB quieter than the others. Turning it up "
+                           + "and measuring again would give that volume back.",
+                           model.targetName(quiet.speakerIndex), quiet.deficitDb))
+        }
+        if levels.outputLostDb > 0.5 {
+            Text(String(format: "Speakers come down by up to %.1f dB so that every channel "
+                        + "can play at the same level.", levels.outputLostDb))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+
+        let subwoofers = levels.settings.filter(\.isSubwoofer)
+        if subwoofers.contains(where: { $0.basis == .acrossBands }),
+           levels.settings.contains(where: { !$0.isSubwoofer }) {
+            warning("The subwoofer and the speakers have almost no frequencies in common, "
+                    + "so its level depends on how accurate the microphone is in the bass."
+                    + (model.calibration == nil
+                       ? " A calibration file for the microphone would help here." : ""))
+        }
+    }
+
+    private func warning(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 11))
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - Fixed-pole comparison
@@ -349,7 +447,8 @@ struct RoomCorrectionResultsView: View {
         HStack(spacing: 12) {
             Button("Back to Target") { model.step = .target }
             if design.isStale {
-                Text("The target has changed since this was calculated.")
+                Text("Something has changed since this was calculated. Calculate it "
+                     + "again on the Target step.")
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
             }
