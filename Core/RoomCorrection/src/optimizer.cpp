@@ -138,6 +138,26 @@ public:
             boostConfidence_[i] = clampd(reliability * clampd((agreement - 0.5) / 0.5, 0.0, 1.0), 0.0, 1.0);
         }
 
+        // A channel corrected over a few octaves only, a subwoofer above all.
+        // Its filters do nothing over most of the grid, so the peak there says
+        // nothing about the level lost where the channel actually plays.
+        std::size_t first = n;
+        std::size_t last = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (weights_[i] <= 0.5) continue;
+            first = std::min(first, i);
+            last = i;
+        }
+        if (first < last &&
+            std::log2(problem_.grid.hz[last] / problem_.grid.hz[first]) < kNarrowOctaves) {
+            headroomFirst_ = first;
+            headroomEnd_ = last + 1;
+            headroomWeight_ = config_.headroomWeight * kNarrowHeadroomScale;
+        } else {
+            headroomEnd_ = n;
+            headroomWeight_ = config_.headroomWeight;
+        }
+
         cache_ = ResponseCache::forGrid(problem_.grid, problem_.sampleRateHz);
         scratch_.assign(n, 0.0);
 
@@ -246,7 +266,9 @@ public:
         // Unused headroom.  `response` already carries the trim, so its peak
         // can never exceed the ceiling; the gap below it is pure waste.
         double peak = -1e300;
-        for (std::size_t i = 0; i < n; ++i) peak = std::max(peak, response[i]);
+        for (std::size_t i = headroomFirst_; i < headroomEnd_; ++i) {
+            peak = std::max(peak, response[i]);
+        }
         const double unusedHeadroom =
             n > 0 ? softHinge(config_.combinedCeilingDb - peak) : 0.0;
 
@@ -267,7 +289,7 @@ public:
                     config_.positiveCorrectionWeight * positive +
                     config_.unreliableBoostWeight * unreliableBoost +
                     config_.sharpnessWeight * sharpness +
-                    config_.headroomWeight * unusedHeadroom * unusedHeadroom) +
+                    headroomWeight_ * unusedHeadroom * unusedHeadroom) +
                config_.complexityWeight * complexity;
     }
 
@@ -292,9 +314,18 @@ public:
     const std::vector<Slot>& slots() const { return slots_; }
 
 private:
+    static constexpr double kNarrowOctaves = 5.0;
+    // Level is easily thrown away over so few octaves; this keeps it within
+    // about 1.5 dB of the least the shape needs.
+    static constexpr double kNarrowHeadroomScale = 4.0;
+
     const FitProblem& problem_;
     const FitConfig& config_;
     std::vector<Slot> slots_;
+    // Bins whose peak decides whether level is being wasted.
+    std::size_t headroomFirst_ = 0;
+    std::size_t headroomEnd_ = 0;
+    double headroomWeight_ = 0.0;
     std::vector<double> weights_;
     std::vector<double> boostConfidence_;
     ResponseCache cache_;

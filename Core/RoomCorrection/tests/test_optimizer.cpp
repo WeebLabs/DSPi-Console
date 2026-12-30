@@ -11,6 +11,7 @@
 // constraints, and improve reliability-weighted error against the uncorrected
 // response.  Raw worst-position error is deliberately *not* a hard gate,
 // because refusing to invert an unreliable null legitimately increases it.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <complex>
@@ -805,4 +806,60 @@ TEST_CASE(curtains_left_wide_do_not_narrow_the_fit) {
     }
     CHECK(low);
     CHECK(high);
+}
+
+// A subwoofer's filters do nothing over most of the grid, so the peak out
+// there used to hide any amount of level thrown away in the bass: 20 dB went to
+// remove a 7 dB mode.
+TEST_CASE(a_subwoofer_is_not_turned_down_to_flatten_it) {
+    const FrequencyGrid grid = FrequencyGrid::logSpaced(20.0, 20000.0, 96);
+    std::vector<double> room;
+    for (double f : grid.hz) {
+        const double mode = std::log2(f / 58.0) * 5.0;
+        room.push_back(
+            82.0 + 7.0 * std::exp(-mode * mode)
+            - 12.0 * std::log2(1.0 + std::pow(f / 190.0, 4.0))
+            - 8.0 * std::log2(1.0 + std::pow(22.0 / f, 4.0)));
+    }
+
+    FitProblem problem;
+    problem.grid = grid;
+    PositionMeasurement position;
+    position.magnitudesDb.assign(room.begin(), room.end());
+    problem.positions = {position};
+    problem.sampleRateHz = 48000.0;
+    problem.platform = Platform::RP2350;
+    TargetSpec spec;
+    spec.lowCurtainHz = problem.lowCurtainHz = 28.0;
+    spec.highCurtainHz = problem.highCurtainHz = 113.0;
+    problem.native.lowHz = 20.0;
+    problem.native.highHz = 200.0;
+    spec.levelDb = chooseAutoLevel(grid, position.magnitudesDb, spec, problem.native);
+    problem.targetDb = buildTarget(grid, spec);
+    problem.statistics = computeSpatialStatistics(grid, problem.positions, problem.targetDb);
+    problem.mask = buildCorrectionMask(grid, spec, problem.native,
+                                       problem.statistics.reliability, {});
+
+    const FitResult result = fitCorrection(problem, FitConfig{});
+    // The least a cut-only correction can take: just enough to reach the target
+    // shape from the point in the range that is lowest against it.
+    double lowest = 1e300;
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        if (grid.hz[i] < 28.0 || grid.hz[i] > 113.0) continue;
+        lowest = std::min(lowest, room[i] - problem.targetDb[i]);
+    }
+    double lost = 0.0;
+    double needed = 0.0;
+    double count = 0.0;
+    for (std::size_t i = 0; i < grid.size(); ++i) {
+        if (grid.hz[i] < 28.0 || grid.hz[i] > 113.0) continue;
+        lost -= result.correctionDb[i];
+        needed += room[i] - problem.targetDb[i] - lowest;
+        count += 1.0;
+    }
+    CHECK((lost - needed) / count < 1.5);
+    CHECK(result.metrics.reliableMedianAbsErrorDb < 0.75);
+    // And nothing above its range is left standing out over it.
+    CHECK(result.correctionDb[binNear(grid, 80.0)] >
+          result.correctionDb[binNear(grid, 400.0)] - 6.0);
 }
