@@ -53,6 +53,16 @@ extension EnvironmentValues {
         get { self[RCContentWidthKey.self] }
         set { self[RCContentWidthKey.self] = newValue }
     }
+
+    /// Draws every closed section open, for the tests that look at them.
+    var rcOpensSections: Bool {
+        get { self[RCOpensSectionsKey.self] }
+        set { self[RCOpensSectionsKey.self] = newValue }
+    }
+}
+
+private struct RCOpensSectionsKey: EnvironmentKey {
+    static let defaultValue = false
 }
 
 // MARK: - Page
@@ -266,7 +276,14 @@ struct RCNotice: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
-            if let action { Button(action, action: perform).fixedSize() }
+            if let action {
+                Button(action, action: perform)
+                    .controlSize(.small)
+                    .fixedSize()
+                    // Fits inside the box's padding, so a box with a button is
+                    // as tall as one without.
+                    .padding(.vertical, -4)
+            }
         }
         // Boxed only when something is wrong or has just worked. A box round
         // every remark makes none of them stand out.
@@ -302,6 +319,100 @@ struct RCInfo: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(width: 270, alignment: .leading)
                 .padding(14)
+        }
+    }
+}
+
+/// A number that can be typed, for the exact value of something set on the graph.
+struct RCNumberField: View {
+    let title: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let format: String
+    var width: CGFloat = 46
+
+    @State private var text = ""
+    @FocusState private var isFocused: Bool
+
+    private var shown: String { String(format: format, value) }
+
+    var body: some View {
+        TextField(title, text: $text)
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .font(.rcValue)
+            .multilineTextAlignment(.trailing)
+            .frame(width: width)
+            .focused($isFocused)
+            .onSubmit(commit)
+            .onAppear { text = shown }
+            // The graph can move it, but not while it is being typed over.
+            .onChange(of: shown) { if !isFocused { text = shown } }
+            .onChange(of: isFocused) { if !isFocused { commit() } }
+            .preference(key: RCTypingKey.self, value: isFocused)
+            .accessibilityLabel(title)
+    }
+
+    private func commit() {
+        // Left as it was, the value keeps what the format rounds away.
+        if text != shown, let typed = Self.number(text) {
+            value = min(max(typed, range.lowerBound), range.upperBound)
+        }
+        text = shown
+    }
+
+    /// Accepts a comma for the decimal point, and a unit typed after it.
+    static func number(_ text: String) -> Double? {
+        let digits = text.replacingOccurrences(of: ",", with: ".")
+            .prefix { "+-.0123456789 ".contains($0) }
+        return Double(digits.trimmingCharacters(in: .whitespaces)).flatMap {
+            $0.isFinite ? $0 : nil
+        }
+    }
+}
+
+/// Whether a field on the page is being typed in, so that Return belongs to it.
+struct RCTypingKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+/// What stopped the last run.
+struct RCRunError: View {
+    @ObservedObject var model: RoomCorrectionModel
+
+    var body: some View {
+        if let message = model.run.errorMessage {
+            RCNotice(.warning, message,
+                     action: model.run.needsFreshStart ? "Start Again" : nil) {
+                model.startAgain()
+            }
+        }
+    }
+}
+
+/// What is shown no longer follows from the measurements and the target.
+struct RCStaleNotice: View {
+    @ObservedObject var model: RoomCorrectionModel
+    @ObservedObject private var design: CorrectionDesign
+
+    init(model: RoomCorrectionModel) {
+        self.model = model
+        self.design = model.design
+    }
+
+    var body: some View {
+        if design.isStale, !design.fittedChannels.isEmpty {
+            if model.run.usablePositionCount == 0 {
+                RCNotice(.warning, "None of the measured positions is in use.",
+                         action: "Go to Measurements") { model.step = .measurements }
+            } else {
+                RCNotice(.warning, "Something has changed since this was calculated.",
+                         action: "Calculate Again") {
+                    Task { await model.calculateShowingProgress() }
+                }
+                .disabled(design.isFitting || model.applyRun.isBusy)
+            }
         }
     }
 }
@@ -455,6 +566,7 @@ struct RCDisclosure<Content: View>: View {
     var detail: String? = nil
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
+    @Environment(\.rcOpensSections) private var opensSections
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
@@ -478,7 +590,7 @@ struct RCDisclosure<Content: View>: View {
             }
             .buttonStyle(.plain)
             .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
-            if isExpanded { content().padding(.bottom, 4) }
+            if isExpanded || opensSections { content().padding(.bottom, 4) }
         }
     }
 }
@@ -615,6 +727,9 @@ struct RCLegend: View {
 struct RCStageMessage: View {
     let title: String
     let detail: String
+    /// The step that would fill it.
+    var action: String? = nil
+    var perform: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 4) {
@@ -624,6 +739,9 @@ struct RCStageMessage: View {
                 .foregroundStyle(Color.rcSecondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+            if let action {
+                Button(action, action: perform).controlSize(.small).padding(.top, 5)
+            }
         }
         .frame(maxWidth: 380)
         .padding(.horizontal, 18)

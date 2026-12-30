@@ -12,7 +12,6 @@ struct RoomCorrectionMeasurementsView: View {
     @ObservedObject private var run: MeasurementRun
 
     @State private var smoothing: RoomCorrectionCore.Smoothing = .variable
-    @State private var confirmsDiscard = false
 
     init(model: RoomCorrectionModel) {
         self.model = model
@@ -24,15 +23,13 @@ struct RoomCorrectionMeasurementsView: View {
                subtitle: "Measure each position around the listening area, starting where you sit.") {
             stage
         } content: {
-            if let message = run.errorMessage { RCNotice(.warning, message) }
+            RCRunError(model: model)
             RCColumns(leadingWidth: 300) {
                 captureCard
             } trailing: {
                 positionsCard
             }
         } bar: {
-            Button("Back") { model.step = .levelCheck }
-                .disabled(run.isRunning)
             Spacer()
             Button(model.hasCrossoverStep ? "Continue to Crossover" : "Continue to Target") {
                 Task {
@@ -43,12 +40,6 @@ struct RoomCorrectionMeasurementsView: View {
             .rcProminent(run.readiness.isEnough)
             .keyboardShortcut(run.readiness.isEnough ? .defaultAction : nil)
             .disabled(run.isRunning || run.usablePositionCount == 0)
-        }
-        .confirmationDialog("Discard all \(run.positions.count) positions?",
-                            isPresented: $confirmsDiscard) {
-            Button("Discard", role: .destructive) { discard() }
-        } message: {
-            Text("They cannot be brought back.")
         }
         .onDisappear {
             // Leaving the step must not leave the device rewired. Restoring is
@@ -79,7 +70,7 @@ struct RoomCorrectionMeasurementsView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 152)
+                .frame(width: 142)
                 .help("Smoothing affects only what is drawn. The correction is calculated from "
                       + "the unsmoothed measurements.")
             }
@@ -114,7 +105,9 @@ struct RoomCorrectionMeasurementsView: View {
     /// leave the user renaming positions afterwards from memory.
     private var captureCard: some View {
         RCCard(title: run.isRunning ? "Measuring" : "Next position") {
-            Text("\(run.usablePositionCount) of \(model.plannedPositions)")
+            Text(run.usablePositionCount > model.plannedPositions
+                 ? "\(run.usablePositionCount) measured"
+                 : "\(run.usablePositionCount) of \(model.plannedPositions)")
                 .font(.rcValue)
                 .foregroundStyle(Color.rcSecondary)
         } content: {
@@ -182,31 +175,29 @@ struct RoomCorrectionMeasurementsView: View {
     @ViewBuilder
     private func quietNotice(_ channels: [ChannelLevels.QuietSpeaker]) -> some View {
         if !channels.isEmpty {
-            RCNotice(.warning, channels.map {
+            let text = channels.map {
                 String(format: "%@ plays about %.0f dB quieter than the others.",
                        model.targetName($0.speakerIndex), $0.deficitDb)
             }.joined(separator: " ")
                 + " If it has a volume or gain control, turn it up by a little more than that, "
-                + "then discard the measurements and start again. Otherwise carry on, and the "
-                + "other channels are turned down to match it.")
+                + "then start again. Otherwise carry on, and the other channels are turned down "
+                + "to match it."
+            RCNotice(.warning, text, action: "Start Again") { model.startAgain() }
         }
     }
 
-    /// One position is a minute's work. More than that is worth asking about.
-    private func startAgain() {
-        if run.positions.count > 1 { confirmsDiscard = true } else { discard() }
-    }
-
-    private func discard() {
-        Task { await run.startAgain(model: model) }
+    /// The button for it is in whatever asks for it, or else over the list.
+    private var isAskedToStartAgain: Bool {
+        !run.isRunning && (!model.quietChannels.isEmpty || run.needsFreshStart)
     }
 
     // MARK: - What has been captured
 
     private var positionsCard: some View {
         RCCard(title: "Measured positions") {
-            if !run.positions.isEmpty {
-                Button("Discard and Start Again") { startAgain() }
+            if !run.positions.isEmpty, !isAskedToStartAgain {
+                Button("Start Again") { model.startAgain() }
+                    .help("Discard every position and measure them again")
                     .disabled(run.isRunning)
             }
         } content: {
@@ -248,14 +239,6 @@ struct RoomCorrectionMeasurementsView: View {
                                                        : "exclamationmark.triangle.fill")
                     .labelStyle(StatusLabel(colour: position.isComplete ? .green : .orange))
                     .frame(width: 92, alignment: .leading)
-
-                Button { run.removePosition(at: index) } label: {
-                    Image(systemName: "trash").frame(width: 18, height: 18, alignment: .trailing)
-                }
-                .buttonStyle(.borderless)
-                .help("Remove this position")
-                .accessibilityLabel("Remove \(position.name)")
-                .disabled(run.isRunning)
             }
 
             // Name what failed and why: "1 failed" on its own tells the user

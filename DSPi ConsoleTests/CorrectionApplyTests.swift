@@ -325,7 +325,7 @@ final class CorrectionApplyTests: XCTestCase {
         XCTAssertEqual(applier.state, .applied)
 
         let comparing = comparison([one])
-        comparing.setBypassed(true)
+        await comparing.setBypassed(true)
 
         XCTAssertTrue(comparing.isBypassed)
         XCTAssertNil(comparing.failure)
@@ -343,8 +343,8 @@ final class CorrectionApplyTests: XCTestCase {
         await applier.apply([one])
 
         let comparing = comparison([one])
-        comparing.setBypassed(true)
-        comparing.setBypassed(false)
+        await comparing.setBypassed(true)
+        await comparing.setBypassed(false)
 
         XCTAssertFalse(comparing.isBypassed)
         XCTAssertEqual(device.bands[2]?[0].freq, 63)
@@ -360,7 +360,7 @@ final class CorrectionApplyTests: XCTestCase {
 
         device.deviceSerial = "DEVICE-B"
         let comparing = comparison([one], serial: "DEVICE-A")
-        comparing.setBypassed(true)
+        await comparing.setBypassed(true)
 
         XCTAssertFalse(comparing.isBypassed)
         XCTAssertNotNil(comparing.failure)
@@ -374,7 +374,7 @@ final class CorrectionApplyTests: XCTestCase {
 
         device.corruptGainFor = 0
         let comparing = comparison([one])
-        comparing.setBypassed(true)
+        await comparing.setBypassed(true)
 
         // Reported rather than silently accepted: an unmatched comparison is
         // worse than none, because it reads as a verdict on the correction.

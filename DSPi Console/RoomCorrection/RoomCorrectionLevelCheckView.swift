@@ -26,8 +26,6 @@ struct RoomCorrectionLevelCheckView: View {
                 levelsCard
             }
         } bar: {
-            Button("Back") { model.step = .setup }
-                .disabled(run.isRunning)
             Spacer()
             Button("Continue to Measurements") { model.step = .measurements }
                 .rcProminent(isDone)
@@ -117,11 +115,11 @@ struct RoomCorrectionLevelCheckView: View {
                     }
                 }
             }
-            if speakers.isEmpty { RCNote("No channels are selected. Choose some in Setup.") }
+            if speakers.isEmpty { RCNote("No channels are selected.") }
 
             if !run.isRunning {
-                ForEach([run.errorMessage].compactMap { $0 }
-                            + model.levelProblems(), id: \.self) { RCNotice(.warning, $0) }
+                RCRunError(model: model)
+                ForEach(model.levelProblems(), id: \.self) { RCNotice(.warning, $0) }
             }
         }
     }

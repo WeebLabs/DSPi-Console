@@ -190,18 +190,6 @@ final class CorrectionDesign: ObservableObject {
         invalidate()
     }
 
-    func updateAnchor(_ anchor: Anchor, gainDb: Double) {
-        guard let index = anchors.firstIndex(where: { $0.id == anchor.id }) else { return }
-        anchors[index].gainDb = gainDb
-        invalidate()
-    }
-
-    func clearAnchors() {
-        guard !anchors.isEmpty else { return }
-        anchors.removeAll()
-        invalidate()
-    }
-
     // MARK: - Fitting
 
     private func invalidate() {

@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import SwiftUI
 import XCTest
 @testable import DSPi_Console
@@ -25,7 +26,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
         // the shared device receives connect callbacks and issues a full
         // parameter fetch - hundreds of control transfers on the same serial
         // queue the live-device tests use.
-        (DSPViewModel(usb: USBDevice(autoConnect: false, monitor: false)),
+        (DSPViewModel(transport: USBDevice(startMonitoring: false)),
          AudioDeviceCatalog(startListening: false))
     }()
 
@@ -133,6 +134,18 @@ final class RoomCorrectionRenderTests: XCTestCase {
                                size: NSSize(width: 1180, height: 820),
                                name: "setup-populated")
         try assertHasContent(image, "Populated setup")
+
+        // What the microphone card says about permission, at both sizes.
+        for (name, state) in [("ask", MicrophoneAccess.State.notDetermined),
+                              ("denied", .denied), ("allowed", .granted)] {
+            model.micPermission = state
+            for (width, height) in [(900.0, 620.0), (1180.0, 820.0)] {
+                let image = try render(RoomCorrectionView(model: model),
+                                       size: NSSize(width: width, height: height),
+                                       name: "setup-mic-\(name)-\(Int(width))")
+                try assertHasContent(image, "Setup (\(name))")
+            }
+        }
     }
 
     func testSetupRendersInBothAppearances() throws {
@@ -168,13 +181,13 @@ final class RoomCorrectionRenderTests: XCTestCase {
         // writing that into the shared one would make every other render in
         // this class depend on test order.
         for bypassing in [false, true] {
-            let vm = DSPViewModel(usb: USBDevice(autoConnect: false, monitor: false))
+            let vm = DSPViewModel(transport: USBDevice(startMonitoring: false))
             // Five outputs rather than nine, so the prompt lands inside the
             // visible area of a realistic window instead of below the fold,
             // where nothing about it would actually be drawn.
             vm.platformName = "RP2040"
-            vm.outputEnabled = Array(repeating: true, count: 9)
-            vm.matrixRouting = Array(repeating: Array(repeating: false, count: 9),
+            vm.outputEnabled = Array(repeating: true, count: 8)
+            vm.matrixRouting = Array(repeating: Array(repeating: false, count: 8),
                                      count: MAX_MATRIX_INPUTS)
             for input in 0..<2 { vm.matrixRouting[input][input] = true }
 
@@ -463,7 +476,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
         }
     }
 
-    func testApplyStepRendersTheChecklistAndOutcomes() throws {
+    func testApplyStepRendersTheChecklistAndOutcomes() async throws {
         let run = MeasurementRun(session: MeasurementSession(capture: SilentCapture(),
                                                              playback: SilentPlayback(),
                                                              preparation: NoPreparation()))
@@ -501,6 +514,21 @@ final class RoomCorrectionRenderTests: XCTestCase {
                                name: "apply")
         try assertHasContent(image, "Apply")
 
+        // The same, for a pair that shares its EQ and will have to stop.
+        var link = ChannelLink()
+        link.channels = csTargetMask(model.applyRun.plans(model).map(\.destinationChannel))
+        link.settings = .eq
+        link.eqBands = ChannelLink.allBands
+        let links = model.vm.channelLinks
+        model.vm.channelLinks = ChannelLinkTable([link])
+        for (width, height) in [(900.0, 620.0), (1180.0, 820.0)] {
+            let image = try render(RoomCorrectionView(model: model),
+                                   size: NSSize(width: width, height: height),
+                                   name: "apply-linked-\(Int(width))")
+            try assertHasContent(image, "Apply (linked)")
+        }
+        model.vm.channelLinks = links
+
         // What follows a successful write, which no test can reach by pressing
         // buttons: applied, then verified with one channel a little off.
         let results = [0, 1].map { speaker in
@@ -521,7 +549,7 @@ final class RoomCorrectionRenderTests: XCTestCase {
         model.captureGainBaselineIfNeeded()
         for (name, results) in [("applied", []), ("verified", results)] {
             model.applyRun.selected = [0, 1]
-            model.applyRun.stub(written: model.applyRun.plans(model), results: results,
+            await model.applyRun.stub(written: model.applyRun.plans(model), results: results,
                                 target: LevelMatchingWizardTests.Device(vm))
             for (width, height) in [(900.0, 620.0), (1180.0, 820.0)] {
                 let image = try render(
@@ -545,25 +573,25 @@ final class RoomCorrectionRenderTests: XCTestCase {
         vm.outputGainDB[0] += 1
         try draw("replaced", .replaced)
         vm.outputGainDB[0] -= 1
-        model.applyRun.comparison?.setBypassed(true)
+        await model.applyRun.comparison?.setBypassed(true)
         try draw("bypassed", .bypassed)
-        model.applyRun.comparison?.setBypassed(false)
+        await model.applyRun.comparison?.setBypassed(false)
         run.setPosition(2, enabled: false)
         try draw("stale", .outOfDate)
-        (0..<3).forEach { _ in run.removePosition(at: 0) }
+        await run.startAgain(model: model)
         try draw("discarded", .outOfDate)
     }
 
     func testABassManagedPairRendersFromMeasurementsToApply() throws {
         // Every step that says something about levels or the crossover, with
         // the most to say: a quiet speaker, a subwoofer and a new crossover.
-        let vm = DSPViewModel(usb: USBDevice(autoConnect: false, monitor: false))
-        vm.outputEnabled = Array(repeating: true, count: 9)
-        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 9),
+        let vm = DSPViewModel(transport: USBDevice(startMonitoring: false))
+        vm.outputEnabled = Array(repeating: true, count: 8)
+        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 8),
                                  count: MAX_MATRIX_INPUTS)
         for input in 0..<2 {
             vm.matrixRouting[input][input] = true
-            vm.matrixRouting[input][8] = true
+            vm.matrixRouting[input][7] = true
         }
         let run = MeasurementRun(session: MeasurementSession(capture: SilentCapture(),
                                                              playback: SilentPlayback(),
@@ -571,18 +599,18 @@ final class RoomCorrectionRenderTests: XCTestCase {
         let model = RoomCorrectionModel(vm: vm, catalog: Self.sharedModel.catalog, run: run)
         model.mode = .outputChannels
         model.modeChanged()
-        model.selectedTargets = [0, 1, 8]
-        model.targetRoles[8] = .subwoofer
+        model.selectedTargets = [0, 1, 7]
+        model.targetRoles[7] = .subwoofer
 
         func magnitudes(_ output: Int, _ hz: Double) -> Double {
             let mode = 7 * exp(-pow(log2(hz / 58) * 5, 2))
-            if output == 8 {
+            if output == 7 {
                 return 82 + mode - 12 * log2(1 + pow(hz / 190, 4)) - 8 * log2(1 + pow(22 / hz, 4))
             }
             return (output == 1 ? 70 : 75) + mode - 6 * log2(1 + pow(48 / hz, 4))
         }
         run.session.stubPositions((0..<3).map { index in
-            .init(name: "Position \(index + 1)", measurements: [0, 1, 8].map { output in
+            .init(name: "Position \(index + 1)", measurements: [0, 1, 7].map { output in
                 MeasurementSession.SpeakerMeasurement(
                     speakerIndex: output,
                     magnitudesDb: run.session.grid.frequencies.map { magnitudes(output, $0) },
@@ -591,10 +619,10 @@ final class RoomCorrectionRenderTests: XCTestCase {
         })
         XCTAssertEqual(model.quietChannels.map(\.speakerIndex), [1])
         model.calculate()
-        XCTAssertEqual(model.design.fittedChannels, [0, 1, 8], model.design.errorMessage ?? "")
+        XCTAssertEqual(model.design.fittedChannels, [0, 1, 7], model.design.errorMessage ?? "")
         // It measures 10 dB above the speaker it has to match, so holding the
         // speakers back would mean its filters threw that level away.
-        let levels = model.levels(for: [0, 1, 8])
+        let levels = model.levels(for: [0, 1, 7])
         XCTAssertEqual(levels.quiet.map(\.speakerIndex), [1])
         XCTAssertEqual(levels.setting(for: 1)?.matchDb ?? .infinity, 0, accuracy: 1e-9)
 
@@ -607,6 +635,321 @@ final class RoomCorrectionRenderTests: XCTestCase {
                 try assertHasContent(image, step.title)
             }
         }
+    }
+
+    // MARK: - Every state, at the smallest size
+
+    /// The window as it opens at its smallest, and tall enough at the same
+    /// width to show what is below the fold.
+    private func drawSmallest(_ view: some View, _ name: String) throws {
+        for (height, suffix) in [(620.0, ""), (1500.0, "-all")] {
+            let image = try render(view, size: NSSize(width: 900, height: height),
+                                   name: "state-\(name)\(suffix)")
+            try assertHasContent(image, name)
+        }
+    }
+
+    /// Two speakers and a subwoofer, with a microphone and a DSPi to play to.
+    private func makeRig(levelCheck: LevelCheckController? = nil,
+                         connected: Bool = true) -> RoomCorrectionModel {
+        let vm = DSPViewModel(transport: USBDevice(startMonitoring: false))
+        // It clears the selection on its first turn of the run loop.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        vm.platformName = "RP2350"
+        vm.outputEnabled = Array(repeating: true, count: 8)
+        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 8),
+                                 count: MAX_MATRIX_INPUTS)
+        for input in 0..<2 {
+            vm.matrixRouting[input][input] = true
+            vm.matrixRouting[input][7] = true
+        }
+        vm.selectedDevice = connected
+            ? DSPiDevice(serial: "E6614C311B4A6F2A", locationID: 0x1D10_0000) : nil
+        func device(_ id: AudioObjectID, _ name: String, _ inputs: Int, _ outputs: Int)
+            -> AudioDeviceInfo {
+            AudioDeviceInfo(id: id, uid: name, name: name, inputChannels: inputs,
+                            outputChannels: outputs, nominalSampleRate: 48000,
+                            supportedSampleRates: [48000])
+        }
+        let catalog = AudioDeviceCatalog(
+            devices: [device(901, "Umik-1  Gain: 18dB", 2, 0)]
+                + (connected ? [device(902, "DSPi 8 Channel", 0, 8)] : []))
+        let run = MeasurementRun(session: MeasurementSession(capture: SilentCapture(),
+                                                             playback: SilentPlayback(),
+                                                             preparation: NoPreparation()))
+        let model = RoomCorrectionModel(vm: vm, catalog: catalog,
+                                        levelCheck: levelCheck, run: run)
+        model.micPermission = .granted
+        model.microphoneUID = "Umik-1  Gain: 18dB"
+        model.mode = .outputChannels
+        model.modeChanged()
+        model.selectedTargets = [0, 1, 7]
+        model.targetRoles[7] = .subwoofer
+        return model
+    }
+
+    private func measure(_ model: RoomCorrectionModel, positions: Int = 3, quietDb: Double = 0,
+                         failing: Bool = false) {
+        let session = model.run.session
+        func magnitudes(_ output: Int, _ hz: Double) -> Double {
+            let mode = 7 * exp(-pow(log2(hz / 58) * 5, 2)) - 5 * exp(-pow(log2(hz / 130) * 6, 2))
+            if output == 7 {
+                return 78 + mode - 12 * log2(1 + pow(hz / 190, 4)) - 8 * log2(1 + pow(22 / hz, 4))
+            }
+            return 75 - (output == 1 ? quietDb : 0) + mode - 6 * log2(1 + pow(48 / hz, 4))
+        }
+        session.stubPositions((0..<positions).map { index in
+            .init(name: "Position \(index + 1)", measurements: [0, 1, 7].map { output in
+                let isBad = failing && index == 1 && output == 1
+                return MeasurementSession.SpeakerMeasurement(
+                    speakerIndex: output,
+                    magnitudesDb: isBad ? [] : session.grid.frequencies.map {
+                        magnitudes(output, $0) + Double(index) * 0.5
+                    },
+                    quality: CaptureQuality(),
+                    verdict: isBad ? .fail(["Too close to the noise floor to use."]) : .pass,
+                    latencySeconds: 0.01)
+            }, weight: index == 0 ? 3 : index == 1 ? 2 : 1)
+        })
+    }
+
+    func testSetupAtItsSmallestInEveryState() throws {
+        func draw(_ name: String, _ change: (RoomCorrectionModel) -> Void) throws {
+            let model = makeRig()
+            change(model)
+            try drawSmallest(RoomCorrectionView(model: model)
+                .environment(\.rcOpensSections, true), "setup-\(name)")
+        }
+        try drawSmallest(RoomCorrectionView(model: makeRig(connected: false)), "setup-no-device")
+        try draw("ready") { _ in }
+        try draw("nothing-selected") { $0.selectedTargets = [] }
+        try draw("microphone-ask") { $0.micPermission = .notDetermined }
+        try draw("microphone-off") { $0.micPermission = .denied }
+        try draw("microphone-restricted") { $0.micPermission = .restricted }
+        try draw("several") { $0.microphoneUID = nil; $0.selectedTargets = [] }
+        try draw("inputs") {
+            $0.mode = .inputChannels
+            $0.modeChanged()
+            $0.selectedTargets = [0, 1]
+        }
+        try draw("unavailable") {
+            $0.vm.outputEnabled[5] = false
+            $0.vm.outputEnabled[6] = false
+        }
+        try draw("locked") { measure($0) }
+        try draw("calibrated") {
+            $0.calibration = try? RoomCorrectionCore.Calibration(
+                contents: "\"Sens Factor =-1.6dB, SERNO: 7012345\"\n50 0.0\n1000 1.5\n16000 -2.0\n")
+            $0.calibrationName = "7012345_90deg_calibration_file.txt"
+        }
+        try draw("calibration-failed") {
+            $0.calibrationError = "This file has no calibration points in it."
+        }
+        try draw("crossovers") {
+            var highPass = FilterParams()
+            highPass.type = .lr4_hp
+            highPass.freq = 80
+            var tweeter = highPass
+            tweeter.freq = 2500
+            for (output, band) in [(0, highPass), (1, tweeter)] {
+                let channel = $0.vm.eqChannel(forOutput: output)
+                $0.vm.xoverData[channel] = [band] + Array(repeating: FilterParams(), count: 3)
+            }
+            $0.driverOutputs = [1, 2]
+            $0.selectedTargets = [0, 1, 2, 7]
+        }
+    }
+
+    func testLevelCheckAtItsSmallestInEveryState() throws {
+        typealias Finding = LevelCheckController.Finding
+        let good = Finding(setting: SweepSetting(levelDbfs: -27, seconds: 8), problem: nil)
+        func draw(_ name: String, _ findings: [Int: Finding], checking: Int? = nil,
+                  _ change: (RoomCorrectionModel) -> Void = { _ in }) throws {
+            let check = LevelCheckController(
+                microphoneGain: MicrophoneGain(control: LevelMatchingWizardTests.FixedGain()))
+            let model = makeRig(levelCheck: check)
+            // After the rig, which forgets every level as it sets the mode.
+            check.stub(findings, checking: checking, microphoneUID: model.microphoneUID)
+            model.step = .levelCheck
+            change(model)
+            try drawSmallest(RoomCorrectionView(model: model), "level-\(name)")
+        }
+        try draw("fresh", [:])
+        try draw("nothing-selected", [:]) { $0.selectedTargets = [] }
+        try draw("blocked", [:]) { $0.microphoneUID = nil }
+        try draw("running", [0: good], checking: 1) { $0.run.stub(isRunning: true) }
+        try draw("ready", [0: good, 1: good, 7: good])
+        try draw("problems", [
+            0: Finding(setting: SweepSetting(levelDbfs: -12, seconds: 16),
+                       problem: .noisy(belowHz: 63, volumeDb: 4.2)),
+            1: Finding(setting: SweepSetting(levelDbfs: -12, seconds: 8), problem: .notHeard),
+            7: good]) {
+            _ = $0.levelCheck.chainProblem(before: $0.microphone!, hasMeasurements: false)
+        }
+        try draw("start-again", [0: good, 1: good, 7: good]) {
+            measure($0)
+            $0.run.stub(isRunning: false, error: "The microphone gain has changed. Put it back, "
+                            + "or discard the measurements and start again.", needsFreshStart: true)
+        }
+    }
+
+    func testMeasurementsAtTheirSmallestInEveryState() throws {
+        func draw(_ name: String, _ change: (RoomCorrectionModel) -> Void) throws {
+            let model = makeRig()
+            model.step = .measurements
+            change(model)
+            try drawSmallest(RoomCorrectionView(model: model), "measure-\(name)")
+        }
+        try draw("empty") { _ in }
+        try draw("blocked") { $0.microphoneUID = nil }
+        try draw("running") { measure($0, positions: 1); $0.run.stub(isRunning: true) }
+        try draw("one") { measure($0, positions: 1) }
+        try draw("failed") { measure($0, failing: true) }
+        try draw("quiet") { measure($0, positions: 1, quietDb: 6) }
+        try draw("many") { measure($0, positions: 7) }
+        try draw("start-again") {
+            measure($0)
+            $0.run.stub(isRunning: false, error: "The positions so far were measured with a "
+                            + "different microphone. Choose it again, or discard them and start "
+                            + "again.", needsFreshStart: true)
+        }
+    }
+
+    func testCrossoverAndTargetAtTheirSmallestInEveryState() throws {
+        func draw(_ name: String, _ change: (RoomCorrectionModel) -> Void) throws {
+            let model = makeRig()
+            model.step = .crossover
+            change(model)
+            try drawSmallest(RoomCorrectionView(model: model)
+                .environment(\.rcOpensSections, true), name)
+        }
+        try draw("crossover-unmeasured") { _ in }
+        try draw("crossover-suggested") { measure($0) }
+        try draw("crossover-moved") { measure($0); $0.setCrossover(.set(hz: 45)) }
+        try draw("crossover-kept") { measure($0); $0.setCrossover(.keep) }
+
+        try draw("target-unmeasured") { $0.step = .target }
+        try draw("target-measured") { measure($0); $0.step = .target }
+        try draw("target-stale") {
+            measure($0)
+            $0.calculate()
+            $0.design.target.bassGainDb = 5
+            $0.step = .target
+        }
+
+        // With a point selected, which only a click on the graph can do.
+        let model = makeRig()
+        measure(model)
+        model.design.target.trebleGainDb = -3.5
+        model.design.addAnchor(atHz: 1200, curveValueDb: 4)
+        try drawSmallest(RoomCorrectionTargetView(model: model,
+                                                  selectedAnchor: model.design.anchors.first?.id)
+            .frame(width: 679).frame(width: 900, alignment: .trailing), "target-point")
+    }
+
+    func testResultsAtTheirSmallestInEveryState() throws {
+        // Calculating is the slow part, so states share one where they can.
+        func rig(quietDb: Double = 0) -> RoomCorrectionModel {
+            let model = makeRig()
+            model.step = .results
+            measure(model, quietDb: quietDb)
+            model.calculate()
+            XCTAssertEqual(model.design.fittedChannels, [0, 1, 7])
+            return model
+        }
+        func draw(_ name: String, _ model: RoomCorrectionModel,
+                  _ change: (RoomCorrectionModel) -> Void = { _ in }) throws {
+            change(model)
+            try drawSmallest(RoomCorrectionView(model: model)
+                .environment(\.rcOpensSections, true), "results-\(name)")
+        }
+        try draw("none", makeRig()) { $0.step = .results }
+        try draw("quiet", rig(quietDb: 6)) { $0.subwooferLevelDb = 2 }
+        let model = rig()
+        try draw("calculated", model)
+        try draw("unmatched", model) { $0.matchChannelLevels = false }
+        model.matchChannelLevels = true
+        try draw("stale", model) { $0.design.target.bassGainDb = 5 }
+        try draw("unused", model) { model in
+            (0..<3).forEach { model.run.setPosition($0, enabled: false) }
+        }
+    }
+
+    func testApplyAtItsSmallestInEveryState() async throws {
+        typealias Change = (RoomCorrectionModel) async -> Void
+        // Calculating is the slow part, so the states share one correction.
+        func calculated() -> RoomCorrectionModel {
+            let model = makeRig()
+            model.step = .apply
+            measure(model)
+            model.calculate()
+            model.captureGainBaselineIfNeeded()
+            return model
+        }
+        func draw(_ name: String, _ model: RoomCorrectionModel, _ change: Change) async throws {
+            await change(model)
+            try drawSmallest(RoomCorrectionView(model: model), "apply-\(name)")
+        }
+
+        let fresh = calculated()
+        try await draw("ready", fresh) { _ in }
+        try await draw("part", fresh) { $0.applyRun.selected = [0, 1] }
+        fresh.applyRun.selected = [0, 1, 7]
+        try await draw("writing", fresh) {
+            $0.applyRun.stub(state: .applying(channel: 1, of: 3))
+        }
+        try await draw("refused", fresh) {
+            $0.applyRun.stub(state: .refused(reason: "The routing changed since this was calculated."))
+        }
+        try await draw("rolled-back", fresh) {
+            $0.applyRun.stub(state: .rolledBack(reason: "Output 2 did not read back correctly."))
+        }
+        fresh.applyRun.stub(state: .idle)
+        try await draw("no-device", fresh) { $0.vm.selectedDevice = nil }
+
+        let applied = calculated()
+        let written = applied.applyRun.plans(applied)
+        let microphone = applied.microphoneUID
+        let device = LevelMatchingWizardTests.Device(applied.vm)
+        /// Every state starts from the correction as it was just written.
+        func drawApplied(_ name: String, verified: Bool = false,
+                         _ change: Change = { _ in }) async throws {
+            applied.microphoneUID = microphone
+            applied.applyRun.selected = [0, 1, 7]
+            let results = (verified ? [0, 1, 7] : []).map { speaker -> VerificationResult in
+                let predicted = zip(applied.design.curve(.powerAverage, channel: speaker),
+                                    applied.design.curve(.correction, channel: speaker)).map(+)
+                return VerificationResult(
+                    speakerIndex: speaker,
+                    measuredDb: predicted.enumerated().map { $1 + sin(Double($0) / 30) },
+                    predictedDb: predicted,
+                    targetDb: applied.design.curve(.target, channel: speaker),
+                    worstDeviationDb: 2.1, rmsDeviationDb: 0.9,
+                    levelErrorDb: speaker == 1 ? 0.8 : 0)
+            }
+            await applied.applyRun.stub(written: written, results: results, target: device)
+            applied.applyRun.stub(state: .applied)
+            XCTAssertEqual(applied.applyRun.standing(applied), .current, name)
+            try await draw(name, applied, change)
+        }
+        try await drawApplied("saved")
+        try await drawApplied("no-microphone") { $0.microphoneUID = nil }
+        try await drawApplied("bypassed") { await $0.applyRun.comparison?.setBypassed(true) }
+        try await drawApplied("changed") { $0.applyRun.selected = [0, 1] }
+        try await drawApplied("replaced") { $0.vm.outputGainDB[0] += 1 }
+        try await drawApplied("verifying") {
+            $0.applyRun.stub(state: .applied, verifying: .sweeping(speaker: 1, done: 1, of: 3))
+        }
+        try await drawApplied("verify-failed") {
+            $0.applyRun.stub(state: .applied, verifying: .failed("The microphone was unplugged."))
+        }
+        try await drawApplied("verified", verified: true)
+        try await drawApplied("unsaved") {
+            $0.vm.saving.apply(DeviceSaveState(flags: .soundChanged))
+        }
+        // Last, since only calculating again would undo them.
+        try await drawApplied("stale") { $0.design.target.bassGainDb = 5 }
+        try await draw("discarded", applied) { await $0.run.startAgain(model: $0) }
     }
 
     func testWindowMinimumSizeStillRenders() throws {

@@ -21,6 +21,10 @@ final class CorrectionComparison: ObservableObject {
 
     /// What the device is currently carrying.
     @Published private(set) var isBypassed = false
+    /// What was last asked for, which the device reaches a moment later.
+    @Published private(set) var isBypassWanted = false
+    /// Between the two, when the device holds some of each.
+    private(set) var isSwitching = false
     /// Set when a write did not read back. The device is left wherever the
     /// failed write put it, and the caller is expected to say so.
     @Published private(set) var failure: String?
@@ -40,11 +44,22 @@ final class CorrectionComparison: ObservableObject {
 
     var canCompare: Bool { !plans.isEmpty }
 
-    func setBypassed(_ bypassed: Bool) {
-        guard bypassed != isBypassed, canCompare else { return }
+    func setBypassed(_ bypassed: Bool) async {
+        guard canCompare else { return }
+        isBypassWanted = bypassed
+        // The switch in progress goes on to whatever was asked for last.
+        guard !isSwitching else { return }
+        isSwitching = true
+        while isBypassWanted != isBypassed, await switchOver(isBypassWanted) {}
+        isSwitching = false
+        isBypassWanted = isBypassed
+    }
+
+    /// Whether the device ended up all on one side.
+    private func switchOver(_ bypassed: Bool) async -> Bool {
         if let expectedSerial, target.deviceSerial != expectedSerial {
             failure = "This is not the device the correction was applied to."
-            return
+            return false
         }
         failure = nil
 
@@ -55,27 +70,28 @@ final class CorrectionComparison: ObservableObject {
             let gain = bypassed ? plan.bypassedGainDb : plan.compensatedGainDb
             let previous = bypassed ? plan.compensatedGainDb : plan.bypassedGainDb
 
-            target.writeBank(bands,
-                             to: plan.destinationChannel,
-                             destination: plan.destination,
-                             gainDb: gain,
-                             from: previous)
+            await target.writeBank(bands,
+                                   to: plan.destinationChannel,
+                                   destination: plan.destination,
+                                   gainDb: gain,
+                                   from: previous)
 
-            guard let readBack = target.readGain(plan.destination) else {
+            guard let readBack = await target.readGain(plan.destination) else {
                 failure = "The device did not confirm the level change, so the two "
                         + "sides may not be level matched."
                 isBypassed = bypassed
-                return
+                return false
             }
             if abs(readBack - gain) > 0.01 {
                 failure = String(format: "The level read back as %.2f dB after writing "
                                  + "%.2f dB, so the two sides are not level matched.",
                                  readBack, gain)
                 isBypassed = bypassed
-                return
+                return false
             }
         }
 
         isBypassed = bypassed
+        return true
     }
 }

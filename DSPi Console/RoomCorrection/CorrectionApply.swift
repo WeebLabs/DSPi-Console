@@ -125,33 +125,44 @@ protocol CorrectionApplyTarget: AnyObject {
     /// `routing[input][output]`, checked for the same reason.
     var routingSnapshot: [[Bool]] { get }
 
+    /// Channel links, which would carry one channel's correction on to another.
+    var links: ChannelLinkTable { get }
+    func setLinks(_ links: ChannelLinkTable) async
+
     func writeBand(channel: Int, band: Int, params: FilterParams)
     /// Reads the band back from the device, not from a cache.
-    func readBand(channel: Int, band: Int) -> FilterParams?
+    func readBand(channel: Int, band: Int) async -> FilterParams?
 
-    func writeOutputGain(output: Int, db: Float)
-    func readOutputGain(output: Int) -> Float?
-    func writeInputPreamp(channel: Int, db: Float)
-    func readInputPreamp(channel: Int) -> Float?
+    func writeOutputGain(output: Int, db: Float) async
+    func readOutputGain(output: Int) async -> Float?
+    func writeInputPreamp(channel: Int, db: Float) async
+    func readInputPreamp(channel: Int) async -> Float?
 
     /// `localBand` counts within the output's four crossover bands.
     func writeCrossoverBand(channel: Int, localBand: Int, params: FilterParams)
-    func readCrossoverBand(channel: Int, localBand: Int) -> FilterParams?
+    func readCrossoverBand(channel: Int, localBand: Int) async -> FilterParams?
+
+    /// Returns once everything written so far has reached the device.
+    func finishWrites() async
 }
 
 @MainActor
 extension CorrectionApplyTarget {
-    func readGain(_ destination: ChannelApplyPlan.Destination) -> Float? {
+    var links: ChannelLinkTable { ChannelLinkTable() }
+    func setLinks(_ links: ChannelLinkTable) async {}
+    func finishWrites() async {}
+
+    func readGain(_ destination: ChannelApplyPlan.Destination) async -> Float? {
         switch destination {
-        case .outputGain(let output): return readOutputGain(output: output)
-        case .inputPreamp(let channel): return readInputPreamp(channel: channel)
+        case .outputGain(let output): return await readOutputGain(output: output)
+        case .inputPreamp(let channel): return await readInputPreamp(channel: channel)
         }
     }
 
-    func writeGain(_ destination: ChannelApplyPlan.Destination, db: Float) {
+    func writeGain(_ destination: ChannelApplyPlan.Destination, db: Float) async {
         switch destination {
-        case .outputGain(let output): writeOutputGain(output: output, db: db)
-        case .inputPreamp(let channel): writeInputPreamp(channel: channel, db: db)
+        case .outputGain(let output): await writeOutputGain(output: output, db: db)
+        case .inputPreamp(let channel): await writeInputPreamp(channel: channel, db: db)
         }
     }
 
@@ -169,13 +180,14 @@ extension CorrectionApplyTarget {
                    to channel: Int,
                    destination: ChannelApplyPlan.Destination,
                    gainDb: Float,
-                   from previousGainDb: Float) {
+                   from previousGainDb: Float) async {
         let attenuating = gainDb < previousGainDb
-        if attenuating { writeGain(destination, db: gainDb) }
+        if attenuating { await writeGain(destination, db: gainDb) }
         for (band, params) in bands.enumerated() {
             writeBand(channel: channel, band: band, params: params)
         }
-        if !attenuating { writeGain(destination, db: gainDb) }
+        await finishWrites()
+        if !attenuating { await writeGain(destination, db: gainDb) }
     }
 }
 
@@ -247,23 +259,35 @@ final class CorrectionApplier: ObservableObject {
 
         // Step 1: snapshot every destination, read from the device rather than
         // from any cache, so a rollback restores what is really there.
-        guard let snapshot = captureSnapshot(of: plans) else {
+        await target.finishWrites()
+        guard let snapshot = await captureSnapshot(of: plans) else {
             state = .refused(reason: "The device did not return its current settings, "
                              + "so there would be no way back if the write failed.")
             return
         }
 
+        let links = target.links
+        let separated = links.separated(for: plans)
+        await target.setLinks(separated)
+
+        var failure: String?
         for plan in plans {
             state = .applying(channel: plan.speakerIndex, of: plans.count)
-
-            write(plan)
-            if let failure = verify(plan) {
-                // Step 5: restore every affected channel, not just this one.
-                restore(snapshot)
-                state = .rolledBack(reason: failure)
-                appliedPlans = []
-                return
-            }
+            await write(plan)
+            failure = await verify(plan)
+            if failure != nil { break }
+        }
+        // A link that did not let go shows only in the channels written first.
+        if failure == nil, links != separated {
+            for plan in plans where failure == nil { failure = await verify(plan) }
+        }
+        if let failure {
+            // Step 5: restore every affected channel, not just the one that failed.
+            await restore(snapshot)
+            await target.setLinks(links)
+            state = .rolledBack(reason: failure)
+            appliedPlans = []
+            return
         }
 
         appliedPlans = plans
@@ -290,22 +314,24 @@ final class CorrectionApplier: ObservableObject {
         let crossover: ChannelApplyPlan.Crossover?
     }
 
-    private func captureSnapshot(of plans: [ChannelApplyPlan]) -> [Snapshot]? {
+    private func captureSnapshot(of plans: [ChannelApplyPlan]) async -> [Snapshot]? {
         var captured: [Snapshot] = []
         for plan in plans {
             var bands: [FilterParams] = []
             for band in plan.bands.indices {
-                guard let value = target.readBand(channel: plan.destinationChannel,
-                                                  band: band) else { return nil }
+                guard let value = await target.readBand(channel: plan.destinationChannel,
+                                                        band: band) else { return nil }
                 bands.append(value)
             }
-            guard let gain = readGain(plan.destination) else { return nil }
+            guard let gain = await target.readGain(plan.destination) else { return nil }
             var crossover: ChannelApplyPlan.Crossover?
             if let planned = plan.crossover {
-                let live = planned.bands.indices.compactMap {
-                    target.readCrossoverBand(channel: planned.channel, localBand: $0)
+                var live: [FilterParams] = []
+                for band in planned.bands.indices {
+                    guard let value = await target.readCrossoverBand(
+                        channel: planned.channel, localBand: band) else { return nil }
+                    live.append(value)
                 }
-                guard live.count == planned.bands.count else { return nil }
                 crossover = .init(channel: planned.channel, bands: live)
             }
             captured.append(Snapshot(plan: plan, bands: bands, gainDb: gain,
@@ -322,21 +348,21 @@ final class CorrectionApplier: ObservableObject {
         }
     }
 
-    private func write(_ plan: ChannelApplyPlan) {
+    private func write(_ plan: ChannelApplyPlan) async {
         // Ahead of the filters, which were designed for what it lets through.
         writeCrossover(plan.crossover)
-        target.writeBank(plan.bands,
-                         to: plan.destinationChannel,
-                         destination: plan.destination,
-                         gainDb: plan.compensatedGainDb,
-                         from: plan.originalGainDb)
+        await target.writeBank(plan.bands,
+                               to: plan.destinationChannel,
+                               destination: plan.destination,
+                               gainDb: plan.compensatedGainDb,
+                               from: plan.originalGainDb)
     }
 
     /// Step 4. Returns nil when everything read back correctly.
-    private func verify(_ plan: ChannelApplyPlan) -> String? {
+    private func verify(_ plan: ChannelApplyPlan) async -> String? {
         for (band, expected) in plan.bands.enumerated() {
-            guard let actual = target.readBand(channel: plan.destinationChannel,
-                                               band: band) else {
+            guard let actual = await target.readBand(channel: plan.destinationChannel,
+                                                     band: band) else {
                 return "Band \(band + 1) could not be read back from the device."
             }
             if !Self.matches(actual, expected) {
@@ -344,7 +370,7 @@ final class CorrectionApplier: ObservableObject {
                      + "\(describe(expected))."
             }
         }
-        guard let gain = readGain(plan.destination) else {
+        guard let gain = await target.readGain(plan.destination) else {
             return "The level compensation could not be read back from the device."
         }
         if abs(gain - plan.compensatedGainDb) > Self.tolerance {
@@ -353,8 +379,8 @@ final class CorrectionApplier: ObservableObject {
         }
         guard let crossover = plan.crossover else { return nil }
         for (band, expected) in crossover.bands.enumerated() {
-            guard let actual = target.readCrossoverBand(channel: crossover.channel,
-                                                        localBand: band) else {
+            guard let actual = await target.readCrossoverBand(channel: crossover.channel,
+                                                              localBand: band) else {
                 return "The crossover could not be read back from the device."
             }
             // Type, corner and bypass are all a crossover band has. The device
@@ -370,19 +396,16 @@ final class CorrectionApplier: ObservableObject {
         return nil
     }
 
-    private func restore(_ snapshot: [Snapshot]) {
+    private func restore(_ snapshot: [Snapshot]) async {
         for entry in snapshot {
-            target.writeBank(entry.bands,
-                             to: entry.plan.destinationChannel,
-                             destination: entry.plan.destination,
-                             gainDb: entry.gainDb,
-                             from: entry.plan.compensatedGainDb)
+            await target.writeBank(entry.bands,
+                                   to: entry.plan.destinationChannel,
+                                   destination: entry.plan.destination,
+                                   gainDb: entry.gainDb,
+                                   from: entry.plan.compensatedGainDb)
             writeCrossover(entry.crossover)
         }
-    }
-
-    private func readGain(_ destination: ChannelApplyPlan.Destination) -> Float? {
-        target.readGain(destination)
+        await target.finishWrites()
     }
 
     // MARK: - Comparison
@@ -467,50 +490,5 @@ extension ChannelApplyPlan {
         var plan = self
         plan.residualDb += offsetDb
         return plan
-    }
-}
-
-// MARK: - The live device
-
-@MainActor
-extension DSPViewModel: CorrectionApplyTarget {
-    var deviceSerial: String? { selectedDevice?.serial }
-    var routingSnapshot: [[Bool]] { matrixRouting }
-
-    func writeBand(channel: Int, band: Int, params: FilterParams) {
-        setFilter(ch: channel, band: band, p: params)
-    }
-
-    func readBand(channel: Int, band: Int) -> FilterParams? {
-        // Straight from the device, synchronously. The cache-populating
-        // `fetchFilter` publishes from a main-queue hop, so reading the cache
-        // here would return the value from before the fetch - which is to say,
-        // whatever this app had just written into it.
-        deviceFilter(ch: channel, band: band)
-    }
-
-    func writeOutputGain(output: Int, db: Float) {
-        setOutputGain(output: output, db: db)
-    }
-
-    func readOutputGain(output: Int) -> Float? {
-        deviceOutputGainDB(output: output)
-    }
-
-    func writeInputPreamp(channel: Int, db: Float) {
-        // Each channel has its own match, which the L/R link would overwrite.
-        setPreampChannel(channel: channel, db: db, mirrored: false)
-    }
-
-    func readInputPreamp(channel: Int) -> Float? {
-        devicePreampDB(channel: channel)
-    }
-
-    func writeCrossoverBand(channel: Int, localBand: Int, params: FilterParams) {
-        setCrossoverBand(ch: channel, localBand: localBand, p: params)
-    }
-
-    func readCrossoverBand(channel: Int, localBand: Int) -> FilterParams? {
-        deviceFilter(ch: channel, band: DSPViewModel.crossoverWireBand(localBand))
     }
 }

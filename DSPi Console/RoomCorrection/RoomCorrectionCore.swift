@@ -361,7 +361,7 @@ extension RoomCorrectionCore {
         var displayName: String {
             switch self {
             case .variable: return "Variable"
-            case .fixed(let denominator): return "1/\(denominator) octave"
+            case .fixed(let denominator): return "1/\(denominator) oct"
             }
         }
 

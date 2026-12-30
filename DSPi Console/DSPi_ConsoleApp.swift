@@ -11109,7 +11109,7 @@ struct DSPi_ConsoleApp: App {
                 Button("Room Correction...") {
                     roomCorrectionWindowController.show(vm: AppState.shared.viewModel)
                 }
-                .keyboardShortcut("R", modifiers: [.command, .shift])
+                .keyboardShortcut("C", modifiers: [.command, .shift])
 
                 Button("Signal Generator...") {
                     testSignalsWindowController.show(vm: AppState.shared.viewModel)

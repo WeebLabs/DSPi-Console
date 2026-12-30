@@ -63,11 +63,11 @@ final class MeasurementRunTests: XCTestCase {
 
     /// A model whose playback device resolves without CoreAudio.
     private func makeModel(run: MeasurementRun) -> RoomCorrectionModel {
-        let vm = DSPViewModel(usb: USBDevice(autoConnect: false, monitor: false))
-        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 9),
+        let vm = DSPViewModel(transport: USBDevice(startMonitoring: false))
+        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 8),
                                  count: MAX_MATRIX_INPUTS)
         for input in 0..<2 { vm.matrixRouting[input][input] = true }
-        vm.outputEnabled = Array(repeating: true, count: 9)
+        vm.outputEnabled = Array(repeating: true, count: 8)
 
         let model = RoomCorrectionModel(vm: vm, catalog: Self.sharedCatalog, run: run)
         model.mode = .inputChannels

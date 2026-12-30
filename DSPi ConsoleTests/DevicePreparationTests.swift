@@ -35,39 +35,38 @@ final class DevicePreparationTests: XCTestCase {
     ///
     /// `USBDevice` auto-connects on discovery: with no device selected it opens
     /// the first DSPi it finds. That is right for the app and wrong for a test.
-    /// Without `autoConnect: false` these tests opened the developer's real
+    /// Without `startMonitoring: false` these tests opened the developer's real
     /// device, and every `setMatrixRoute` and `setBandBypass` below went to it -
     /// including a "restore" that wrote this class's *fabricated* matrix rather
     /// than anything the user had configured.
-    private static let sharedUSB = USBDevice(autoConnect: false, monitor: false)
+    private static let sharedUSB = USBDevice(startMonitoring: false)
 
     /// Builds a view model with a known starting configuration.
     @MainActor
     private func makeViewModel() -> DSPViewModel {
-        let model = DSPViewModel(usb: Self.sharedUSB)
+        let model = DSPViewModel(transport: Self.sharedUSB)
         model.loudnessEnabled = true
         model.levellerEnabled = true
         model.crossfeedEnabled = true
         model.psybassEnabled = false
-        model.upmixEnabled = false
         model.bypass = false
 
         // A bass-managed stereo pair: L and R each to their own output and to
         // the subwoofer, with a deliberate trim and invert to check they come
         // back.
-        model.matrixRouting = Array(repeating: Array(repeating: false, count: 9),
+        model.matrixRouting = Array(repeating: Array(repeating: false, count: 8),
                                     count: MAX_MATRIX_INPUTS)
-        model.matrixGain = Array(repeating: Array(repeating: Float(0), count: 9),
+        model.matrixGain = Array(repeating: Array(repeating: Float(0), count: 8),
                                  count: MAX_MATRIX_INPUTS)
-        model.matrixInvert = Array(repeating: Array(repeating: false, count: 9),
+        model.matrixInvert = Array(repeating: Array(repeating: false, count: 8),
                                    count: MAX_MATRIX_INPUTS)
         for input in 0..<2 {
             model.matrixRouting[input][input] = true
-            model.matrixRouting[input][8] = true
-            model.matrixGain[input][8] = -6
+            model.matrixRouting[input][7] = true
+            model.matrixGain[input][7] = -6
         }
         model.matrixInvert[1][1] = true
-        model.outputEnabled = Array(repeating: true, count: 9)
+        model.outputEnabled = Array(repeating: true, count: 8)
 
         // Real filters on an input and an output, so bypass and restore have
         // something to act on.
@@ -95,7 +94,9 @@ final class DevicePreparationTests: XCTestCase {
             case bandBypass(channel: Int, band: Int, bypass: Bool)
             case crossoverBypass(channel: Int, localBand: Int, bypass: Bool)
             case loudness(Bool), leveller(Bool), psybass(Bool)
-            case crossfeed(Bool), upmixer(Bool), masterEQBypass(Bool)
+            case crossfeed(Bool), upmixer(Bool, profile: Int), masterEQBypass(Bool)
+            case tone(Bool), subharmonics(Bool), tube(Bool), spatial(Bool)
+            case links(ChannelLinkTable)
 
             var description: String {
                 switch self {
@@ -107,7 +108,12 @@ final class DevicePreparationTests: XCTestCase {
                 case .leveller(let x): return "leveller=\(x)"
                 case .psybass(let x): return "psybass=\(x)"
                 case .crossfeed(let x): return "crossfeed=\(x)"
-                case .upmixer(let x): return "upmixer=\(x)"
+                case .upmixer(let x, let p): return "upmixer \(p)=\(x)"
+                case .tone(let x): return "tone=\(x)"
+                case .subharmonics(let x): return "subharmonics=\(x)"
+                case .tube(let x): return "tube=\(x)"
+                case .spatial(let x): return "spatial=\(x)"
+                case .links(let x): return "links \(x.active)"
                 case .masterEQBypass(let x): return "masterEQBypass=\(x)"
                 }
             }
@@ -140,7 +146,20 @@ final class DevicePreparationTests: XCTestCase {
         func setLevellerEnabled(_ e: Bool) { log.append(.leveller(e)); forward.setLeveller(e) }
         func setPsybassEnabled(_ e: Bool) { log.append(.psybass(e)); forward.setPsybass(e) }
         func setCrossfeedEnabled(_ e: Bool) { log.append(.crossfeed(e)); forward.setCrossfeed(e) }
-        func setUpmixerEnabled(_ e: Bool) { log.append(.upmixer(e)); forward.setUpmixEnabled(e) }
+        func setUpmixerEnabled(_ e: Bool, profile: Int) {
+            log.append(.upmixer(e, profile: profile))
+            forward.setUpmixEnabled(e, profile: profile)
+        }
+        func setToneEnabled(_ e: Bool) { log.append(.tone(e)); forward.setTone(e) }
+        func setSubharmonicsEnabled(_ e: Bool) { log.append(.subharmonics(e)); forward.setSubharm(e) }
+        func setTubeEnabled(_ e: Bool) { log.append(.tube(e)); forward.setTube(e) }
+        func setSpatialEnabled(_ e: Bool) { log.append(.spatial(e)); forward.setSpatialEnabled(e) }
+        func setLinks(_ links: ChannelLinkTable) async {
+            guard links != forward.channelLinks else { return }
+            log.append(.links(links))
+            await forward.setLinks(links)
+        }
+        func finishWrites() async { await forward.finishWrites() }
         func setMasterEQBypassed(_ b: Bool) { log.append(.masterEQBypass(b)); forward.setBypass(b) }
     }
 
@@ -215,8 +234,8 @@ final class DevicePreparationTests: XCTestCase {
         XCTAssertTrue(snapshot.levellerEnabled)
         XCTAssertTrue(snapshot.crossfeedEnabled)
         XCTAssertTrue(snapshot.matrixRouting[0][0])
-        XCTAssertTrue(snapshot.matrixRouting[0][8])
-        XCTAssertEqual(snapshot.matrixGain[0][8], -6)
+        XCTAssertTrue(snapshot.matrixRouting[0][7])
+        XCTAssertEqual(snapshot.matrixGain[0][7], -6)
         XCTAssertTrue(snapshot.matrixInvert[1][1])
         XCTAssertEqual(snapshot.peqBanks[0]?[0].freq, 63)
         XCTAssertNotNil(snapshot.crossoverBanks[vm.eqChannel(forOutput: 0)])
@@ -240,7 +259,7 @@ final class DevicePreparationTests: XCTestCase {
         // Only the target is fed from the driven input: the subwoofer leg is
         // disconnected, or the measurement would include it.
         XCTAssertTrue(vm.matrixRouting[0][0])
-        XCTAssertFalse(vm.matrixRouting[0][8], "the sub leg must be disconnected")
+        XCTAssertFalse(vm.matrixRouting[0][7], "the sub leg must be disconnected")
         XCTAssertEqual(vm.matrixGain[0][0], 0, "the forced path is unity")
         XCTAssertFalse(vm.matrixInvert[0][0])
 
@@ -251,8 +270,8 @@ final class DevicePreparationTests: XCTestCase {
         await preparation.releasePath()
 
         XCTAssertTrue(vm.matrixRouting[0][0])
-        XCTAssertTrue(vm.matrixRouting[0][8], "the sub leg must come back")
-        XCTAssertEqual(vm.matrixGain[0][8], -6, "the user's trim must come back")
+        XCTAssertTrue(vm.matrixRouting[0][7], "the sub leg must come back")
+        XCTAssertEqual(vm.matrixGain[0][7], -6, "the user's trim must come back")
         XCTAssertFalse(vm.channelData[0]?[0].bypass ?? true)
         XCTAssertFalse(vm.channelData[vm.eqChannel(forOutput: 0)]?[0].bypass ?? true)
     }
@@ -321,14 +340,14 @@ final class DevicePreparationTests: XCTestCase {
         path.keepsCorrectionOn = true
         try await preparation.configure(path: path)
 
-        XCTAssertFalse(vm.matrixRouting[0][8])
+        XCTAssertFalse(vm.matrixRouting[0][7])
         XCTAssertTrue(vm.channelData[0]?[0].bypass ?? false, "the input's EQ comes off")
         XCTAssertFalse(vm.channelData[vm.eqChannel(forOutput: 0)]?[0].bypass ?? true,
                        "the correction stays on")
 
         await preparation.releasePath()
-        XCTAssertTrue(vm.matrixRouting[0][8])
-        XCTAssertEqual(vm.matrixGain[0][8], -6)
+        XCTAssertTrue(vm.matrixRouting[0][7])
+        XCTAssertEqual(vm.matrixGain[0][7], -6)
         XCTAssertFalse(vm.channelData[0]?[0].bypass ?? true)
     }
 
@@ -364,7 +383,7 @@ final class DevicePreparationTests: XCTestCase {
         vm.setLoudness(false)
         vm.setLeveller(false)
         vm.setCrossfeed(false)
-        vm.setMatrixRoute(input: 0, output: 8, enabled: false, gain: 0, invert: false)
+        vm.setMatrixRoute(input: 0, output: 7, enabled: false, gain: 0, invert: false)
         vm.setBandBypass(ch: 0, band: 0, bypass: true)
 
         await preparation.restore(from: before)
@@ -372,8 +391,8 @@ final class DevicePreparationTests: XCTestCase {
         XCTAssertTrue(vm.loudnessEnabled)
         XCTAssertTrue(vm.levellerEnabled)
         XCTAssertTrue(vm.crossfeedEnabled)
-        XCTAssertTrue(vm.matrixRouting[0][8])
-        XCTAssertEqual(vm.matrixGain[0][8], -6)
+        XCTAssertTrue(vm.matrixRouting[0][7])
+        XCTAssertEqual(vm.matrixGain[0][7], -6)
         XCTAssertTrue(vm.matrixInvert[1][1])
         XCTAssertFalse(vm.channelData[0]?[0].bypass ?? true)
     }
@@ -417,7 +436,7 @@ final class DevicePreparationTests: XCTestCase {
         // The driven input's other leg is disconnected, then the target is
         // connected at unity. Nothing else should be touched.
         XCTAssertTrue(routes.contains(
-            .route(input: 0, output: 8, enabled: false, gain: 0, invert: false)),
+            .route(input: 0, output: 7, enabled: false, gain: 0, invert: false)),
             "the sub leg must be disconnected: \(writer.log)")
         XCTAssertTrue(routes.contains(
             .route(input: 0, output: 0, enabled: true, gain: 0, invert: false)),
@@ -483,7 +502,7 @@ final class DevicePreparationTests: XCTestCase {
         XCTAssertTrue(writer.log.contains(.crossfeed(false)), "\(writer.log)")
         XCTAssertFalse(writer.log.contains(.psybass(false)),
                        "psybass was already off: \(writer.log)")
-        XCTAssertFalse(writer.log.contains(.upmixer(false)),
+        XCTAssertFalse(writer.log.contains(.upmixer(false, profile: 0)),
                        "the upmixer was already off: \(writer.log)")
         XCTAssertFalse(writer.log.contains(.masterEQBypass(false)),
                        "bypass was already clear: \(writer.log)")
@@ -526,7 +545,55 @@ final class DevicePreparationTests: XCTestCase {
         XCTAssertTrue(writer.log.contains(.crossfeed(true)), "\(writer.log)")
         // ...and does not toggle what it never touched.
         XCTAssertFalse(writer.log.contains(.psybass(true)), "\(writer.log)")
-        XCTAssertFalse(writer.log.contains(.upmixer(true)), "\(writer.log)")
+        XCTAssertFalse(writer.log.contains(.upmixer(true, profile: 0)), "\(writer.log)")
+    }
+
+    func testEveryEffectComesOffForTheSweepsAndBackOnAfter() async throws {
+        vm = makeViewModel()
+        attachInertDevice()
+        vm.toneEnabled = true
+        vm.subharmEnabled = true
+        vm.tubeEnabled = true
+        vm.spatialEnabled = true
+        vm.upmix.profiles[1].enabled = true
+        preparation = makePreparation()
+        func effects(_ on: Bool) -> [RecordingWriter.Operation] {
+            [.tone(on), .subharmonics(on), .tube(on), .spatial(on), .upmixer(on, profile: 1)]
+        }
+
+        try await preparation.prepare(mode: .outputChannels, correctedChannels: [])
+        for effect in effects(false) {
+            XCTAssertTrue(writer.log.contains(effect), "\(effect) missing: \(writer.log)")
+        }
+        XCTAssertFalse(writer.log.contains(.upmixer(false, profile: 0)), "\(writer.log)")
+
+        writer.reset()
+        await preparation.restore()
+        for effect in effects(true) {
+            XCTAssertTrue(writer.log.contains(effect), "\(effect) missing: \(writer.log)")
+        }
+    }
+
+    func testLinksComeOffFirstAndGoBackLast() async throws {
+        vm = makeViewModel()
+        attachInertDevice()
+        var link = ChannelLink()
+        link.channels = csTargetMask([0, 1])
+        link.settings = .eq
+        link.eqBands = ChannelLink.allBands
+        link.name = "Mains"
+        let links = ChannelLinkTable([link])
+        vm.channelLinks = links
+        preparation = makePreparation()
+
+        try await preparation.prepare(mode: .inputChannels, correctedChannels: [0, 1])
+        XCTAssertEqual(writer.log.first, .links(ChannelLinkTable()), "\(writer.log)")
+        XCTAssertEqual(try journal.read().channelLinks, links, "a crash must not lose them")
+
+        writer.reset()
+        await preparation.restore()
+        XCTAssertEqual(writer.log.last, .links(links), "\(writer.log)")
+        XCTAssertEqual(vm.channelLinks, links)
     }
 
     func testPendingRecoveryIsOfferedOnlyForTheSameDevice() throws {

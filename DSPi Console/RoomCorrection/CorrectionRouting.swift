@@ -299,7 +299,8 @@ extension RoutingValidator {
                   activeInputCount: viewModel.numMatrixInputs,
                   outputCount: viewModel.numOutputChannels,
                   outputEnabled: viewModel.outputEnabled,
-                  upmixerActive: viewModel.upmixActive,
+                  upmixerActive: viewModel.upmix.runningProfile(
+                    inputCount: viewModel.activeInputChannels) != nil,
                   addressableInputs: addressableInputs)
     }
 }

@@ -12,7 +12,7 @@ import XCTest
 final class CorrectionRoutingTests: XCTestCase {
 
     /// `routing[input][output]`.
-    private func matrix(inputs: Int = 8, outputs: Int = 9,
+    private func matrix(inputs: Int = 8, outputs: Int = 8,
                         _ pairs: [(input: Int, output: Int)]) -> [[Bool]] {
         var routing = Array(repeating: Array(repeating: false, count: outputs), count: inputs)
         for pair in pairs { routing[pair.input][pair.output] = true }
@@ -21,7 +21,7 @@ final class CorrectionRoutingTests: XCTestCase {
 
     private func validator(_ routing: [[Bool]],
                            activeInputs: Int = 2,
-                           outputs: Int = 9,
+                           outputs: Int = 8,
                            enabled: [Bool]? = nil,
                            upmixer: Bool = false,
                            addressable: Int? = nil) -> RoutingValidator {
@@ -36,7 +36,7 @@ final class CorrectionRoutingTests: XCTestCase {
     /// 5.1 with bass management: six program channels, five speakers plus a
     /// subwoofer, every channel also feeding the sub.
     private func bassManagedFiveOne() -> RoutingValidator {
-        let sub = 8
+        let sub = 7
         var pairs: [(input: Int, output: Int)] = []
         for channel in 0..<5 {
             pairs.append((channel, channel))   // its own speaker
@@ -60,10 +60,10 @@ final class CorrectionRoutingTests: XCTestCase {
         // both together is the whole point.
         let frontLeft = try? XCTUnwrap(plan.target(at: 0))
         XCTAssertEqual(frontLeft?.driveInput, 0)
-        XCTAssertEqual(frontLeft?.excitedOutputs, [0, 8])
+        XCTAssertEqual(frontLeft?.excitedOutputs, [0, 7])
 
         // LFE reaches only the sub.
-        XCTAssertEqual(plan.target(at: 5)?.excitedOutputs, [8])
+        XCTAssertEqual(plan.target(at: 5)?.excitedOutputs, [7])
     }
 
     func testBassManagedSurroundCanNowBeMeasuredPerSpeakerToo() {
@@ -72,12 +72,12 @@ final class CorrectionRoutingTests: XCTestCase {
         // forces one, so every enabled output is measurable.
         let plan = bassManagedFiveOne().outputPlan()
 
-        XCTAssertEqual(plan.targets.count, 9, "every enabled output is reachable")
+        XCTAssertEqual(plan.targets.count, 8, "every enabled output is reachable")
         XCTAssertTrue(plan.obstacles.isEmpty)
 
         // Only the target output is excited: the forced path routes nothing else.
         XCTAssertEqual(plan.target(at: 0)?.excitedOutputs, [0])
-        XCTAssertEqual(plan.target(at: 8)?.excitedOutputs, [8])
+        XCTAssertEqual(plan.target(at: 7)?.excitedOutputs, [7])
     }
 
     func testForcedPathBypassesBothEndsButNotTheCrossover() {
@@ -118,7 +118,7 @@ final class CorrectionRoutingTests: XCTestCase {
     }
 
     func testSevenOneIsFullyMeasurableByInput() {
-        let sub = 8
+        let sub = 7
         var pairs: [(input: Int, output: Int)] = []
         for channel in 0..<7 {
             pairs.append((channel, channel))
@@ -132,7 +132,7 @@ final class CorrectionRoutingTests: XCTestCase {
     }
 
     func testThreeOneIsFullyMeasurableByInput() {
-        let sub = 8
+        let sub = 7
         let plan = validator(matrix([(0, 0), (0, sub), (1, 1), (1, sub),
                                      (2, 2), (2, sub), (3, sub)]),
                              activeInputs: 4).inputPlan()
@@ -179,7 +179,7 @@ final class CorrectionRoutingTests: XCTestCase {
     func testADisabledOutputIsNotAudibleAndDoesNotCount() {
         // An output switched off in the matrix renders silence, so an input
         // that only feeds it reaches nothing.
-        var enabled = Array(repeating: true, count: 9)
+        var enabled = Array(repeating: true, count: 8)
         enabled[0] = false
         let subject = validator(matrix([(0, 0), (1, 1)]), enabled: enabled)
 
@@ -196,9 +196,9 @@ final class CorrectionRoutingTests: XCTestCase {
     func testDisabledOutputsAreExcludedFromFanout() {
         // The sub is switched off, so front left is a plain one-to-one path
         // again and becomes isolatable.
-        var enabled = Array(repeating: true, count: 9)
-        enabled[8] = false
-        let subject = validator(matrix([(0, 0), (0, 8), (1, 1), (1, 8)]), enabled: enabled)
+        var enabled = Array(repeating: true, count: 8)
+        enabled[7] = false
+        let subject = validator(matrix([(0, 0), (0, 7), (1, 1), (1, 7)]), enabled: enabled)
 
         XCTAssertEqual(subject.outputsFedBy(0), [0],
                        "a disabled output must not count as fan-out")
@@ -206,8 +206,8 @@ final class CorrectionRoutingTests: XCTestCase {
         // Output mode reaches every enabled output; only the disabled one is
         // refused, and for the honest reason.
         let plan = subject.outputPlan()
-        XCTAssertNil(plan.target(at: 8))
-        guard case .outputDisabled? = plan.obstacle(at: 8) else {
+        XCTAssertNil(plan.target(at: 7))
+        guard case .outputDisabled? = plan.obstacle(at: 7) else {
             return XCTFail("the disabled subwoofer should say so")
         }
         XCTAssertNotNil(plan.target(at: 0))
@@ -219,7 +219,7 @@ final class CorrectionRoutingTests: XCTestCase {
         // The matrix may be wired for 7.1, but a device configured for stereo
         // cannot be measured as 7.1 however it is wired: the host has nowhere
         // to send the other channels.
-        let sub = 8
+        let sub = 7
         var pairs: [(input: Int, output: Int)] = []
         for channel in 0..<7 { pairs.append((channel, channel)); pairs.append((channel, sub)) }
 
@@ -237,7 +237,7 @@ final class CorrectionRoutingTests: XCTestCase {
         // rather than wiring several paths at once.
         let subject = validator(matrix([(0, 0), (1, 1), (2, 2)]),
                                 activeInputs: 3, addressable: 2)
-        XCTAssertEqual(subject.outputPlan().targets.count, 9)
+        XCTAssertEqual(subject.outputPlan().targets.count, 8)
         // Output 2's usual feed is not addressable, so it falls back.
         XCTAssertLessThan(subject.forcedPath(forOutput: 2).driveInput, 2)
     }
@@ -262,7 +262,7 @@ final class CorrectionRoutingTests: XCTestCase {
     // MARK: - Messages and boundaries
 
     func testEveryObstacleExplainsItselfInUserTerms() {
-        let outputName: (Int) -> String = { $0 == 8 ? "Subwoofer" : "Out \($0 + 1)" }
+        let outputName: (Int) -> String = { $0 == 7 ? "Subwoofer" : "Out \($0 + 1)" }
         let inputName: (Int) -> String = { ["Front L", "Front R"][safe: $0] ?? "In \($0 + 1)" }
 
         let obstacles: [RoutingObstacle] = [
@@ -277,7 +277,7 @@ final class CorrectionRoutingTests: XCTestCase {
             XCTAssertFalse(text.contains("index"), text)
         }
 
-        let disabled = RoutingObstacle.outputDisabled(outputIndex: 8)
+        let disabled = RoutingObstacle.outputDisabled(outputIndex: 7)
         XCTAssertTrue(disabled.describe(outputName: outputName, inputName: inputName)
             .contains("Subwoofer"))
     }
@@ -372,7 +372,7 @@ extension CorrectionRoutingTests {
         // Bypassing a subwoofer's low-pass exposes it to the whole sweep, but
         // the driver is not being protected from content below its range, so
         // the loud warning belongs to the high-pass case alone.
-        let disclosure = CrossoverDisclosure.read(outputIndex: 8,
+        let disclosure = CrossoverDisclosure.read(outputIndex: 7,
                                                   bands: [crossover(.bw2_lp, 100)])
         XCTAssertEqual(disclosure?.isHighPass, false)
         XCTAssertEqual(disclosure?.description, "BW2 low-pass at 100 Hz")

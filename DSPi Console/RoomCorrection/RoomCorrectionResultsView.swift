@@ -28,26 +28,20 @@ struct RoomCorrectionResultsView: View {
             RoomCorrectionPredictedStage(model: model)
         } content: {
             if !design.fittedChannels.isEmpty {
+                RCStaleNotice(model: model)
                 RCColumns(pairsFrom: 860) {
                     resultCard
                 } trailing: {
                     levelsCard
                 }
                 RCCard { filters }
-                RCCard { fixedPole }
+                if Self.showsResearch { RCCard { fixedPole } }
             }
         } bar: {
-            Button("Back") { model.step = .target }
             Spacer()
-            if design.fittedChannels.isEmpty {
-                RCBarStatus(text: "Calculate a correction on the Target step first.")
-            } else if design.isStale {
-                RCBarStatus(text: "Something has changed since this was calculated. Calculate it "
-                            + "again on the Target step.", isWarning: true)
-            }
             Button("Continue to Apply") { model.step = .apply }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
+                .rcProminent(!design.isStale)
+                .keyboardShortcut(design.isStale ? nil : .defaultAction)
                 .disabled(design.fittedChannels.isEmpty)
         }
     }
@@ -119,16 +113,11 @@ struct RoomCorrectionResultsView: View {
     }
 
     private var subwooferLevel: some View {
-        HStack(spacing: 6) {
-            RCSlider(title: "Subwoofer", value: $model.subwooferLevelDb, range: -10...10,
-                     step: 0.5,
-                     readout: model.subwooferLevelDb == 0
-                         ? "Matched" : String(format: "%+.1f dB", model.subwooferLevelDb),
-                     labelWidth: 70, readoutWidth: 56)
-            Button("Reset") { model.subwooferLevelDb = 0 }
-                .controlSize(.small)
-                .disabled(model.subwooferLevelDb == 0)
-        }
+        RCSlider(title: "Subwoofer", value: $model.subwooferLevelDb, range: -10...10,
+                 step: 0.5,
+                 readout: model.subwooferLevelDb == 0
+                     ? "Matched" : String(format: "%+.1f dB", model.subwooferLevelDb),
+                 labelWidth: 70, readoutWidth: 56)
     }
 
     private func levelTable(_ levels: ChannelLevels) -> some View {
@@ -255,7 +244,15 @@ struct RoomCorrectionResultsView: View {
     /// a cascade with no accumulator, and the wire carries filter recipes
     /// rather than coefficients - so nothing here changes what Apply would do.
     /// It is here because the firmware question needs real measurements and
-    /// this is where they are.
+    /// this is where they are. Only in builds made for development.
+    private static let showsResearch: Bool = {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }()
+
     private var fixedPole: some View {
         RCDisclosure(title: "Fixed-pole comparison", detail: "Research, cannot be applied",
                      isExpanded: $showsFixedPole) {
@@ -276,9 +273,6 @@ struct RoomCorrectionResultsView: View {
                     RCNote("Ten matches the number of PEQ bands in the hardware.")
                 }
                 .font(.rcBody)
-                if design.isStale {
-                    RCNotice(.warning, "Calculate again on the Target step to see it.")
-                }
             }
 
             if let parallel = design.parallelMetrics(channel: channel),
@@ -356,8 +350,9 @@ struct RoomCorrectionPredictedStage: View {
                                                + "nothing to draw.")
                         } else {
                             RCStageMessage(title: "No correction yet",
-                                           detail: "Calculate one on the Target step to see what "
-                                               + "it does to your room.")
+                                           detail: "Calculate one to see what it does to your "
+                                               + "room.",
+                                           action: "Go to Target") { model.step = .target }
                         }
                     }
                 }

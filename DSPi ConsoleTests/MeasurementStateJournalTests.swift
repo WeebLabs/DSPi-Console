@@ -38,6 +38,11 @@ final class MeasurementStateJournalTests: XCTestCase {
         var flat = FilterParams()
         flat.type = .flat
 
+        var link = ChannelLink()
+        link.channels = csTargetMask([0, 1])
+        link.settings = .gain
+        link.keep = .gain
+
         return MeasurementStateSnapshot(
             deviceSerial: serial,
             platformName: platform,
@@ -60,7 +65,12 @@ final class MeasurementStateJournalTests: XCTestCase {
             levellerEnabled: true,
             psybassEnabled: false,
             crossfeedEnabled: true,
-            upmixEnabled: false,
+            toneEnabled: true,
+            subharmEnabled: false,
+            tubeEnabled: true,
+            spatialEnabled: false,
+            upmixEnabled: [false, true],
+            links: [link.wire],
             activePresetSlot: 3,
             hadUnsavedChanges: true)
     }

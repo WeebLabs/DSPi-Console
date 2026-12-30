@@ -12,6 +12,8 @@ final class MeasurementRun: ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var errorMessage: String?
+    /// The measurements so far cannot be added to, so far as the run can tell.
+    @Published private(set) var needsFreshStart = false
     @Published private(set) var currentPositionName: String?
     @Published private(set) var speakersInPosition = 0
     @Published private(set) var speakersDone = 0
@@ -144,6 +146,7 @@ final class MeasurementRun: ObservableObject {
     private func start(_ work: @escaping () async -> Void) {
         isRunning = true
         errorMessage = nil
+        needsFreshStart = false
         session.clearCancellation()
         running = Task {
             await work()
@@ -161,6 +164,7 @@ final class MeasurementRun: ObservableObject {
             if let problem = model.levelCheck.chainProblem(
                 before: microphone, hasMeasurements: !positions.isEmpty) {
                 errorMessage = problem
+                needsFreshStart = true
                 return
             }
             do {
@@ -201,12 +205,14 @@ final class MeasurementRun: ObservableObject {
         if let problem = model.levelCheck.chainProblem(
             before: microphone, hasMeasurements: !positions.isEmpty) {
             errorMessage = problem
+            needsFreshStart = true
             return
         }
         if positions.isEmpty { measuredWith = microphone.uid }
         guard measuredWith == nil || measuredWith == microphone.uid else {
             errorMessage = "The positions so far were measured with a different "
                 + "microphone. Choose it again, or discard them and start again."
+            needsFreshStart = true
             return
         }
 
@@ -299,6 +305,7 @@ final class MeasurementRun: ObservableObject {
         model.clearGainBaseline()
         model.levelCheck.chainGuard.stop()
         errorMessage = nil
+        needsFreshStart = false
         nextPositionName = ""
         nextPositionWeight = 3.0
     }
@@ -316,6 +323,7 @@ final class MeasurementRun: ObservableObject {
         if let problem = model.levelCheck.chainProblem(before: microphone,
                                                        hasMeasurements: true) {
             errorMessage = problem
+            needsFreshStart = true
             return
         }
 
@@ -372,13 +380,17 @@ final class MeasurementRun: ObservableObject {
 
     // MARK: - Position management
 
-    func removePosition(at index: Int) {
-        session.removePosition(at: index)
-        measurementsChanged()
-    }
-
     func setPosition(_ index: Int, enabled: Bool) {
         session.setPosition(index, enabled: enabled)
         measurementsChanged()
+    }
+
+    // MARK: - Tests
+
+    /// Part-way through or stopped, which cannot be reached without a microphone.
+    func stub(isRunning: Bool, error: String? = nil, needsFreshStart: Bool = false) {
+        self.isRunning = isRunning
+        errorMessage = error
+        self.needsFreshStart = needsFreshStart
     }
 }

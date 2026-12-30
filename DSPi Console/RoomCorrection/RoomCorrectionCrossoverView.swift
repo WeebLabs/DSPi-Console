@@ -7,6 +7,8 @@ import SwiftUI
 /// play, and each one is then only corrected over what it will be asked for.
 struct RoomCorrectionCrossoverView: View {
     @ObservedObject var model: RoomCorrectionModel
+    /// Return belongs to the frequency while it is being typed.
+    @State private var isTyping = false
 
     private static let range = 40.0...200.0
 
@@ -34,12 +36,12 @@ struct RoomCorrectionCrossoverView: View {
                 outputsCard
             }
         } bar: {
-            Button("Back") { model.step = .measurements }
             Spacer()
             Button("Continue to Target") { model.step = .target }
                 .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(isTyping ? nil : .defaultAction)
         }
+        .onPreferenceChange(RCTypingKey.self) { isTyping = $0 }
     }
 
     // MARK: - Graph
@@ -71,7 +73,10 @@ struct RoomCorrectionCrossoverView: View {
                     if traces.isEmpty {
                         RCStageMessage(title: "Nothing measured yet",
                                        detail: "Measure at least one position to see where the "
-                                           + "speakers and the subwoofer meet.")
+                                           + "speakers and the subwoofer meet.",
+                                       action: "Go to Measurements") {
+                            model.step = .measurements
+                        }
                     }
                 }
         }
@@ -93,24 +98,27 @@ struct RoomCorrectionCrossoverView: View {
                          + "matrix mixer, so taking the bass off them would lose it. Every "
                          + "output keeps the crossover it has.")
             } else {
-                Picker("Crossover", selection: Binding(
-                    get: { isSetting },
-                    set: { model.setCrossover($0 ? .set(hz: frequency) : .keep) })) {
-                    Text("Set one frequency").tag(true)
-                    Text("Keep what I have").tag(false)
+                HStack(spacing: 8) {
+                    Picker("Crossover", selection: Binding(
+                        get: { isSetting },
+                        set: { model.setCrossover($0 ? .set(hz: frequency) : .keep) })) {
+                        Text("One frequency").tag(true)
+                        Text("Keep mine").tag(false)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    Spacer(minLength: 0)
+                    if isSetting {
+                        // The line on the graph sets it. This is for an exact one.
+                        RCNumberField(title: "Crossover frequency in hertz",
+                                      value: Binding(get: { frequency },
+                                                     set: { model.setCrossover(.set(hz: $0)) }),
+                                      range: Self.range, format: "%.0f")
+                        Text("Hz").font(.rcBody).foregroundStyle(Color.rcSecondary)
+                    }
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-
-                if isSetting {
-                    RCSlider(title: "Frequency",
-                             value: Binding(get: { frequency },
-                                            set: { model.setCrossover(.set(hz: $0)) }),
-                             range: Self.range, step: 5,
-                             readout: String(format: "%.0f Hz", frequency), labelWidth: 62,
-                             readoutWidth: 46)
-                }
+                .frame(height: 22)
                 suggestion
             }
         }
@@ -119,16 +127,12 @@ struct RoomCorrectionCrossoverView: View {
     @ViewBuilder
     private var suggestion: some View {
         if let suggestion = model.crossoverSuggestion {
-            RCNote(String(format: "Your speakers play well down to about %.0f Hz and the "
-                          + "subwoofer up to about %.0f Hz.",
-                          suggestion.speakersReachHz, suggestion.subwoofersReachHz))
-            if isSetting, suggestion.hz != frequency {
-                Button(String(format: "Use the Suggested %.0f Hz", suggestion.hz)) {
-                    model.setCrossover(.set(hz: suggestion.hz))
-                }
-                .controlSize(.small)
-            } else if !isSetting {
-                RCNote(String(format: "Suggested: %.0f Hz.", suggestion.hz))
+            let isUsed = isSetting && suggestion.hz == frequency
+            RCNotice(.info, String(format: "Your speakers play well down to about %.0f Hz and the "
+                                   + "subwoofer up to about %.0f Hz.",
+                                   suggestion.speakersReachHz, suggestion.subwoofersReachHz),
+                     action: isUsed ? nil : String(format: "Use %.0f Hz", suggestion.hz)) {
+                model.setCrossover(.set(hz: suggestion.hz))
             }
             if suggestion.leavesAGap {
                 RCNotice(.warning, "The speakers and the subwoofer barely overlap, so there may "

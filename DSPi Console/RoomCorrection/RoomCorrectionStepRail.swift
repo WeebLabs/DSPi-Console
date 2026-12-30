@@ -113,7 +113,9 @@ struct RoomCorrectionStepRail: View {
         case .measurements:
             let taken = run.usablePositionCount
             return Status(progress: run.readiness.isEnough ? .done : .waiting,
-                          text: "\(taken) of \(model.plannedPositions) positions")
+                          text: taken > model.plannedPositions
+                              ? "\(taken) positions"
+                              : "\(taken) of \(model.plannedPositions) positions")
 
         case .crossover:
             let progress: Status.Progress = hasFits && !design.isStale ? .done : .waiting

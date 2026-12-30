@@ -166,13 +166,19 @@ final class LevelMatchingWizardTests: XCTestCase {
         init(_ vm: DSPViewModel) { self.vm = vm }
         var deviceSerial: String? { vm.deviceSerial }
         var routingSnapshot: [[Bool]] { vm.matrixRouting }
+        var links: ChannelLinkTable { vm.links }
+        func setLinks(_ links: ChannelLinkTable) async { await vm.setLinks(links) }
         func writeBand(channel: Int, band: Int, params: FilterParams) {
             vm.writeBand(channel: channel, band: band, params: params)
         }
         func readBand(channel: Int, band: Int) -> FilterParams? { vm.channelData[channel]?[band] }
-        func writeOutputGain(output: Int, db: Float) { vm.writeOutputGain(output: output, db: db) }
+        func writeOutputGain(output: Int, db: Float) async {
+            await vm.writeOutputGain(output: output, db: db)
+        }
         func readOutputGain(output: Int) -> Float? { vm.outputGainDB[output] }
-        func writeInputPreamp(channel: Int, db: Float) { vm.writeInputPreamp(channel: channel, db: db) }
+        func writeInputPreamp(channel: Int, db: Float) async {
+            await vm.writeInputPreamp(channel: channel, db: db)
+        }
         func readInputPreamp(channel: Int) -> Float? { vm.preampDB[channel] }
         func writeCrossoverBand(channel: Int, localBand: Int, params: FilterParams) {
             vm.writeCrossoverBand(channel: channel, localBand: localBand, params: params)
@@ -182,7 +188,7 @@ final class LevelMatchingWizardTests: XCTestCase {
         }
     }
 
-    private struct FixedGain: MicrophoneGainControl {
+    struct FixedGain: MicrophoneGainControl {
         func hasVolume(_ device: AudioObjectID) -> Bool { false }
         func isVolumeSettable(_ device: AudioObjectID) -> Bool { false }
         func scalar(_ device: AudioObjectID) -> Float? { nil }
@@ -212,31 +218,31 @@ final class LevelMatchingWizardTests: XCTestCase {
     /// path set to something, on amplifiers that do not match.
     override func setUp() async throws {
         continueAfterFailure = false
-        vm = DSPViewModel(usb: USBDevice(autoConnect: false, monitor: false))
+        vm = DSPViewModel(transport: USBDevice(startMonitoring: false))
         // The view model clears this once, on its first turn of the run loop.
         try await Task.sleep(nanoseconds: 100_000_000)
         vm.selectedDevice = DSPiDevice(serial: "TESTDEVICE000000", locationID: 0x1D10_0000)
-        let blank = Array(repeating: false, count: 9)
+        let blank = Array(repeating: false, count: 8)
         vm.matrixRouting = Array(repeating: blank, count: MAX_MATRIX_INPUTS)
         vm.matrixInvert = Array(repeating: blank, count: MAX_MATRIX_INPUTS)
-        vm.matrixGain = Array(repeating: Array(repeating: Float(0), count: 9),
+        vm.matrixGain = Array(repeating: Array(repeating: Float(0), count: 8),
                               count: MAX_MATRIX_INPUTS)
         for input in 0..<2 {
             vm.matrixRouting[input][input] = true
-            vm.matrixRouting[input][8] = true
-            vm.matrixGain[input][8] = -3
+            vm.matrixRouting[input][7] = true
+            vm.matrixGain[input][7] = -3
         }
-        vm.outputEnabled = Array(repeating: true, count: 9)
+        vm.outputEnabled = Array(repeating: true, count: 8)
         vm.preampDB[0] = -4
         vm.preampDB[1] = -4
         vm.outputGainDB[1] = -2
-        vm.outputGainDB[8] = -5
+        vm.outputGainDB[7] = -5
 
         room = Room(vm: vm)
-        room.gainDb = [0: 0, 1: 5, 8: 14]
+        room.gainDb = [0: 0, 1: 5, 7: 14]
         room.speaker = [0: [band(.bw2_hp, 48)],
                         1: [band(.bw2_hp, 48), band(.highShelf, 3000, gain: -1.5)],
-                        8: [band(.bw2_hp, 24), band(.bw4_lp, 190)]]
+                        7: [band(.bw2_hp, 24), band(.bw4_lp, 190)]]
         room.modes = [
             0: [[band(.peaking, 58, q: 6, gain: 8), band(.peaking, 700, q: 2, gain: 3)],
                 [band(.peaking, 60, q: 5, gain: 5), band(.peaking, 110, q: 5, gain: -5)],
@@ -244,7 +250,7 @@ final class LevelMatchingWizardTests: XCTestCase {
             1: [[band(.peaking, 75, q: 5, gain: -7), band(.peaking, 1500, q: 2, gain: -3)],
                 [band(.peaking, 60, q: 6, gain: 6)],
                 [band(.peaking, 95, q: 5, gain: 5)]],
-            8: [[band(.peaking, 42, q: 6, gain: 9), band(.peaking, 80, q: 5, gain: 6)],
+            7: [[band(.peaking, 42, q: 6, gain: 9), band(.peaking, 80, q: 5, gain: 6)],
                 [band(.peaking, 40, q: 6, gain: 8), band(.peaking, 85, q: 5, gain: 4)],
                 [band(.peaking, 42, q: 6, gain: 7), band(.peaking, 70, q: 5, gain: -5)]]]
         room.microphone = [band(.lowShelf, 150, gain: -4)]
@@ -341,8 +347,8 @@ final class LevelMatchingWizardTests: XCTestCase {
     func testEachOutputEndsUpAtTheSameLevel() async throws {
         model.mode = .outputChannels
         model.modeChanged()
-        model.selectedTargets = [0, 1, 8]
-        model.targetRoles[8] = .subwoofer
+        model.selectedTargets = [0, 1, 7]
+        model.targetRoles[7] = .subwoofer
         vm.xoverData[vm.eqChannel(forOutput: 0)]?[0] = band(.lr4_hp, 100)
         let mids = 200.0...4000.0
         XCTAssertGreaterThan(
@@ -354,9 +360,9 @@ final class LevelMatchingWizardTests: XCTestCase {
         try await checkLevels()
         XCTAssertEqual(vm.matrixRouting, routingBefore, "the check hands the device back")
         XCTAssertTrue(model.levelProblems().isEmpty, "\(model.levelProblems())")
-        let levels = [0, 1, 8].compactMap { model.levelCheck.setting(for: $0)?.levelDbfs }
+        let levels = [0, 1, 7].compactMap { model.levelCheck.setting(for: $0)?.levelDbfs }
         try await measure()
-        XCTAssertEqual(room.heard, Array(repeating: [[0], [1], [8]], count: 3).flatMap { $0 },
+        XCTAssertEqual(room.heard, Array(repeating: [[0], [1], [7]], count: 3).flatMap { $0 },
                        "one speaker at a time, and none of them twice")
         XCTAssertEqual(20 * log10(Double(room.loudestPeak)), levels.max() ?? 0, accuracy: 0.2)
         XCTAssertEqual(vm.matrixRouting, routingBefore)
@@ -371,11 +377,11 @@ final class LevelMatchingWizardTests: XCTestCase {
 
         XCTAssertTrue(model.quietChannels.isEmpty, "\(model.quietChannels)")
         model.calculate()
-        XCTAssertEqual(model.design.fittedChannels, [0, 1, 8], model.design.errorMessage ?? "")
-        let plans = model.applyPlans(for: [0, 1, 8])
+        XCTAssertEqual(model.design.fittedChannels, [0, 1, 7], model.design.errorMessage ?? "")
+        let plans = model.applyPlans(for: [0, 1, 7])
         await apply(plans)
 
-        for (output, lowPass) in [(0, false), (1, false), (8, true)] {
+        for (output, lowPass) in [(0, false), (1, false), (7, true)] {
             let bank = model.liveCrossover(output)
             XCTAssertEqual(lowPass ? CrossoverPlan.lowPassHz(bank)
                                    : CrossoverPlan.highPassHz(bank), hz)
@@ -386,7 +392,7 @@ final class LevelMatchingWizardTests: XCTestCase {
         let shared = 60.0...110.0
         let mains = (trueLevel(0, 0, shared, crossover: false)
                      + trueLevel(1, 1, shared, crossover: false)) / 2
-        let bass = trueLevel(0, 8, shared, crossover: false)
+        let bass = trueLevel(0, 7, shared, crossover: false)
         print("wizard: L \(left) R \(right) overlap mains \(mains) sub \(bass)")
         XCTAssertEqual(bass, mains, accuracy: 1.0)
 
@@ -418,7 +424,7 @@ final class LevelMatchingWizardTests: XCTestCase {
         model.setCrossover(.keep)
         model.calculate()
         let plans = model.applyRun.plans(model)
-        model.applyRun.stub(written: plans, results: [], target: Device(vm))
+        await model.applyRun.stub(written: plans, results: [], target: Device(vm))
         XCTAssertEqual(model.applyRun.standing(model), .current)
         return plans
     }
@@ -447,7 +453,7 @@ final class LevelMatchingWizardTests: XCTestCase {
         model.run.setPosition(2, enabled: true)
         model.calculate()
         XCTAssertEqual(model.applyRun.standing(model), .current)
-        model.run.removePosition(at: 2)
+        model.run.setPosition(2, enabled: false)
         XCTAssertTrue(model.design.isStale)
         model.calculate()
         try await measure(positions: 3, from: 2)
@@ -518,7 +524,7 @@ final class LevelMatchingWizardTests: XCTestCase {
         let gains = vm.preampDB
         _ = try await applyFirstCorrection()
 
-        model.run.removePosition(at: 2)
+        model.run.setPosition(2, enabled: false)
         room.position = 2
         model.run.capture(model: model)
         try await untilIdle()
@@ -540,46 +546,51 @@ final class LevelMatchingWizardTests: XCTestCase {
     func testAWeakSubwooferIsSeenEarlyAndStillMatched() async throws {
         model.mode = .outputChannels
         model.modeChanged()
-        model.selectedTargets = [0, 1, 8]
-        model.targetRoles[8] = .subwoofer
-        room.gainDb[8]! -= 16
+        model.selectedTargets = [0, 1, 7]
+        model.targetRoles[7] = .subwoofer
+        room.gainDb[7]! -= 16
 
         try await measure(positions: 1)
-        let early = try XCTUnwrap(model.quietChannels.first { $0.speakerIndex == 8 })
+        let early = try XCTUnwrap(model.quietChannels.first { $0.speakerIndex == 7 })
         XCTAssertEqual(model.quietChannels.count, 1)
 
         try await measure(positions: 3, from: 1)
         model.calculate()
-        let levels = model.levels(for: [0, 1, 8])
-        let final = try XCTUnwrap(levels.quiet.first { $0.speakerIndex == 8 })
+        let levels = model.levels(for: [0, 1, 7])
+        let final = try XCTUnwrap(levels.quiet.first { $0.speakerIndex == 7 })
         print("wizard: weak sub early \(early.deficitDb) final \(final.deficitDb)")
         // From one position and no filters, so only roughly right.
         XCTAssertEqual(early.deficitDb, final.deficitDb, accuracy: 7)
 
         // Carrying on costs volume, not balance.
-        await apply(model.applyPlans(for: [0, 1, 8]))
+        await apply(model.applyPlans(for: [0, 1, 7]))
         let shared = 60.0...110.0
         let mains = (trueLevel(0, 0, shared, crossover: false)
                      + trueLevel(1, 1, shared, crossover: false)) / 2
-        XCTAssertEqual(trueLevel(0, 8, shared, crossover: false), mains, accuracy: 1.0)
+        XCTAssertEqual(trueLevel(0, 7, shared, crossover: false), mains, accuracy: 1.0)
         XCTAssertEqual(trueLevel(0, 0, 200...4000), trueLevel(1, 1, 200...4000), accuracy: 0.3)
     }
 
     func testEachInputEndsUpAtTheSameLevel() async throws {
-        // Measured as it plays, crossovers included, with the preamps linked:
+        // Measured as it plays, crossovers included, with the inputs linked:
         // each channel still has to get its own gain.
         let high = band(.lr4_hp, 80), low = band(.lr4_lp, 80)
         vm.xoverData[vm.eqChannel(forOutput: 0)]?[0] = high
         vm.xoverData[vm.eqChannel(forOutput: 1)]?[0] = high
-        vm.xoverData[vm.eqChannel(forOutput: 8)]?[0] = low
-        vm.preampLinked = true
+        vm.xoverData[vm.eqChannel(forOutput: 7)]?[0] = low
+        var link = ChannelLink()
+        link.channels = csTargetMask([0, 1])
+        link.settings = [.eq, .gain]
+        link.eqBands = ChannelLink.allBands
+        link.keep = .gain
+        vm.channelLinks = ChannelLinkTable([link])
         model.mode = .inputChannels
         model.modeChanged()
         model.selectedTargets = [0, 1]
 
         try await checkLevels()
         try await measure()
-        XCTAssertEqual(room.heard, Array(repeating: [[0, 8], [1, 8]], count: 3).flatMap { $0 })
+        XCTAssertEqual(room.heard, Array(repeating: [[0, 7], [1, 7]], count: 3).flatMap { $0 })
         model.calculate()
         XCTAssertEqual(model.design.fittedChannels, [0, 1], model.design.errorMessage ?? "")
         let plans = model.applyPlans(for: [0, 1])
@@ -599,11 +610,11 @@ final class LevelMatchingWizardTests: XCTestCase {
         // the sweeps. The old check wanted this at full volume or not at all.
         room.rumble = 0.012
         room.infrasonic = 0.1
-        room.gainDb = [0: -6, 1: -1, 8: 6]
+        room.gainDb = [0: -6, 1: -1, 7: 6]
         model.mode = .outputChannels
         model.modeChanged()
-        model.selectedTargets = [0, 1, 8]
-        model.targetRoles[8] = .subwoofer
+        model.selectedTargets = [0, 1, 7]
+        model.targetRoles[7] = .subwoofer
 
         // Straight to the measurements: the level is found on the way.
         try await measure()
@@ -613,12 +624,12 @@ final class LevelMatchingWizardTests: XCTestCase {
         XCTAssertTrue(model.run.positions.allSatisfy(\.isComplete))
 
         model.calculate()
-        await apply(model.applyPlans(for: [0, 1, 8]))
+        await apply(model.applyPlans(for: [0, 1, 7]))
         let left = trueLevel(0, 0, 200...4000), right = trueLevel(1, 1, 200...4000)
         let shared = 60.0...110.0
         let mains = (trueLevel(0, 0, shared, crossover: false)
                      + trueLevel(1, 1, shared, crossover: false)) / 2
-        let bass = trueLevel(0, 8, shared, crossover: false)
+        let bass = trueLevel(0, 7, shared, crossover: false)
         print("wizard: noisy L \(left) R \(right) mains \(mains) sub \(bass)")
         XCTAssertEqual(left, right, accuracy: 0.3)
         XCTAssertEqual(bass, mains, accuracy: 1.0)
@@ -627,7 +638,7 @@ final class LevelMatchingWizardTests: XCTestCase {
     func testStoppingTheLevelCheckHandsTheDeviceBack() async throws {
         model.mode = .outputChannels
         model.modeChanged()
-        model.selectedTargets = [0, 1, 8]
+        model.selectedTargets = [0, 1, 7]
         let routing = vm.matrixRouting
         room.onPlay = { [model] in model?.run.cancel() }
         model.run.checkLevels(model: model)

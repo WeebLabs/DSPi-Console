@@ -119,6 +119,9 @@ final class RoomCorrectionModel: ObservableObject {
     /// moving between steps follows the same speaker.
     @Published var focusedChannel: Int?
 
+    /// Asked over whichever step it was pressed on.
+    @Published var confirmsStartingAgain = false
+
     /// Set by a calculation, and cleared by the graph that shows its result
     /// arriving.
     var hasUnseenCorrection = false
@@ -249,10 +252,11 @@ final class RoomCorrectionModel: ObservableObject {
             publisher.removeDuplicates().dropFirst().map { _ in }.eraseToAnyPublisher()
         }
         Publishers.MergeMany([
-            changes(vm.$selectedDevice), changes(vm.$sampleRateHz), changes(vm.$platformName),
+            changes(vm.$selectedDevice), changes(vm.telemetry.$sampleRateHz), changes(vm.$platformName),
             changes(vm.$channelNames), changes(vm.$matrixRouting), changes(vm.$outputEnabled),
-            changes(vm.$activeInputChannels), changes(vm.$upmixActive), changes(vm.$xoverData),
+            changes(vm.$activeInputChannels), changes(vm.upmix.$profiles), changes(vm.$xoverData),
             changes(vm.$channelData), changes(vm.$outputGainDB), changes(vm.$preampDB),
+            changes(vm.$channelLinks), changes(vm.$hasUnsavedChanges),
             deviceCatalog.objectWillChange.map { _ in }.eraseToAnyPublisher(),
         ])
         .receive(on: DispatchQueue.main)
@@ -306,9 +310,7 @@ final class RoomCorrectionModel: ObservableObject {
 
     /// The colour this channel has everywhere else in the app.
     func channelColor(_ index: Int) -> Color {
-        guard mode == .outputChannels else { return ChannelPalette.input(index) }
-        // The last output is always the PDM subwoofer.
-        return index == vm.numOutputChannels - 1 ? Channel.sub.color : ChannelPalette.output(index)
+        mode == .outputChannels ? ChannelPalette.output(index) : ChannelPalette.input(index)
     }
 
     /// The focused channel if it is one of these, else the first of them.
@@ -731,7 +733,7 @@ final class RoomCorrectionModel: ObservableObject {
     // MARK: Plan
 
     var sampleRateHz: Double {
-        vm.sampleRateHz > 0 ? Double(vm.sampleRateHz) : 48000
+        vm.telemetry.sampleRateHz > 0 ? Double(vm.telemetry.sampleRateHz) : 48000
     }
 
     /// A sweep at the level and length the level check settled on.
@@ -851,6 +853,17 @@ final class RoomCorrectionModel: ObservableObject {
         calibrationError = nil
     }
 
+    // MARK: Starting again
+
+    /// One position is a minute's work. More than that is worth asking about.
+    func startAgain() {
+        if run.positions.count > 1 { confirmsStartingAgain = true } else { discardMeasurements() }
+    }
+
+    func discardMeasurements() {
+        Task { await run.startAgain(model: self) }
+    }
+
     // MARK: Readiness
 
     /// Why the session cannot start yet, in the order worth fixing.
@@ -875,7 +888,10 @@ final class RoomCorrectionModel: ObservableObject {
                            ? "Select at least one input channel to measure."
                            : "Select at least one speaker to measure.")
         }
-        return reasons + unsafeSweeps
+        // Setup explains why on the channel's own row.
+        return reasons + unsafeOutputs.map {
+            "\(speakerName($0)) needs a high-pass crossover first."
+        }
     }
 
     /// Drivers a sweep could destroy. Refused rather than warned about, and
@@ -929,6 +945,12 @@ struct RoomCorrectionView: View {
                 .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 900, minHeight: 620)
+        .confirmationDialog("Discard all \(model.run.positions.count) positions?",
+                            isPresented: $model.confirmsStartingAgain) {
+            Button("Discard", role: .destructive) { model.discardMeasurements() }
+        } message: {
+            Text("They cannot be brought back.")
+        }
     }
 
     @ViewBuilder

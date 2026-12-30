@@ -35,7 +35,7 @@ final class CorrectionDesignTests: XCTestCase {
         XCTAssertEqual(design.anchors.first?.gainDb, -1)
     }
 
-    func testRemovingAndClearingAnchors() {
+    func testRemovingAnchors() {
         let design = makeDesign()
         design.addAnchor(freqHz: 60, gainDb: 3)
         design.addAnchor(freqHz: 6000, gainDb: -2)
@@ -44,7 +44,7 @@ final class CorrectionDesignTests: XCTestCase {
         design.removeAnchor(try! XCTUnwrap(first))
         XCTAssertEqual(design.anchors.map(\.freqHz), [6000])
 
-        design.clearAnchors()
+        design.resetCurve()
         XCTAssertTrue(design.anchors.isEmpty)
     }
 

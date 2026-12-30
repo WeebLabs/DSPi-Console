@@ -14,24 +14,24 @@ final class RoomCorrectionPlanTests: XCTestCase {
     /// USB object.  A live one receives connect callbacks and issues a full
     /// parameter fetch on the same serial queue the device tests use.
     private static let shared: (usb: USBDevice, catalog: AudioDeviceCatalog) = {
-        (USBDevice(autoConnect: false, monitor: false),
+        (USBDevice(startMonitoring: false),
          AudioDeviceCatalog(startListening: false))
     }()
 
     /// A bass-managed stereo pair: each input to its own output and to the sub.
     private func makeModel() -> RoomCorrectionModel {
-        let vm = DSPViewModel(usb: Self.shared.usb)
-        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 9),
+        let vm = DSPViewModel(transport: Self.shared.usb)
+        vm.matrixRouting = Array(repeating: Array(repeating: false, count: 8),
                                  count: MAX_MATRIX_INPUTS)
-        vm.matrixGain = Array(repeating: Array(repeating: Float(0), count: 9),
+        vm.matrixGain = Array(repeating: Array(repeating: Float(0), count: 8),
                               count: MAX_MATRIX_INPUTS)
-        vm.matrixInvert = Array(repeating: Array(repeating: false, count: 9),
+        vm.matrixInvert = Array(repeating: Array(repeating: false, count: 8),
                                 count: MAX_MATRIX_INPUTS)
         for input in 0..<2 {
             vm.matrixRouting[input][input] = true
-            vm.matrixRouting[input][8] = true
+            vm.matrixRouting[input][7] = true
         }
-        vm.outputEnabled = Array(repeating: true, count: 9)
+        vm.outputEnabled = Array(repeating: true, count: 8)
         return RoomCorrectionModel(vm: vm, catalog: Self.shared.catalog)
     }
 
@@ -70,16 +70,18 @@ final class RoomCorrectionPlanTests: XCTestCase {
     }
 
     /// The same, written to a DSPi that is still connected.
-    private func makeApplied() -> RoomCorrectionModel {
+    private func makeApplied() async -> RoomCorrectionModel {
         let model = makeCalculated(quieter: 4)
+        // The view model clears this once, on its first turn of the run loop.
+        try? await Task.sleep(nanoseconds: 100_000_000)
         model.vm.selectedDevice = DSPiDevice(serial: "TESTDEVICE000000",
                                              locationID: 0x1D10_0000)
-        model.applyRun.stub(written: model.applyRun.plans(model), results: [], target: model.vm)
+        await model.applyRun.stub(written: model.applyRun.plans(model), results: [], target: model.vm)
         return model
     }
 
-    func testTheCorrectionIsOnlyOnTheDSPiWhileTheDSPiHoldsIt() throws {
-        let model = makeApplied()
+    func testTheCorrectionIsOnlyOnTheDSPiWhileTheDSPiHoldsIt() async throws {
+        let model = await makeApplied()
         let run = model.applyRun
         XCTAssertEqual(run.standing(model), .current)
 
@@ -105,8 +107,8 @@ final class RoomCorrectionPlanTests: XCTestCase {
         XCTAssertEqual(run.standing(model), .current)
     }
 
-    func testCalculatingAgainKeepsHoldOfWhatIsOnTheDSPi() {
-        let model = makeApplied()
+    func testCalculatingAgainKeepsHoldOfWhatIsOnTheDSPi() async {
+        let model = await makeApplied()
         model.calculate()
         XCTAssertEqual(model.applyRun.standing(model), .current, "nothing came out different")
         XCTAssertNotNil(model.applyRun.comparison, "it can still be bypassed")
@@ -133,12 +135,12 @@ final class RoomCorrectionPlanTests: XCTestCase {
         }
     }
 
-    func testTheAppliedCorrectionStopsBeingCurrentWhenAnythingBehindItChanges() {
+    func testTheAppliedCorrectionStopsBeingCurrentWhenAnythingBehindItChanges() async {
         let model = makeCalculated(quieter: 4)
         XCTAssertEqual(model.applyRun.selected, [0, 1])
         XCTAssertFalse(model.applyRun.isApplied)
 
-        model.applyRun.stub(written: model.applyRun.plans(model), results: [], target: model.vm)
+        await model.applyRun.stub(written: model.applyRun.plans(model), results: [], target: model.vm)
         XCTAssertTrue(model.applyRun.isCurrent(model))
 
         model.matchChannelLevels = false
@@ -322,10 +324,10 @@ final class RoomCorrectionPlanTests: XCTestCase {
     }
 
     func testTheSweepStaysOutOfWhatAHighPassWasSparing() throws {
-        let model = outputModel([0, 8])
-        model.targetRoles[8] = .subwoofer
+        let model = outputModel([0, 7])
+        model.targetRoles[7] = .subwoofer
         putCrossover(.lr4_hp, 100, onOutput: 0, of: model)
-        putCrossover(.bw2_hp, 20, onOutput: 8, of: model)
+        putCrossover(.bw2_hp, 20, onOutput: 7, of: model)
 
         let plans = try model.speakerPlans()
         XCTAssertEqual(plans[0].sweep.startHz, 50, accuracy: 0.01)
@@ -365,8 +367,8 @@ final class RoomCorrectionPlanTests: XCTestCase {
     func testTheCrossoverStepAppearsOnlyWhenThereIsOneToChoose() {
         let model = outputModel([0, 1])
         XCTAssertFalse(model.steps.contains(.crossover))
-        model.selectedTargets = [0, 1, 8]
-        model.targetRoles[8] = .subwoofer
+        model.selectedTargets = [0, 1, 7]
+        model.targetRoles[7] = .subwoofer
         XCTAssertTrue(model.steps.contains(.crossover))
         model.mode = .inputChannels
         model.modeChanged()
@@ -376,23 +378,23 @@ final class RoomCorrectionPlanTests: XCTestCase {
     func testANewCrossoverReachesOnlyOutputsThatShareTheirBass() {
         // Output 2 gets no input the subwoofer also gets. Taking its bass off
         // would lose it.
-        let model = outputModel([0, 1, 2, 8])
+        let model = outputModel([0, 1, 2, 7])
         model.vm.matrixRouting[2][2] = true
-        model.targetRoles[8] = .subwoofer
+        model.targetRoles[7] = .subwoofer
         model.setCrossover(.set(hz: 90))
 
-        XCTAssertEqual(model.crossoverOutputs, [0, 1, 8])
+        XCTAssertEqual(model.crossoverOutputs, [0, 1, 7])
         XCTAssertEqual(CrossoverPlan.highPassHz(model.plannedCrossoverBank(0)), 90)
-        XCTAssertEqual(CrossoverPlan.lowPassHz(model.plannedCrossoverBank(8)), 90)
+        XCTAssertEqual(CrossoverPlan.lowPassHz(model.plannedCrossoverBank(7)), 90)
         XCTAssertNil(CrossoverPlan.highPassHz(model.plannedCrossoverBank(2)))
     }
 
     func testAnLfeInputsExtraGainIsNotMatchedAway() {
-        let model = outputModel([0, 1, 8])
-        model.targetRoles[8] = .subwoofer
-        model.vm.matrixRouting[3][8] = true
-        model.vm.matrixGain[3][8] = 10
-        XCTAssertEqual(model.playbackGain(8), 0, accuracy: 1e-6)
+        let model = outputModel([0, 1, 7])
+        model.targetRoles[7] = .subwoofer
+        model.vm.matrixRouting[3][7] = true
+        model.vm.matrixGain[3][7] = 10
+        XCTAssertEqual(model.playbackGain(7), 0, accuracy: 1e-6)
     }
 
     func testInputModePlansForceNothingAtAll() throws {

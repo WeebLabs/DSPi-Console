@@ -80,7 +80,16 @@ struct MeasurementStateSnapshot: Codable, Equatable {
     var levellerEnabled: Bool
     var psybassEnabled: Bool
     var crossfeedEnabled: Bool
-    var upmixEnabled: Bool
+    var toneEnabled: Bool
+    var subharmEnabled: Bool
+    var tubeEnabled: Bool
+    var spatialEnabled: Bool
+    /// By profile.
+    var upmixEnabled: [Bool]
+
+    /// Channel links in the wire form, set aside so channels can be bypassed
+    /// and restored one at a time.
+    var links: [Data]
 
     var activePresetSlot: Int
     var hadUnsavedChanges: Bool
@@ -93,7 +102,7 @@ extension MeasurementStateSnapshot {
     init(capturing vm: DSPViewModel) {
         deviceSerial = vm.selectedDevice?.serial ?? ""
         platformName = vm.platformName
-        sampleRateHz = vm.sampleRateHz
+        sampleRateHz = vm.telemetry.sampleRateHz
         createdAt = Date()
         appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
             as? String ?? "unknown"
@@ -126,10 +135,19 @@ extension MeasurementStateSnapshot {
         levellerEnabled = vm.levellerEnabled
         psybassEnabled = vm.psybassEnabled
         crossfeedEnabled = vm.crossfeedEnabled
-        upmixEnabled = vm.upmixEnabled
+        toneEnabled = vm.toneEnabled
+        subharmEnabled = vm.subharmEnabled
+        tubeEnabled = vm.tubeEnabled
+        spatialEnabled = vm.spatialEnabled
+        upmixEnabled = vm.upmix.profiles.map(\.enabled)
+        links = vm.channelLinks.links.map(\.wire)
 
         activePresetSlot = vm.activePresetSlot
         hadUnsavedChanges = vm.hasUnsavedChanges
+    }
+
+    var channelLinks: ChannelLinkTable {
+        ChannelLinkTable(links.map { ChannelLink($0) ?? ChannelLink() })
     }
 
     /// Whether this journal may be replayed onto the attached device.

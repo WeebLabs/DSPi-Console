@@ -27,11 +27,9 @@ struct RoomCorrectionSetupView: View {
             positionsCard
         } bar: {
             Spacer()
+            // One at a time: the next is named once this one is settled.
             if let first = model.blockers.first {
-                RCBarStatus(text: model.blockers.count == 1
-                                ? first : "\(model.blockers.count) things to fix first.",
-                            isWarning: true)
-                    .help(model.blockers.joined(separator: "\n"))
+                RCBarStatus(text: first, isWarning: true)
             }
             Button("Continue to Level Check") { model.step = .levelCheck }
                 .buttonStyle(.borderedProminent)
@@ -53,7 +51,7 @@ struct RoomCorrectionSetupView: View {
                 }
                 RCRow("Processor") { Text(model.vm.platformName) }
                 RCRow("Sample rate") {
-                    Text(model.vm.sampleRateHz > 0 ? "\(model.vm.sampleRateHz) Hz" : "Unknown")
+                    Text(model.vm.telemetry.sampleRateHz > 0 ? "\(model.vm.telemetry.sampleRateHz) Hz" : "Unknown")
                         .monospacedDigit()
                 }
             } else {
@@ -64,11 +62,10 @@ struct RoomCorrectionSetupView: View {
                 // Stated as fact, not as something to change here: the
                 // configured CoreAudio mode is the user's deliberate choice.
                 RCRow("Plays as") {
-                    Text("\(playback.name), \(playback.outputChannels) channels at "
-                         + "\(Int(playback.nominalSampleRate)) Hz")
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(playback.name)
+                    Text("\(playback.name) (\(playback.outputChannels) ch)")
+                        .lineLimit(2)
+                        .help("\(playback.name), \(playback.outputChannels) channels at "
+                              + "\(Int(playback.nominalSampleRate)) Hz")
                 }
             } else if model.isDeviceConnected {
                 RCNotice(.warning, "The DSPi is not available as an audio output device. "
@@ -81,16 +78,19 @@ struct RoomCorrectionSetupView: View {
 
     private var microphoneCard: some View {
         RCCard("Microphone") {
-            if !model.micPermission.canRecord {
-                if let explanation = model.micPermission.explanation {
-                    RCNotice(.warning, explanation)
-                }
+            if !model.micPermission.canRecord,
+               let explanation = model.micPermission.explanation {
                 if model.micPermission == .notDetermined {
-                    Button("Allow Microphone Access") { model.requestMicrophoneAccess() }
-                }
-                if model.micPermission.offersSystemSettings,
-                   let url = MicrophoneAccess.systemSettingsURL {
-                    Button("Open System Settings") { NSWorkspace.shared.open(url) }
+                    RCNotice(.warning, explanation, action: "Allow") {
+                        model.requestMicrophoneAccess()
+                    }
+                } else if model.micPermission.offersSystemSettings,
+                          let url = MicrophoneAccess.systemSettingsURL {
+                    RCNotice(.warning, explanation, action: "Open Settings") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } else {
+                    RCNotice(.warning, explanation)
                 }
             }
 
@@ -105,14 +105,6 @@ struct RoomCorrectionSetupView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: 260)
-                Button {
-                    model.deviceCatalog.refresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .help("Look for audio devices again")
-                .accessibilityLabel("Refresh audio devices")
             }
 
             if let microphone = model.microphone, microphone.inputChannels > 1 {
@@ -123,7 +115,7 @@ struct RoomCorrectionSetupView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(maxWidth: 160)
+                    .frame(maxWidth: 260)
                 }
             }
 
@@ -133,30 +125,41 @@ struct RoomCorrectionSetupView: View {
 
     @ViewBuilder
     private var calibration: some View {
-        RCRow("Calibration") {
-            if let name = model.calibrationName {
-                Text(name).lineLimit(1).truncationMode(.middle).help(name)
-                Button("Change...") { chooseCalibration() }
-                Button("Clear") { model.clearCalibration() }
-            } else {
-                Button("Choose File...") { chooseCalibration() }
-                Text("Optional").foregroundStyle(Color.rcSecondary)
-                RCInfo("Without a calibration file the measured tonal balance is only as "
-                       + "accurate as the microphone. Relative low-frequency correction is "
-                       + "still useful.")
+        VStack(alignment: .leading, spacing: 4) {
+            RCRow("Calibration") {
+                if let name = model.calibrationName {
+                    Text(name).lineLimit(2).truncationMode(.middle).help(name)
+                    Button {
+                        model.clearCalibration()
+                    } label: {
+                        Image(systemName: "xmark.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove this file, to use another or none")
+                    .accessibilityLabel("Remove calibration file")
+                } else {
+                    Button("Choose File...") { chooseCalibration() }
+                    Text("Optional").foregroundStyle(Color.rcSecondary)
+                    RCInfo("Without a calibration file the measured tonal balance is only as "
+                           + "accurate as the microphone. Relative low-frequency correction is "
+                           + "still useful.")
+                }
+            }
+            if let calibration = model.calibration {
+                // Under the file it describes, in the same column.
+                VStack(alignment: .leading, spacing: 4) {
+                    RCNote(String(format: "%d points, %.0f Hz to %.0f Hz.",
+                                  calibration.pointCount, calibration.minHz, calibration.maxHz)
+                           + (calibration.covers(minHz: 20, maxHz: 20000) ? ""
+                              : " Outside this range the last known value is held, so the "
+                                + "correction is less certain at the extremes."))
+                    ForEach(calibration.warnings, id: \.self) { RCNote($0) }
+                }
+                .padding(.leading, RCMetrics.label + 8)
             }
         }
 
         if let error = model.calibrationError { RCNotice(.warning, error) }
-
-        if let calibration = model.calibration {
-            RCNote(String(format: "%d points, %.0f Hz to %.0f Hz.",
-                          calibration.pointCount, calibration.minHz, calibration.maxHz)
-                   + (calibration.covers(minHz: 20, maxHz: 20000) ? ""
-                      : " Outside this range the last known value is held, so the correction "
-                        + "is less certain at the extremes."))
-            ForEach(calibration.warnings, id: \.self) { RCNote($0) }
-        }
     }
 
     private func chooseCalibration() {
@@ -192,20 +195,18 @@ struct RoomCorrectionSetupView: View {
             .disabled(isLocked)
         } content: {
             if isLocked {
-                RCNotice(.info, "To change the mode, the speaker types or the crossovers, first "
-                         + "discard the measurements on the Measurements step.")
+                RCNotice(.info, "To change the mode, the speaker types or the crossovers, "
+                         + "discard the measurements.", action: "Start Again") {
+                    model.startAgain()
+                }
+                .disabled(run.isRunning)
             }
-            if !model.isDeviceConnected {
-                RCNote("Connect a DSPi to choose what to measure.")
-            } else if model.selectedTargets.isEmpty {
-                RCNotice(.warning, model.mode == .inputChannels
-                         ? "Select at least one input channel to measure."
-                         : "Select at least one speaker to measure.")
-            }
-
             if !available.isEmpty {
                 VStack(spacing: 0) {
                     ChannelRowHeading(hasCrossovers: !model.crossoverDisclosures.isEmpty,
+                                      hasChoice: model.crossoverDisclosures.contains {
+                                          !model.isProtected($0.outputIndex)
+                                      },
                                       hasIdentify: model.mode == .outputChannels)
                     ForEach(available, id: \.self) { index in
                         RCDivider()
@@ -330,9 +331,9 @@ struct RoomCorrectionSetupView: View {
         return HStack(spacing: 10) {
             Text(disclosure.description)
                 .foregroundStyle(Color.rcSecondary)
-                .lineLimit(1)
+                .lineLimit(2)
                 .help(disclosure.description)
-                .frame(width: 136, alignment: .leading)
+                .frame(width: 156, alignment: .leading)
             if isProtected {
                 Label("Stays on to protect this driver", systemImage: "lock.fill")
                     .font(.rcCaption)
@@ -352,9 +353,6 @@ struct RoomCorrectionSetupView: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
                 .disabled(isLocked)
-                RCInfo("Switched off while measuring, so each speaker is corrected over "
-                       + "everything it can play. It is put back afterwards, and you choose "
-                       + "the crossover once the speaker's range is known.")
             }
         }
     }
@@ -407,19 +405,16 @@ struct RoomCorrectionSetupView: View {
 
     private var positionsCard: some View {
         RCCard("Microphone positions") {
-            HStack(spacing: 14) {
-                Picker("Positions", selection: $model.plannedPositions) {
-                    Text("3 Quick").tag(3)
-                    Text("5 Recommended").tag(5)
-                    Text("9 Wide").tag(9)
-                    Text("13 Thorough").tag(13)
-                    Text("21 Maximum").tag(21)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-                Spacer(minLength: 0)
+            Picker("Positions", selection: $model.plannedPositions) {
+                Text("3 Quick").tag(3)
+                Text("5 Recommended").tag(5)
+                Text("9 Wide").tag(9)
+                Text("13 Thorough").tag(13)
+                Text("21 Maximum").tag(21)
             }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .fixedSize()
             RCNote("More positions make the result hold over a wider area. You can stop after "
                    + "any of them.")
         }
@@ -464,19 +459,39 @@ private enum ChannelRowColumns {
 
 private struct ChannelRowHeading: View {
     let hasCrossovers: Bool
+    /// Whether any of them can be switched off for the sweeps.
+    let hasChoice: Bool
     let hasIdentify: Bool
     @Environment(\.rcContentWidth) private var width
 
     var body: some View {
+        let fits = width >= ChannelRowColumns.fitsFrom
         HStack(spacing: ChannelRowColumns.gap) {
             Text("Channel").frame(width: ChannelRowColumns.name, alignment: .leading)
-            Text("Type").frame(width: ChannelRowColumns.kind, alignment: .leading)
+            HStack(spacing: 0) {
+                Text(hasCrossovers && !fits ? "Type and crossover" : "Type")
+                if hasChoice, !fits { explanation }
+            }
+            .frame(width: ChannelRowColumns.kind, alignment: .leading)
             if hasIdentify { Color.clear.frame(width: ChannelRowColumns.identify, height: 1) }
-            if hasCrossovers, width >= ChannelRowColumns.fitsFrom { Text("Crossover") }
+            if hasCrossovers, fits {
+                HStack(spacing: 0) {
+                    Text("Crossover")
+                    if hasChoice { explanation }
+                }
+            }
             Spacer(minLength: 0)
         }
+        .frame(height: 14)
         .font(.rcColumn)
         .foregroundStyle(Color.rcSecondary)
         .padding(.bottom, 5)
+    }
+
+    /// Once for the column, not on every row of it.
+    private var explanation: some View {
+        RCInfo("Switched off while measuring, so each speaker is corrected over everything it "
+               + "can play. It is put back afterwards, and you choose the crossover once the "
+               + "speaker's range is known.")
     }
 }

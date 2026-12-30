@@ -3,7 +3,7 @@ import XCTest
 @testable import DSPi_Console
 
 /// A device that accepts every command and remembers it.
-final class LinksFakeTransport: DeviceTransport {
+class LinksFakeTransport: DeviceTransport {
     struct Sent: Equatable { let command: VendorCommand; let value: UInt16; let data: Data }
     private let lock = NSLock()
     private var _sent: [Sent] = []

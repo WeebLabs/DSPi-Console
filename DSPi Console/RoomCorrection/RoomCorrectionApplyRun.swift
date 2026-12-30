@@ -34,6 +34,7 @@ final class RoomCorrectionApplyRun: ObservableObject {
     var isBusy: Bool { state.isBusy || verifyState.isBusy }
     var isApplied: Bool { !written.isEmpty }
     var isBypassed: Bool { comparison?.isBypassed ?? false }
+    private var isSwitching: Bool { comparison?.isSwitching ?? false }
 
     /// Matched over the selection: deselecting the quietest speaker should not
     /// leave the rest turned down on its behalf.
@@ -72,7 +73,7 @@ final class RoomCorrectionApplyRun: ObservableObject {
         }
         // Sweeps and writes change its filters, gains and crossovers, and put
         // them back themselves.
-        if isBusy || model.run.isRunning || model.run.holdsDevice {
+        if isBusy || isSwitching || model.run.isRunning || model.run.holdsDevice {
             return settled == .current && model.design.isStale ? .outOfDate : settled
         }
         settled = settledStanding(model)
@@ -165,7 +166,7 @@ final class RoomCorrectionApplyRun: ObservableObject {
     }
 
     private func write(_ plans: [ChannelApplyPlan], model: RoomCorrectionModel) {
-        guard !isBusy, !model.run.holdsDevice, !plans.isEmpty else { return }
+        guard !isBusy, !isSwitching, !model.run.holdsDevice, !plans.isEmpty else { return }
         // Identity and routing are captured now, from the state the correction
         // was calculated against, and checked again inside the transaction.
         let serial = model.vm.selectedDevice?.serial
@@ -206,7 +207,7 @@ final class RoomCorrectionApplyRun: ObservableObject {
     // MARK: - Verifying
 
     func verify(_ model: RoomCorrectionModel) {
-        guard !isBusy, !isBypassed, !model.run.holdsDevice else { return }
+        guard !isBusy, !isSwitching, !isBypassed, !model.run.holdsDevice else { return }
         let verifier = CorrectionVerifier(session: model.run.session, design: model.design)
         let states = verifier.$state.sink { [weak self] in self?.verifyState = $0 }
         isStopping = false
@@ -235,7 +236,7 @@ final class RoomCorrectionApplyRun: ObservableObject {
     /// nudge. Offered once: a second pass would chase what remeasuring cannot
     /// resolve.
     func evenOutLevels(_ model: RoomCorrectionModel) {
-        guard !isBusy, !isBypassed, residual.isEmpty,
+        guard !isBusy, !isSwitching, !isBypassed, residual.isEmpty,
               let offsets = levelAgreement?.residualOffsets, !offsets.isEmpty else { return }
         // Only the differences between the offsets carry the fix, so they are
         // shifted down until none is positive. Otherwise closing a dB could put
@@ -249,15 +250,28 @@ final class RoomCorrectionApplyRun: ObservableObject {
 
     /// Part-way through, which cannot be reached without a device.
     func stub(written: [ChannelApplyPlan], results: [VerificationResult],
-              target: CorrectionApplyTarget) {
+              target: CorrectionApplyTarget) async {
         for plan in written {
-            target.writeBank(plan.bands, to: plan.destinationChannel,
-                             destination: plan.destination, gainDb: plan.compensatedGainDb,
-                             from: plan.originalGainDb)
+            await target.writeBank(plan.bands, to: plan.destinationChannel,
+                                   destination: plan.destination,
+                                   gainDb: plan.compensatedGainDb,
+                                   from: plan.originalGainDb)
+            if let crossover = plan.crossover {
+                for (band, params) in crossover.bands.enumerated() {
+                    target.writeCrossoverBand(channel: crossover.channel, localBand: band,
+                                              params: params)
+                }
+            }
         }
         hold(written, on: target, serial: target.deviceSerial)
         state = .applied
         self.results = results
         levelAgreement = results.isEmpty ? nil : LevelAgreement(results: results)
+    }
+
+    /// A write or a check part-way through, or one that did not work.
+    func stub(state: CorrectionApplier.State, verifying: CorrectionVerifier.State = .idle) {
+        self.state = state
+        verifyState = verifying
     }
 }

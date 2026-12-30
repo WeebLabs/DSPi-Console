@@ -25,12 +25,28 @@ struct RoomCorrectionApplyView: View {
 
     private var hasDevice: Bool { model.vm.selectedDevice != nil }
 
+    /// Whether applying would write anything that is not there already.
+    /// Bringing a bypassed correction back is the Listen switch's job.
+    private var hasNews: Bool {
+        !isOnDevice || applyRun.comparison?.failure != nil || !applyRun.isCurrent(model)
+    }
+
+    /// Said before it happens, because the links are the user's own.
+    private var unlinking: String? {
+        let channels = model.vm.links.losingEQ(for: applyRun.plans(model))
+        guard !channels.isEmpty else { return nil }
+        let names = Set(channels).sorted().map(model.vm.linkChannelName)
+        return "\(ListFormatter.localizedString(byJoining: names)) share their EQ now. Applying "
+            + "gives each channel its own, so their EQ will no longer be linked."
+    }
+
     var body: some View {
         RCPage(title: "Apply & Verify",
                subtitle: "Write the correction to the DSPi, hear it, then measure that it worked.") {
             stage
         } content: {
             if !design.fittedChannels.isEmpty {
+                RCStaleNotice(model: model)
                 outcome
                 if isOnDevice {
                     // The answer, once there is one, ahead of the asking.
@@ -48,30 +64,24 @@ struct RoomCorrectionApplyView: View {
             }
         } bar: {
             let standing = applyRun.standing(model)
-            let isDue = !design.isStale && (!standing.isOnDevice || standing == .outOfDate)
-            Button("Back") { model.step = .results }
-                .disabled(applyRun.isBusy)
+            let isDue = !design.isStale && hasNews
             Spacer()
             if case .applying(let channel, _) = applyRun.state {
                 ProgressView().controlSize(.small)
                 RCBarStatus(text: "Writing \(model.targetName(channel))")
-            } else if design.fittedChannels.isEmpty {
-                RCBarStatus(text: "Calculate a correction on the Target step first.")
-            } else if !hasDevice {
+            } else if !hasDevice, !design.fittedChannels.isEmpty {
                 RCBarStatus(text: "No DSPi is connected.", isWarning: true)
-            } else if design.isStale {
-                RCBarStatus(text: "Something has changed since this was calculated. Calculate it "
-                            + "again on the Target step.", isWarning: true)
-            } else if standing == .outOfDate {
+            } else if standing == .outOfDate, !design.isStale {
                 RCBarStatus(text: "Something has changed since this was applied.",
                             isWarning: true)
             }
-            Button(isOnDevice ? "Apply Again" : "Apply to DSPi") { applyRun.apply(model) }
+            Button(!isOnDevice ? "Apply to DSPi" : hasNews ? "Apply Again" : "Applied") {
+                applyRun.apply(model)
+            }
                 .rcProminent(isDue)
                 .keyboardShortcut(isDue ? .defaultAction : nil)
                 .disabled(applyRun.selected.isEmpty || design.fittedChannels.isEmpty
-                          || design.isStale || applyRun.isBusy || run.holdsDevice
-                          || !hasDevice)
+                          || !isDue || applyRun.isBusy || run.holdsDevice || !hasDevice)
         }
         .onAppear {
             // Everything measured is selected by default; any subset may be
@@ -168,6 +178,9 @@ struct RoomCorrectionApplyView: View {
                          + (model.mode == .inputChannels
                             ? " Input banks are where tone controls and house EQ usually live." : ""))
             }
+            if let unlinking {
+                RCNotice(.warning, unlinking)
+            }
             if isSplittingCrossover {
                 RCNotice(.warning, "Not every output the new crossover belongs to is selected. The "
                          + "speakers and the subwoofer need it together.")
@@ -236,8 +249,12 @@ struct RoomCorrectionApplyView: View {
         case .idle, .applying, .applied:
             switch applyRun.standing(model) {
             case .current:
-                RCNotice(.success, "Written and read back correctly. To keep it, use Save to "
-                         + "Current Preset in the main window.")
+                let isUnsaved = model.vm.hasUnsavedChanges
+                RCNotice(.success, "Written and read back correctly."
+                         + (isUnsaved ? " It is not in the preset yet." : ""),
+                         action: isUnsaved ? "Save Preset" : nil) {
+                    PresetActions.save(model.vm)
+                }
             case .replaced:
                 RCNotice(.warning, "The filters or gains on the DSPi have changed since this was "
                          + "written. Apply it again to put it back.")
@@ -288,11 +305,7 @@ struct RoomCorrectionApplyView: View {
                     .keyboardShortcut(isDue ? .defaultAction : nil)
                     .disabled(applyRun.isBusy || !hasDevice || model.microphone == nil
                               || applyRun.isBypassed)
-                    if !hasDevice {
-                        RCNote("No DSPi is connected.")
-                    } else if model.microphone == nil {
-                        RCNote("No microphone is selected.")
-                    } else if applyRun.isBypassed {
+                    if hasDevice, model.microphone != nil, applyRun.isBypassed {
                         // Sweeping now would measure the bypassed system and
                         // report the correction as having done nothing.
                         RCNote("The correction is bypassed. Turn it back on first.")
@@ -300,6 +313,12 @@ struct RoomCorrectionApplyView: View {
                 }
             }
 
+            if model.microphone == nil {
+                RCNotice(.warning, "No microphone is selected.", action: "Go to Setup") {
+                    model.step = .setup
+                }
+                .disabled(applyRun.isBusy)
+            }
             if case .failed(let reason) = applyRun.verifyState { RCNotice(.warning, reason) }
             if !applyRun.residual.isEmpty, applyRun.results.isEmpty {
                 RCNote("The levels have been evened out. Verify again to check them.")
@@ -398,8 +417,8 @@ private struct CompareControl: View {
 
     var body: some View {
         Picker("Playing", selection: Binding(
-            get: { comparison.isBypassed },
-            set: { comparison.setBypassed($0) })) {
+            get: { comparison.isBypassWanted },
+            set: { bypassed in Task { await comparison.setBypassed(bypassed) } })) {
             Text("Corrected").tag(false)
             Text("Bypassed").tag(true)
         }

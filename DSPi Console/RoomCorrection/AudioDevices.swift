@@ -236,10 +236,9 @@ enum MicrophoneAccess {
             case .granted:
                 return nil
             case .notDetermined:
-                return "DSPi Console needs permission to use the microphone."
+                return "Microphone access is needed."
             case .denied:
-                return "Microphone access is turned off for DSPi Console. "
-                     + "Turn it on in System Settings to measure your room."
+                return "Microphone access is off."
             case .restricted:
                 return "Microphone access is restricted on this Mac and cannot be "
                      + "changed here."

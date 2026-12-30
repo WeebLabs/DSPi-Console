@@ -26,8 +26,15 @@ protocol MeasurementDeviceWriter: AnyObject {
     func setLevellerEnabled(_ enabled: Bool)
     func setPsybassEnabled(_ enabled: Bool)
     func setCrossfeedEnabled(_ enabled: Bool)
-    func setUpmixerEnabled(_ enabled: Bool)
+    func setToneEnabled(_ enabled: Bool)
+    func setSubharmonicsEnabled(_ enabled: Bool)
+    func setTubeEnabled(_ enabled: Bool)
+    func setSpatialEnabled(_ enabled: Bool)
+    func setUpmixerEnabled(_ enabled: Bool, profile: Int)
     func setMasterEQBypassed(_ bypassed: Bool)
+    func setLinks(_ links: ChannelLinkTable) async
+    /// Returns once everything written so far has reached the device.
+    func finishWrites() async
 }
 
 @MainActor
@@ -42,7 +49,12 @@ extension DSPViewModel: MeasurementDeviceWriter {
     func setLevellerEnabled(_ enabled: Bool) { setLeveller(enabled) }
     func setPsybassEnabled(_ enabled: Bool) { setPsybass(enabled) }
     func setCrossfeedEnabled(_ enabled: Bool) { setCrossfeed(enabled) }
-    func setUpmixerEnabled(_ enabled: Bool) { setUpmixEnabled(enabled) }
+    func setToneEnabled(_ enabled: Bool) { setTone(enabled) }
+    func setSubharmonicsEnabled(_ enabled: Bool) { setSubharm(enabled) }
+    func setTubeEnabled(_ enabled: Bool) { setTube(enabled) }
+    func setUpmixerEnabled(_ enabled: Bool, profile: Int) {
+        setUpmixEnabled(enabled, profile: profile)
+    }
     func setMasterEQBypassed(_ bypassed: Bool) { setBypass(bypassed) }
 }
 
@@ -64,9 +76,8 @@ final class DSPiDevicePreparation: DevicePreparing {
 
     /// How long to let a burst of USB writes settle before measuring.
     ///
-    /// The writes are fire-and-forget on a serial queue, so returning
-    /// immediately would let a sweep start against a half-applied
-    /// configuration. Small, but not zero.
+    /// They have been answered by then, but the firmware applies some of them
+    /// a little later. Small, but not zero.
     var settleSeconds: Double = 0.12
 
     init(vm: DSPViewModel,
@@ -108,14 +119,26 @@ final class DSPiDevicePreparation: DevicePreparing {
         }
         snapshot = captured
 
+        // A linked channel would follow every bypass below, and be put back as
+        // whichever of the two was restored last.
+        await writer.setLinks(ChannelLinkTable())
+
         // Anything nonlinear, dynamic or channel-deriving makes a measurement
-        // describe something other than the room. These hold for the whole
-        // session in both modes.
+        // describe something other than the room, and tone controls are taste
+        // to be heard on top of the correction. These hold for the whole
+        // session in both modes. The output limiters stay on: they protect the
+        // speakers, and a sweep is far below where they act.
         if vm.loudnessEnabled { writer.setLoudnessEnabled(false) }
         if vm.levellerEnabled { writer.setLevellerEnabled(false) }
         if vm.psybassEnabled { writer.setPsybassEnabled(false) }
         if vm.crossfeedEnabled { writer.setCrossfeedEnabled(false) }
-        if vm.upmixEnabled { writer.setUpmixerEnabled(false) }
+        if vm.toneEnabled { writer.setToneEnabled(false) }
+        if vm.subharmEnabled { writer.setSubharmonicsEnabled(false) }
+        if vm.tubeEnabled { writer.setTubeEnabled(false) }
+        if vm.spatialEnabled { writer.setSpatialEnabled(false) }
+        for (profile, state) in vm.upmix.profiles.enumerated() where state.enabled {
+            writer.setUpmixerEnabled(false, profile: profile)
+        }
         // Master EQ bypass is a global mute of the input banks; leaving it on
         // would flatten channels we are deliberately leaving alone.
         if vm.bypass { writer.setMasterEQBypassed(false) }
@@ -140,6 +163,8 @@ final class DSPiDevicePreparation: DevicePreparing {
 
         guard let snapshot else { return }
 
+        // After a crash the DSPi may have started again with its links on.
+        await writer.setLinks(ChannelLinkTable())
         restoreMatrix(snapshot)
         restorePeqBanks(snapshot)
 
@@ -155,14 +180,30 @@ final class DSPiDevicePreparation: DevicePreparing {
         if vm.crossfeedEnabled != snapshot.crossfeedEnabled {
             writer.setCrossfeedEnabled(snapshot.crossfeedEnabled)
         }
-        if vm.upmixEnabled != snapshot.upmixEnabled {
-            writer.setUpmixerEnabled(snapshot.upmixEnabled)
+        if vm.toneEnabled != snapshot.toneEnabled {
+            writer.setToneEnabled(snapshot.toneEnabled)
+        }
+        if vm.subharmEnabled != snapshot.subharmEnabled {
+            writer.setSubharmonicsEnabled(snapshot.subharmEnabled)
+        }
+        if vm.tubeEnabled != snapshot.tubeEnabled {
+            writer.setTubeEnabled(snapshot.tubeEnabled)
+        }
+        if vm.spatialEnabled != snapshot.spatialEnabled {
+            writer.setSpatialEnabled(snapshot.spatialEnabled)
+        }
+        for (profile, enabled) in snapshot.upmixEnabled.enumerated()
+        where vm.upmix.profiles[safe: profile]?.enabled == !enabled {
+            writer.setUpmixerEnabled(enabled, profile: profile)
         }
         if vm.bypass != snapshot.bypassMasterEQ {
             writer.setMasterEQBypassed(snapshot.bypassMasterEQ)
         }
 
         try? await settle()
+        // Last, or restoring one channel would move the ones linked to it. The
+        // device keeps its values when it is given a link.
+        await writer.setLinks(snapshot.channelLinks)
 
         // Only now is the journal safe to discard: it exists to survive a
         // failure to get back here.
@@ -329,6 +370,7 @@ final class DSPiDevicePreparation: DevicePreparing {
     }
 
     private func settle() async throws {
+        await writer.finishWrites()
         guard settleSeconds > 0 else { return }
         try await Task.sleep(nanoseconds: UInt64(settleSeconds * 1_000_000_000))
     }
