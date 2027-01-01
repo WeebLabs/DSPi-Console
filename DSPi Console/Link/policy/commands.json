@@ -245,6 +245,7 @@
     {"id": 2673, "name": "CS.DISPLAY_CAPS", "classes": {"get": "read"}},
     {"id": 2675, "name": "CS.DISPLAY_STATUS", "classes": {"get": "read"}},
     {"id": 2676, "name": "CS.DISPLAY_PAGE", "classes": {"get": "read", "set": "config"}, "note": "replaces 0x29 SET_CS_DISPLAY_PAGE"},
+    {"id": 2677, "name": "CS.DISPLAY_POWER", "classes": {"get": "read", "set": "config"}, "note": "no 1.1.6 opcode; classed like CS.DISPLAY_CONFIG"},
     {"id": 2832, "name": "XPORT.UART_CONFIG", "classes": {"get": "read", "set": "config"}, "note": "replaces 0xF5 SET_UART_CONFIG; the SET is USB only: a bridge gets 0x16 VC_ERR_BLOCKED"},
     {"id": 2833, "name": "XPORT.I2C_CONFIG", "classes": {"get": "read", "set": "config"}, "note": "replaces 0xF7 SET_I2C_CONFIG; the SET is USB only: a bridge gets 0x16 VC_ERR_BLOCKED"},
     {"id": 2834, "name": "XPORT.STATUS", "classes": {"get": "read"}},

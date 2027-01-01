@@ -977,7 +977,7 @@ let CS_LAST_SLOT_IR_FLAG: UInt8 = 0x80
 let CS_LAST_SLOT_MACRO_FLAG: UInt8 = 0x60
 /// `lastSlot` tag for an automation trigger outcome: 0x70 | automation.
 let CS_LAST_SLOT_AUTO_FLAG: UInt8 = 0x70
-/// `lastSlot` for the display: 0x50 bare for the config, 0x50 | page for a page.
+/// `lastSlot` for the display: 0x50 bare for the config and the panel power, 0x50 | page for a page.
 let CS_LAST_SLOT_DISPLAY_FLAG: UInt8 = 0x50
 
 // Macro limits (caps v9).  The device reports its own in the
@@ -1027,6 +1027,7 @@ let CS_AUTO_ARM_RESET: UInt8 = 2   // arm, and clear every breaker trip
 let CS_DISPLAY_CFG_LEN: UInt16      = 12   // the SET payload
 let CS_DISPLAY_PAGE_LEN: UInt16     = 24
 let CS_DISPLAY_STATUS_LEN: UInt16   = 8
+let CS_DISPLAY_POWER_LEN: UInt16    = 4
 
 // I2C display (caps v10; display spec §1).
 let CS_MAX_DISPLAY_PAGES: Int = 16
@@ -1093,6 +1094,12 @@ let CS_DPAGE_LARGE: UInt8  = 0x04   // pixel-doubled value on graphic OLEDs
 /// an enum has none of, and the firmware rejects the page if one carries it.
 let CS_DPAGE_BAR: UInt8    = 0x08
 
+/// First caps version that can dim an idle graphic OLED and switch it off.
+let CS_DISPLAY_POWER_CAPS: UInt8 = 31
+/// `CsDisplayPower.flags`.
+let CS_DPWR_DIM_PLAYING: UInt8 = 0x01   // only the start of audio brightens the panel
+let CS_DPWR_HOST_SLEEP: UInt8  = 0x02   // off while the USB host sleeps, with USB as the input
+
 /// `CsDisplayStatus.initState`.
 let CS_DISP_STATE_DOWN: UInt8   = 0
 let CS_DISP_STATE_INIT: UInt8   = 1
@@ -1101,6 +1108,8 @@ let CS_DISP_STATE_ERROR: UInt8  = 3
 /// `CsDisplayStatus.flags`.
 let CS_DISP_FLAG_OVERLAY: UInt8 = 0x01
 let CS_DISP_FLAG_EDIT: UInt8    = 0x02
+let CS_DISP_FLAG_DIMMED: UInt8  = 0x04   // caps v31
+let CS_DISP_FLAG_OFF: UInt8     = 0x08   // caps v31
 /// `CsDisplayStatus.currentPage` when nothing (or a synthesized overlay) shows.
 let CS_DISPLAY_PAGE_NONE: UInt8 = 0xFF
 

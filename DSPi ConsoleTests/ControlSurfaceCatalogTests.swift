@@ -363,6 +363,57 @@ final class ControlSurfaceCatalogTests: XCTestCase {
         }
     }
 
+    /// 4 bytes, caps v31: 10 s units, minutes, flags, reserved.
+    func testDisplayPowerRoundTripsAndKeepsReservedZero() {
+        let raw = Data([3, 10, CS_DPWR_DIM_PLAYING | CS_DPWR_HOST_SLEEP, 0])
+        XCTAssertEqual(CsDisplayPower.fromData(raw), CsDisplayPower(dimAfter: 3, offAfter: 10, flags: 3))
+        XCTAssertEqual(CsDisplayPower.fromData(raw)?.toData(), raw)
+        XCTAssertEqual(CsDisplayPower.fromData(Data([3, 10, 3, 0x7F]))?.toData()[3], 0)
+        XCTAssertEqual(CsDisplayPower().toData(), Data(count: Int(CS_DISPLAY_POWER_LEN)))
+        XCTAssertNil(CsDisplayPower.fromData(Data([3, 10, 3])))
+    }
+
+    func testDisplayPowerLabels() {
+        XCTAssertEqual(CsDisplayPower.dimLabel(0), "Never")
+        XCTAssertEqual(CsDisplayPower.dimLabel(3), "30 s")
+        XCTAssertEqual(CsDisplayPower.dimLabel(6), "1 min")
+        XCTAssertEqual(CsDisplayPower.dimLabel(9), "1 min 30 s")
+        XCTAssertEqual(CsDisplayPower.dimLabel(255), "42 min 30 s")
+        XCTAssertEqual(CsDisplayPower.offLabel(0), "Never")
+        XCTAssertEqual(CsDisplayPower.offLabel(10), "10 min")
+        XCTAssertEqual(CsDisplayPower.offLabel(120), "2 h")
+        XCTAssertEqual(CsDisplayPower.offLabel(255), "4 h 15 min")
+        for choices in [CsDisplayPower.dimChoices, CsDisplayPower.offChoices] {
+            XCTAssertEqual(choices, Array(Set(choices)).sorted())
+            XCTAssertEqual(choices.first, 0)
+        }
+    }
+
+    func testDisplayPowerNeedsCapsV31AndADisplay() {
+        let vm = DSPViewModel()
+        var c = Self.caps
+        c.capsVersion = 30
+        vm.csCaps = c
+        XCTAssertFalse(vm.csDisplayPowerSupported)
+        XCTAssertNil(vm.controlsConfig.displayPower, "nothing to restore on older firmware")
+        c.capsVersion = CS_DISPLAY_POWER_CAPS
+        vm.csCaps = c
+        vm.csDisplayPower.offAfter = 10
+        XCTAssertTrue(vm.csDisplayPowerSupported)
+        XCTAssertEqual(vm.controlsConfig.displayPower?.offAfter, 10)
+        c.typeCount = UInt8(CS_TYPE_DISPLAY)
+        vm.csCaps = c
+        XCTAssertFalse(vm.csDisplayPowerSupported)
+    }
+
+    func testDisplayStatusReportsDimmedAndOff() {
+        func status(_ flags: UInt8) -> CsDisplayStatus? { .fromData(Data([CS_DISP_STATE_LIVE, 0, flags, 6, 0, 0, 0, 0])) }
+        XCTAssertEqual(status(0x04)?.isDimmed, true)
+        XCTAssertEqual(status(0x04)?.isSwitchedOff, false)
+        XCTAssertEqual(status(0x08)?.isSwitchedOff, true)
+        XCTAssertEqual(status(0x03)?.isDimmed, false)
+    }
+
     /// Shown only on caps v24 with text pages present (the radio build).
     func testScrollSpeedOnlyOnV24WithTextPages() {
         let vm = DSPViewModel()

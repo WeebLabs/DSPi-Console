@@ -4172,6 +4172,7 @@ struct ControlSurfacesSettingsTab: View {
                     displayRejectionRow()
                     displayWiringRows(slot)
                     displayConfigRows()
+                    if vm.csDisplayPowerSupported && csDisplayIsGraphic(Int(b.index)) { displayPowerRows() }
                     displayPagesSection()
                 } else if isAuxType(Int(b.type)) {
                     // An aux output owns its pin: live values first, then the
@@ -5923,6 +5924,8 @@ struct ControlSurfacesSettingsTab: View {
         let st = vm.csDisplayStatus
         let (text, colour): (String, Color) = {
             switch st.initState {
+            case CS_DISP_STATE_LIVE where st.isSwitchedOff: return ("Switched off while idle", .green)
+            case CS_DISP_STATE_LIVE where st.isDimmed:      return ("Dimmed while idle", .green)
             case CS_DISP_STATE_LIVE:  return ("Running", .green)
             case CS_DISP_STATE_INIT:  return ("Starting up", .secondary)
             case CS_DISP_STATE_ERROR: return ("Not responding", .orange)
@@ -6052,6 +6055,80 @@ struct ControlSurfacesSettingsTab: View {
                 .fixedSize()
             }
         }
+    }
+
+    /// Dims an idle panel and switches it off (caps v31).  Graphic OLEDs only:
+    /// a character module ignores the setting.
+    @ViewBuilder
+    private func displayPowerRows() -> some View {
+        groupHeading("Burn-In Protection")
+
+        displayPowerRow(title: "Dim After",
+                        detail: "Dims the panel after this long without use or audio.",
+                        icon: "sun.min", keyPath: \.dimAfter,
+                        choices: CsDisplayPower.dimChoices, label: CsDisplayPower.dimLabel)
+
+        if vm.csDisplayPower.dimAfter > 0 {
+            displayPowerToggle(CS_DPWR_DIM_PLAYING,
+                               title: "Dim During Playback",
+                               detail: "Dims while audio plays too. The panel brightens when audio starts or a control is used.",
+                               icon: "play.circle")
+        }
+
+        displayPowerRow(title: "Switch Off After",
+                        detail: "Switches the panel off after this long without use or audio. Any control wakes it.",
+                        icon: "moon", keyPath: \.offAfter,
+                        choices: CsDisplayPower.offChoices, label: CsDisplayPower.offLabel)
+
+        displayPowerToggle(CS_DPWR_HOST_SLEEP,
+                           title: "Switch Off With Computer",
+                           detail: "Switches the panel off while the computer sleeps, when USB is the input.",
+                           icon: "powersleep")
+    }
+
+    @ViewBuilder
+    private func displayPowerRow(title: String, detail: String, icon: String,
+                                 keyPath: WritableKeyPath<CsDisplayPower, UInt8>,
+                                 choices: [UInt8], label: @escaping (UInt8) -> String) -> some View {
+        settingRow(title: title, detail: detail, icon: icon) {
+            Picker("", selection: Binding(
+                get: { vm.csDisplayPower[keyPath: keyPath] },
+                set: { value in
+                    var power = vm.csDisplayPower
+                    power[keyPath: keyPath] = value
+                    applyDisplayPower(power)
+                })) {
+                // A value another host set off this list still shows as itself.
+                let current = vm.csDisplayPower[keyPath: keyPath]
+                ForEach(choices.contains(current) ? choices : (choices + [current]).sorted(), id: \.self) { value in
+                    Text(label(value)).tag(value)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+    }
+
+    @ViewBuilder
+    private func displayPowerToggle(_ mask: UInt8, title: String, detail: String, icon: String) -> some View {
+        Toggle(isOn: Binding(
+            get: { vm.csDisplayPower.flags & mask != 0 },
+            set: { on in
+                var power = vm.csDisplayPower
+                if on { power.flags |= mask } else { power.flags &= ~mask }
+                applyDisplayPower(power)
+            })) {
+            settingLabel(title: title, detail: detail, icon: icon)
+        }
+        .toggleStyle(.switch)
+    }
+
+    /// Applies at once, like `applyDisplayCfg`.
+    private func applyDisplayPower(_ power: CsDisplayPower) {
+        guard power != vm.csDisplayPower else { return }
+        history.willEditControls()
+        vm.csDisplayPower = power
+        vm.queueDisplayPower(power)
     }
 
     /// One line's horizontal alignment.  The two 2-bit fields live in the

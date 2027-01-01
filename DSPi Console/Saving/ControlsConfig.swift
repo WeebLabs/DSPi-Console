@@ -12,6 +12,8 @@ struct ControlsConfig: Equatable {
     /// Nil leaves the switch alone.
     var armed: Bool?
     var displayConfig: CsDisplayCfg?
+    /// Nil leaves it alone: an older backup, or firmware without it.
+    var displayPower: CsDisplayPower?
     var displayPages: [CsDisplayPage] = []
 }
 
@@ -26,6 +28,7 @@ extension DSPViewModel {
                        triggers: csAutomationsSupported ? csAutoTriggers : [],
                        armed: csAutomationsSupported ? csAutoStatus.isArmed : nil,
                        displayConfig: csDisplaySupported ? csDisplayCfg : nil,
+                       displayPower: csDisplayPowerSupported ? csDisplayPower : nil,
                        displayPages: csDisplayPages)
     }
 
@@ -80,6 +83,9 @@ extension DSPViewModel {
         }
         if let cfg = target.displayConfig, seeded || cfg != live.displayConfig {
             write("Display settings") { setCsDisplayCfg(cfg) }
+        }
+        if let power = target.displayPower, power != live.displayPower {
+            write("Display dimming") { setCsDisplayPower(power) }
         }
         for (i, page) in target.displayPages.enumerated()
         where (seeded && i < Self.seededDisplayPages) || differs(page, live.displayPages, i) {

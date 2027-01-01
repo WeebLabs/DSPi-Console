@@ -682,6 +682,29 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertEqual(cleared.skipped, [])
     }
 
+    /// Kept in a backup, restored where the firmware has it, named where it does not.
+    func testDisplayPowerRestoresOnlyWhereSupported() throws {
+        let power = CsDisplayPower(dimAfter: 3, offAfter: 10, flags: CS_DPWR_DIM_PLAYING)
+        var block = newBlock()
+        block.displayPower = power.toData().hexString
+        var b = sampleBackup()
+        b.controlSurfaces = block
+        let back = try XCTUnwrap(DeviceBackupFile.decode(DeviceBackupFile.encode(b)).controlSurfaces)
+        XCTAssertEqual(back.decodedDisplayPower, power)
+
+        var device = caps()
+        device.capsVersion = Int(CS_DISPLAY_POWER_CAPS)
+        XCTAssertEqual(CsRestorePlan.make(back, for: device).displayPower, power)
+        XCTAssertNil(CsRestorePlan.make(newBlock(), for: device).displayPower, "an older backup leaves it alone")
+
+        device.capsVersion = Int(CS_DISPLAY_POWER_CAPS) - 1
+        let older = CsRestorePlan.make(back, for: device)
+        XCTAssertNil(older.displayPower)
+        XCTAssertTrue(older.skipped.contains { $0.contains("dimming") })
+        block.displayPower = CsDisplayPower().toData().hexString
+        XCTAssertEqual(CsRestorePlan.make(block, for: device).skipped, [], "always bright is what it does anyway")
+    }
+
     func testNoDisplaySupportSkipsTheDisplay() {
         var page = CsDisplayPage()
         page.flags = CS_DPAGE_ACTIVE
