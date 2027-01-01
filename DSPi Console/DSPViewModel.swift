@@ -1126,6 +1126,36 @@ struct CsDisplayPage: Equatable {
     }
 }
 
+/// When an idle graphic OLED dims and switches off (4 bytes, caps v31; display
+/// spec §2.5).  All zero keeps it bright for good.
+struct CsDisplayPower: Equatable {
+    var dimAfter: UInt8 = 0   // Byte 0: 10 s units without use or audio; 0 = never
+    var offAfter: UInt8 = 0   // Byte 1: minutes without use or audio; 0 = never
+    var flags: UInt8 = 0      // Byte 2: CS_DPWR_*
+    // Byte 3: reserved (0)
+
+    func toData() -> Data { Data([dimAfter, offAfter, flags, 0]) }
+
+    static func fromData(_ data: Data) -> CsDisplayPower? {
+        guard data.count >= Int(CS_DISPLAY_POWER_LEN) else { return nil }
+        let b = data.startIndex
+        return CsDisplayPower(dimAfter: data[b], offAfter: data[b + 1], flags: data[b + 2])
+    }
+
+    static let dimChoices: [UInt8] = [0, 1, 3, 6, 12, 30, 60, 180]
+    static let offChoices: [UInt8] = [0, 1, 2, 5, 10, 15, 30, 60, 120, 240]
+
+    static func dimLabel(_ steps: UInt8) -> String { label(seconds: Int(steps) * 10) }
+    static func offLabel(_ minutes: UInt8) -> String { label(seconds: Int(minutes) * 60) }
+
+    /// "Never", "30 s", "1 min 30 s", "2 h".
+    private static func label(seconds: Int) -> String {
+        guard seconds > 0 else { return "Never" }
+        let parts = [(seconds / 3600, "h"), (seconds / 60 % 60, "min"), (seconds % 60, "s")]
+        return parts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " ")
+    }
+}
+
 /// Live display state (8 bytes; display spec §2.4).  `nakCount` is a
 /// saturating count of I2C aborts, which is how a miswired or absent module
 /// announces itself: the driver keeps retrying and the count climbs.
@@ -1139,6 +1169,8 @@ struct CsDisplayStatus: Equatable {
     var isLive: Bool { initState == CS_DISP_STATE_LIVE }
     var overlayShowing: Bool { flags & CS_DISP_FLAG_OVERLAY != 0 }
     var editArmed: Bool { flags & CS_DISP_FLAG_EDIT != 0 }
+    var isDimmed: Bool { flags & CS_DISP_FLAG_DIMMED != 0 }
+    var isSwitchedOff: Bool { flags & CS_DISP_FLAG_OFF != 0 }
 
     static func fromData(_ data: Data) -> CsDisplayStatus? {
         guard data.count >= 8 else { return nil }
@@ -1860,6 +1892,7 @@ class DSPViewModel: ObservableObject {
     // the ordinary binding table, while what it shows is this config plus a
     // page table, both device settings.
     @Published var csDisplayCfg: CsDisplayCfg = CsDisplayCfg()
+    @Published var csDisplayPower = CsDisplayPower()
     @Published var csDisplayPages: [CsDisplayPage] = Array(repeating: CsDisplayPage(), count: CS_MAX_DISPLAY_PAGES)
     @Published var csDisplayStatus: CsDisplayStatus = CsDisplayStatus()
     /// Page slots and model count the device serves from CS.DISPLAY_CAPS.
@@ -1885,6 +1918,9 @@ class DSPViewModel: ObservableObject {
         csDisplaySupported && csCaps.capsVersion >= 24
             && csNounDescs.contains { $0.kind == CS_KIND_TEXT && $0.isDisplayable }
     }
+    /// True when the firmware can dim an idle panel (caps v31).  Only the graphic
+    /// OLEDs act on it; a character module stores the setting and ignores it.
+    var csDisplayPowerSupported: Bool { csDisplaySupported && csCaps.capsVersion >= CS_DISPLAY_POWER_CAPS }
     /// Page slots to show, clamped to what the app allocates.
     var csDisplayPageCount: Int {
         let n = Int(csDisplayMaxPages)
@@ -2384,6 +2420,7 @@ class DSPViewModel: ObservableObject {
     /// value the user actually settled on.
     let displayPendingLock = NSLock()
     var pendingDisplayCfg: CsDisplayCfg?
+    var pendingDisplayPower: CsDisplayPower?
     var pendingDisplayPages: [Int: CsDisplayPage] = [:]
     /// Queued or in-flight writes per page; main thread only.
     var displayPageEdits: [Int: Int] = [:]

@@ -82,6 +82,7 @@ final class VendorCommandsTests: XCTestCase {
         let rows: [(VendorCommand, UInt16, Int, Int)] = [
             (VC.CS.BINDING, 0x0A23, 24, 24), (VC.CS.IR_CMD, 0x0A34, 16, 16), (VC.CS.MACRO_HEADER, 0x0A51, 36, 36),
             (VC.CS.MACRO, 0x0A53, 132, 0), (VC.CS.MACRO_STEP, 0x0A54, 12, 12), (VC.CS.DISPLAY_PAGE, 0x0A74, 24, 24),
+            (VC.CS.DISPLAY_POWER, 0x0A75, Int(CS_DISPLAY_POWER_LEN), Int(CS_DISPLAY_POWER_LEN)),
             (VC.CS.CAPS, 0x0A10, 51, 0), (VC.CS.EXT_STATUS, 0x0A13, 12, 0),
         ]
         for (command, id, get, set) in rows {

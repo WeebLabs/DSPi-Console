@@ -383,6 +383,7 @@ enum DeviceStateCapture {
             }
             if vm.csDisplaySupported {
                 cs.displayConfig = vm.csDisplayCfg.toData().hexString
+                if vm.csDisplayPowerSupported { cs.displayPower = vm.csDisplayPower.toData().hexString }
                 cs.displayPages = vm.csDisplayPages.prefix(vm.csDisplayPageCount).map { $0.toData().hexString }
             }
             b.controlSurfaces = cs
@@ -969,7 +970,8 @@ final class DeviceRestoreEngine {
                                         macros: plan.macros, triggers: plan.triggers,
                                         armed: cur.caps.automationsSupported
                                             ? block.automationsArmed ?? automationsWereArmed : nil,
-                                        displayConfig: plan.displayConfig, displayPages: plan.displayPages),
+                                        displayConfig: plan.displayConfig, displayPower: plan.displayPower,
+                                        displayPages: plan.displayPages),
                          over: cur.live, on: generation,
                          check: { if $0 != PIN_CONFIG_SUCCESS { report.skip("\($1) was refused (\(Self.csStatusText($0)))") } },
                          skip: report.skip)

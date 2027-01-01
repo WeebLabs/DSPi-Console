@@ -90,6 +90,7 @@ struct CsRestoreCaps {
     var displaySupported: Bool { typeCount > CS_TYPE_DISPLAY }
     var auxSupported: Bool { typeCount > CS_TYPE_AUX_PWM }
     var automationsSupported: Bool { maxMacros > 0 && capsVersion >= Int(CS_AUTOMATION_CAPS) }
+    var displayPowerSupported: Bool { displaySupported && capsVersion >= Int(CS_DISPLAY_POWER_CAPS) }
 
     init(caps: CsCapsHeader, nouns: [CsNounDesc], displayMaxPages: UInt8, inputCount: Int, outputCount: Int) {
         capsVersion = Int(caps.capsVersion)
@@ -115,6 +116,7 @@ struct CsRestorePlan {
     /// One per macro, or empty when the firmware has no automations.
     var triggers: [CsAutoTrigger] = []
     var displayConfig: CsDisplayCfg?
+    var displayPower: CsDisplayPower?
     var displayPages: [CsDisplayPage] = []
     var skipped: [String] = []
 
@@ -296,6 +298,11 @@ struct CsRestorePlan {
             || saved.bindings.contains { Int($0.record.type) == CS_TYPE_DISPLAY }
         if caps.displaySupported {
             plan.displayConfig = block.decodedDisplayConfig
+            if caps.displayPowerSupported {
+                plan.displayPower = block.decodedDisplayPower
+            } else if let power = block.decodedDisplayPower, power != CsDisplayPower() {
+                plan.skip("Display dimming (not supported by this firmware)")
+            }
             plan.displayPages = Array(repeating: CsDisplayPage(), count: caps.displayPages)
             for (i, raw) in saved.displayPages.enumerated() where raw.record.isActive {
                 guard i < caps.displayPages else {

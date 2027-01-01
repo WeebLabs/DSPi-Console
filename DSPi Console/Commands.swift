@@ -2826,6 +2826,7 @@ extension DSPViewModel {
         // has to land before the page loop.
         if caps.typeCount > UInt8(CS_TYPE_DISPLAY) {
             let pages = fetchCsDisplayCfg()
+            if caps.capsVersion >= CS_DISPLAY_POWER_CAPS { fetchCsDisplayPower() }
             for i in 0..<min(Int(pages), CS_MAX_DISPLAY_PAGES) { fetchCsDisplayPage(i) }
             fetchCsDisplayStatus()
         }
@@ -3118,6 +3119,19 @@ extension DSPViewModel {
         return maxPages
     }
 
+    /// Read when the idle panel dims and switches off (caps v31).  While a newer
+    /// edit waits to go out the read is dropped, or it would undo that edit.
+    func fetchCsDisplayPower() {
+        guard let d = transport.getData(VC.CS.DISPLAY_POWER, length: CS_DISPLAY_POWER_LEN),
+              let power = CsDisplayPower.fromData(d) else { return }
+        DispatchQueue.main.async {
+            self.displayPendingLock.lock()
+            let superseded = self.pendingDisplayPower != nil
+            self.displayPendingLock.unlock()
+            if !superseded { self.csDisplayPower = power }
+        }
+    }
+
     /// Read one 24-byte page record into `csDisplayPages[index]`.  While a newer
     /// edit of the page is outstanding the read is dropped: publishing it would
     /// put the older page back under the user's next click.
@@ -3187,6 +3201,37 @@ extension DSPViewModel {
             self.displayPendingLock.unlock()
             guard let next else { return }   // a later edit already carried it
             _ = self.performDisplayCfgSet(next)
+        }
+    }
+
+    /// Apply the panel power, reported with the config's `lastSlot`, so it shares
+    /// the display queue.  Blocks; call off the main thread.
+    @discardableResult
+    func setCsDisplayPower(_ power: CsDisplayPower) -> UInt8 {
+        displaySetQueue.sync { performDisplayPowerSet(power) }
+    }
+
+    private func performDisplayPowerSet(_ power: CsDisplayPower) -> UInt8 {
+        transport.send(VC.CS.DISPLAY_POWER, data: power.toData())
+        let result = pollCsDeferred(expectedSlot: CS_LAST_SLOT_DISPLAY_FLAG)
+        fetchCsDisplayPower()
+        fetchCsStatus()
+        fetchCsDisplayStatus()
+        DispatchQueue.main.async { self.csDisplayLastStatus = result }
+        return result
+    }
+
+    /// Queue a panel power write, replacing any that has not gone out yet.
+    func queueDisplayPower(_ power: CsDisplayPower) {
+        displayPendingLock.lock(); pendingDisplayPower = power; displayPendingLock.unlock()
+        displaySetQueue.async { [weak self] in
+            guard let self else { return }
+            self.displayPendingLock.lock()
+            let next = self.pendingDisplayPower
+            self.pendingDisplayPower = nil
+            self.displayPendingLock.unlock()
+            guard let next else { return }   // a later edit already carried it
+            _ = self.performDisplayPowerSet(next)
         }
     }
 

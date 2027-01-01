@@ -828,6 +828,12 @@ final class LiveCommandSweepTests: XCTestCase {
                                  candidates: dwells.map { edited(raw, at: 2, u16($0)) }, blocking: true,
                                  act: { vm, i in var c = cfg; c.dwell = dwells[i]; _ = vm.setCsDisplayCfg(c) }))
         }
+        if let raw = readData(VC.CS.DISPLAY_POWER), let power = CsDisplayPower.fromData(raw) {
+            let minutes: [UInt8] = [20, 30]
+            cases.append(AppCase(label: "setCsDisplayPower", command: VC.CS.DISPLAY_POWER,
+                                 candidates: minutes.map { edited(raw, at: 1, Data([$0])) }, blocking: true,
+                                 act: { vm, i in var p = power; p.offAfter = minutes[i]; _ = vm.setCsDisplayPower(p) }))
+        }
         func emptySlot(_ c: VendorCommand, _ n: Int) -> UInt16? {
             (0..<UInt16(n)).reversed().first { i in readData(c, i).map { $0.allSatisfy { $0 == 0 } } ?? false }
         }

@@ -257,6 +257,8 @@ struct DeviceBackup: Codable {
         var automations: [String] = []
         var automationsArmed: Bool?
         var displayConfig: String?
+        /// Absent before CS_DISPLAY_POWER_CAPS.
+        var displayPower: String?
         var displayPages: [String] = []
 
         init() {}
@@ -272,10 +274,12 @@ struct DeviceBackup: Codable {
             automations = c.lenient(.automations, [])
             automationsArmed = c.lenient(.automationsArmed, nil)
             displayConfig = c.lenient(.displayConfig, nil)
+            displayPower = c.lenient(.displayPower, nil)
             displayPages = c.lenient(.displayPages, [])
         }
 
         var decodedDisplayConfig: CsDisplayCfg? { displayConfig.flatMap { Data(hex: $0) }.flatMap { CsDisplayCfg.fromData($0) } }
+        var decodedDisplayPower: CsDisplayPower? { displayPower.flatMap { Data(hex: $0) }.flatMap(CsDisplayPower.fromData) }
     }
 
     struct ControlInterfacesBlock: Codable {

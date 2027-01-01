@@ -539,10 +539,12 @@ enum VC {
         static let DISPLAY_CONFIG = VendorCommand(0x0A70)
         /// Display page count and model count. GET.
         static let DISPLAY_CAPS = VendorCommand(0x0A71)
-        /// Link state, shown page, live model and I2C NAK count. GET.
+        /// Link state, shown page, dimmed or off, live model and I2C NAK count. GET.
         static let DISPLAY_STATUS = VendorCommand(0x0A73)
         /// One display page with its label; all zero is empty. GET and SET.
         static let DISPLAY_PAGE = VendorCommand(0x0A74)
+        /// Dim and switch off an idle graphic OLED; all zero is always on. GET and SET.
+        static let DISPLAY_POWER = VendorCommand(0x0A75)
     }
 
     /// UART and I2C control transports.
@@ -794,7 +796,7 @@ extension VendorCommandRegistry {
         VendorPageInfo(number: 0x07, name: "DYN", revision: 4),
         VendorPageInfo(number: 0x08, name: "FX", revision: 3),
         VendorPageInfo(number: 0x09, name: "MEAS", revision: 1),
-        VendorPageInfo(number: 0x0A, name: "CS", revision: 4),
+        VendorPageInfo(number: 0x0A, name: "CS", revision: 5),
         VendorPageInfo(number: 0x0B, name: "XPORT", revision: 1),
         VendorPageInfo(number: 0x0C, name: "CLOCK", revision: 1),
         VendorPageInfo(number: 0x0D, name: "RADIO", revision: 4),
@@ -1767,6 +1769,10 @@ extension VendorCommandRegistry {
         VendorCommandInfo(command: VC.CS.DISPLAY_PAGE, pageName: "CS", name: "DISPLAY_PAGE",
                           hasGet: true, hasSet: true, address: .csPage,
                           getLength: .fixed(24), setMin: 24, setMax: 24,
+                          flags: [.deferred], build: nil),
+        VendorCommandInfo(command: VC.CS.DISPLAY_POWER, pageName: "CS", name: "DISPLAY_POWER",
+                          hasGet: true, hasSet: true, address: .none,
+                          getLength: .fixed(4), setMin: 4, setMax: 4,
                           flags: [.deferred], build: nil),
         VendorCommandInfo(command: VC.XPORT.UART_CONFIG, pageName: "XPORT", name: "UART_CONFIG",
                           hasGet: true, hasSet: true, address: .none,
