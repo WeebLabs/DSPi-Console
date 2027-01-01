@@ -363,6 +363,36 @@ final class ControlSurfaceCatalogTests: XCTestCase {
         }
     }
 
+    /// The firmware refuses OVERVIEW on other nouns, and METERS without OVERVIEW.
+    func testOverviewFlagsStayAValidSet() {
+        var p = CsDisplayPage(noun: UInt8(CS_NOUN_USER_VOLUME), flags: CS_DPAGE_ACTIVE | CS_DPAGE_LARGE)
+        p.setOverview(true)
+        XCTAssertEqual(p.flags, 0x3D)
+        XCTAssertEqual(CsDisplayPage.fromData(p.toData()), p)
+        XCTAssertTrue(p.isOverview && p.hasMeters && p.hasBar)
+        p.setOverview(false)
+        XCTAssertEqual(p.flags, CS_DPAGE_ACTIVE | CS_DPAGE_LARGE | CS_DPAGE_BAR)
+        let volumes = (0..<Self.v24Radio.count).filter { CsCatalog.overviewAllowed($0) }
+        XCTAssertEqual(Set(volumes), [CS_NOUN_USER_VOLUME, CS_NOUN_MASTER_VOLUME])
+    }
+
+    func testOverviewNeedsCapsV31AndA128x64Panel() {
+        let vm = DSPViewModel()
+        var c = Self.caps
+        c.capsVersion = CS_DISPLAY_OVERVIEW_CAPS
+        vm.csCaps = c
+        XCTAssertFalse(vm.csDisplayOverviewSupported, "no display bound")
+        for model in 0..<CS_DISP_MODEL_COUNT {
+            vm.csBindings[2] = CsBinding(type: UInt8(CS_TYPE_DISPLAY), index: UInt8(model))
+            XCTAssertEqual(vm.csDisplayOverviewSupported,
+                           model == CS_DISP_MODEL_SSD1306_128X64 || model == CS_DISP_MODEL_SH1106_128X64, "model \(model)")
+        }
+        vm.csBindings[2] = CsBinding(type: UInt8(CS_TYPE_DISPLAY), index: UInt8(CS_DISP_MODEL_SSD1306_128X64))
+        c.capsVersion = CS_DISPLAY_OVERVIEW_CAPS - 1
+        vm.csCaps = c
+        XCTAssertFalse(vm.csDisplayOverviewSupported)
+    }
+
     /// Shown only on caps v24 with text pages present (the radio build).
     func testScrollSpeedOnlyOnV24WithTextPages() {
         let vm = DSPViewModel()

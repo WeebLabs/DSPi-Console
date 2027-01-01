@@ -1092,6 +1092,11 @@ let CS_DPAGE_LARGE: UInt8  = 0x04   // pixel-doubled value on graphic OLEDs
 /// only: the bar plots the value inside the noun's own range, which a bool or
 /// an enum has none of, and the firmware rejects the page if one carries it.
 let CS_DPAGE_BAR: UInt8    = 0x08
+/// Volume, sample format and states on one screen (caps v31; display spec 5.5).
+/// Volume pages only.  A display other than a 128x64 OLED draws the plain page.
+let CS_DPAGE_OVERVIEW: UInt8 = 0x10
+let CS_DPAGE_METERS: UInt8   = 0x20   // two input level bars; refused without OVERVIEW
+let CS_DISPLAY_OVERVIEW_CAPS: UInt8 = 31
 
 /// `CsDisplayStatus.initState`.
 let CS_DISP_STATE_DOWN: UInt8   = 0
@@ -1125,6 +1130,11 @@ func csDisplayModelName(_ model: Int) -> String {
 /// The address a model uses when `CsBinding.value` is 0.
 func csDisplayDefaultAddress(_ model: Int) -> UInt8 {
     (model == CS_DISP_MODEL_LCD1602 || model == CS_DISP_MODEL_LCD2004) ? 0x27 : 0x3C
+}
+
+/// True for the 128x64 OLEDs, the only models with room for the overview.
+func csDisplayFitsOverview(_ model: Int) -> Bool {
+    model == CS_DISP_MODEL_SSD1306_128X64 || model == CS_DISP_MODEL_SH1106_128X64
 }
 
 /// True for the graphic OLEDs, the only models with a large font to render.

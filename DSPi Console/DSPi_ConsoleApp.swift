@@ -6256,6 +6256,7 @@ struct ControlSurfacesSettingsTab: View {
     private func displayPageRow(_ i: Int) -> some View {
         let page = displayPage(i)
         let shown = vm.csDisplayStatus.currentPage == UInt8(i)
+        let overview = page.isOverview && vm.csDisplayOverviewSupported
         return HStack(spacing: 8) {
             // The page on screen now is picked out in the number column rather
             // than with a marker of its own, so no column sits empty.
@@ -6278,6 +6279,9 @@ struct ControlSurfacesSettingsTab: View {
                     }
                 }
                 displayPageChannelDetail(page)
+                if vm.csDisplayOverviewSupported, CsCatalog.overviewAllowed(Int(page.noun)) {
+                    displayPageOverviewOptions(i)
+                }
                 channelNotes(noun: page.noun, targets: page.targets, band: page.index, row: .page(i),
                              unassigned: storedWithoutChannels(noun: vm.csDisplayPages[i].noun,
                                                                targets: vm.csDisplayPages[i].targets))
@@ -6288,7 +6292,7 @@ struct ControlSurfacesSettingsTab: View {
             // The column stays when a page draws no title, so the rows line up.
             Group {
                 if CsPageLabel.drawsTitle(Int(page.noun)) {
-                    CsPageLabelField(label: page.label, automatic: automaticPageLabel(page)) { label in
+                    CsPageLabelField(label: page.label, automatic: overview ? "Sample format" : automaticPageLabel(page)) { label in
                         var p = displayPage(i)
                         guard p.isActive else { return }
                         p.label = label
@@ -6311,8 +6315,9 @@ struct ControlSurfacesSettingsTab: View {
                     }))
                     .toggleStyle(.checkbox)
                     .labelsHidden()
+                    .disabled(overview)
                     .frame(width: Self.pageOptionWidth)
-                    .help("Draw the value in large text.")
+                    .help(overview ? "The overview always draws the volume in large digits." : "Draw the value in large text.")
             }
             if vm.csDisplayBarSupported {
                 // Greyed rather than hidden on a noun that cannot carry a bar,
@@ -6329,7 +6334,8 @@ struct ControlSurfacesSettingsTab: View {
                     .labelsHidden()
                     .disabled(!barAllowed)
                     .frame(width: Self.pageOptionWidth)
-                    .help(barAllowed ? displayBarHelp(isGraphic: displayIsGraphic)
+                    .help(overview ? "Adds a bar for the volume."
+                                     : barAllowed ? displayBarHelp(isGraphic: displayIsGraphic)
                                      : "Only a value with a range can be drawn as a bar.")
             }
             Button(role: .destructive) {
@@ -6343,6 +6349,34 @@ struct ControlSurfacesSettingsTab: View {
             .help("Remove this page")
         }
         .padding(.vertical, 2)
+    }
+
+    /// The overview and its meters, under the volume page they belong to: as
+    /// columns they would be greyed out on every other row.
+    private func displayPageOverviewOptions(_ i: Int) -> some View {
+        HStack(spacing: 12) {
+            Toggle("Overview", isOn: Binding(
+                get: { displayPage(i).isOverview },
+                set: { on in
+                    var p = displayPage(i)
+                    p.setOverview(on)
+                    applyDisplayPage(i, p)
+                }))
+                .help("Shows the volume, sample format, mute, loudness and clipping on one screen. A label replaces the sample format.")
+            if displayPage(i).isOverview {
+                Toggle("Input Levels", isOn: Binding(
+                    get: { displayPage(i).hasMeters },
+                    set: { on in
+                        var p = displayPage(i)
+                        if on { p.flags |= CS_DPAGE_METERS } else { p.flags &= ~CS_DPAGE_METERS }
+                        applyDisplayPage(i, p)
+                    }))
+                    .help("Adds a level bar for each of the first two input channels.")
+            }
+        }
+        .toggleStyle(.checkbox)
+        .font(.caption)
+        .padding(.leading, 8)
     }
 
     /// The page's parameter, grouped into the same submenus as the Controls picker.
@@ -6432,6 +6466,7 @@ struct ControlSurfacesSettingsTab: View {
         // leaves it with none, and the device rejects the whole page rather than
         // ignoring the flag.
         if !displayPageBarAllowed(newNoun) { p.flags &= ~CS_DPAGE_BAR }
+        if !CsCatalog.overviewAllowed(newNoun) { p.setOverview(false) }
         applyDisplayPage(i, p)
     }
 

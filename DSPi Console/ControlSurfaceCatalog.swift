@@ -315,6 +315,11 @@ enum CsCatalog {
         return noun
     }
 
+    /// Whether a page may be drawn as the overview (caps v31): the two volumes only.
+    static func overviewAllowed(_ noun: Int) -> Bool {
+        noun == CS_NOUN_USER_VOLUME || noun == CS_NOUN_MASTER_VOLUME
+    }
+
     /// Whether a page may carry a level bar (caps v13): the firmware accepts it
     /// only when the bar noun is continuous with a non-empty range.
     static func barAllowed(_ noun: Int, _ descs: [CsNounDesc], barSupported: Bool) -> Bool {

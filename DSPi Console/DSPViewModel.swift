@@ -1106,6 +1106,15 @@ struct CsDisplayPage: Equatable {
     var isActive: Bool { flags & CS_DPAGE_ACTIVE != 0 }
     var isLarge: Bool { flags & CS_DPAGE_LARGE != 0 }
     var hasBar: Bool { flags & CS_DPAGE_BAR != 0 }
+    var isOverview: Bool { flags & CS_DPAGE_OVERVIEW != 0 }
+    var hasMeters: Bool { flags & CS_DPAGE_METERS != 0 }
+
+    /// Switching the overview on brings both of its bars, to be switched off at
+    /// will.  Off takes the meters along: the firmware refuses them alone.
+    mutating func setOverview(_ on: Bool) {
+        if on { flags |= CS_DPAGE_OVERVIEW | CS_DPAGE_METERS | CS_DPAGE_BAR }
+        else { flags &= ~(CS_DPAGE_OVERVIEW | CS_DPAGE_METERS) }
+    }
 
     func toData() -> Data {
         var d = Data(count: Int(CS_DISPLAY_PAGE_LEN))
@@ -1879,6 +1888,12 @@ class DSPViewModel: ObservableObject {
     var csDisplayAlignSupported: Bool { csDisplaySupported && csCaps.capsVersion >= 11 }
     /// True when a page may carry CS_DPAGE_BAR (caps v13), same reasoning.
     var csDisplayBarSupported: Bool { csDisplaySupported && csCaps.capsVersion >= 13 }
+    /// True when a volume page may be drawn as the overview (caps v31) and the
+    /// display in use has room for it.
+    var csDisplayOverviewSupported: Bool {
+        csDisplaySupported && csCaps.capsVersion >= CS_DISPLAY_OVERVIEW_CAPS
+            && csDisplaySlot.map { csDisplayFitsOverview(Int(csBindings[$0].index)) } ?? false
+    }
     /// True when the scroll speed means something: caps v24 honours the byte,
     /// and only a build serving text pages (the radio) ever scrolls.
     var csDisplayScrollSupported: Bool {

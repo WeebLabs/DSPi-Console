@@ -682,6 +682,24 @@ final class DeviceBackupTests: XCTestCase {
         XCTAssertEqual(cleared.skipped, [])
     }
 
+    /// Older firmware refuses a page over an unknown flag, so the page goes back plain.
+    func testOverviewPageRestoresPlainOnOlderFirmware() {
+        var page = CsDisplayPage(noun: UInt8(CS_NOUN_MASTER_VOLUME), flags: CS_DPAGE_ACTIVE | CS_DPAGE_LARGE, label: "Desk")
+        page.setOverview(true)
+        var block = newBlock()
+        block.displayPages = [page.toData().hexString]
+        var device = targetedCaps()
+        device.capsVersion = Int(CS_DISPLAY_OVERVIEW_CAPS)
+        let same = CsRestorePlan.make(block, for: device)
+        XCTAssertEqual(same.displayPages[0], page)
+        XCTAssertEqual(same.skipped, [])
+        device.capsVersion -= 1
+        let older = CsRestorePlan.make(block, for: device)
+        page.setOverview(false)
+        XCTAssertEqual(older.displayPages[0], page)
+        XCTAssertEqual(older.skipped.count, 1)
+    }
+
     func testNoDisplaySupportSkipsTheDisplay() {
         var page = CsDisplayPage()
         page.flags = CS_DPAGE_ACTIVE
