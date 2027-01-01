@@ -90,6 +90,7 @@ struct CsRestoreCaps {
     var displaySupported: Bool { typeCount > CS_TYPE_DISPLAY }
     var auxSupported: Bool { typeCount > CS_TYPE_AUX_PWM }
     var automationsSupported: Bool { maxMacros > 0 && capsVersion >= Int(CS_AUTOMATION_CAPS) }
+    var overviewSupported: Bool { displaySupported && capsVersion >= Int(CS_DISPLAY_OVERVIEW_CAPS) }
 
     init(caps: CsCapsHeader, nouns: [CsNounDesc], displayMaxPages: UInt8, inputCount: Int, outputCount: Int) {
         capsVersion = Int(caps.capsVersion)
@@ -310,6 +311,11 @@ struct CsRestorePlan {
                 let fitted = fit(raw, noun: page.noun, band: page.index, name: "Display page \(i + 1)")
                 if let p = fitted.problem { plan.skip("Display page \(i + 1) (\(p))"); continue }
                 page.targets = fitted.targets
+                if page.isOverview, !caps.overviewSupported {
+                    // Older firmware refuses the whole page over a flag it does not know.
+                    page.setOverview(false)
+                    plan.skip("The overview on display page \(i + 1) (not supported by this firmware)")
+                }
                 plan.displayPages[i] = page
             }
         } else if hasDisplayContent {
